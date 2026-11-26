@@ -71,7 +71,7 @@ export async function waitForTransaction(
   server: SorobanRpc.Server,
   hash: string,
   options: WaitForTransactionOptions = {},
-): Promise<any> {
+): Promise<SorobanRpc.Api.GetTransactionResponse> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_CONFIRMATION_TIMEOUT_MS;
   const intervalMs = options.intervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
   validateConfirmationTiming(timeoutMs, intervalMs);
