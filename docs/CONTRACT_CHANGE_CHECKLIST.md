@@ -153,4 +153,4 @@ Contract feature names are listed in `Cargo.toml`: `engine`, `yield-vault`,
       migration state, and rollback/recovery actions.
 - [ ] Confirm no private keys, network credentials, or secrets are added to code
       or CI configuration.
-- [ ] In the PR, explain any boundary or failure item that is not applicable.
+- [ ] In the PR, explain any boundary or failure item that is not applicable..
