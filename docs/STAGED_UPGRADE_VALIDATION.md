@@ -117,4 +117,4 @@ data, but it does not prove the migration can read entries written by the
 
 A plan is a snapshot of the evidence at one moment. Re-run it after every new
 observation rather than editing statuses; a plan that says `canPromote: true`
-was built from evidence, not from a flag someone flipped.
+was built from evidence, not from a flag someone flipped..
