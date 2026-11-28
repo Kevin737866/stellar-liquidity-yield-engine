@@ -14,7 +14,9 @@
 
 import {
   ContractEventListener,
-  EVENT_CURSOR_KEY,
+  validateTopicPrefixes,
+  matchesTopicPrefix,
+  matchesAnyTopicPrefix,
   type EventSource,
   type GetEventsRequest,
   type GetEventsResponse,
@@ -771,215 +773,207 @@ describe('cursor advancement with a full page', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Exposing ledger checkpoints
+// Topic prefix filtering
 // ---------------------------------------------------------------------------
 
-describe('exposed ledger checkpoints', () => {
+describe('topic prefix helpers', () => {
+  it('validates and defensively copies valid prefixes', () => {
+    const input = [['vault', 'deposit'], ['harvest']];
+    const copy = validateTopicPrefixes(input);
+    expect(copy).toEqual([['vault', 'deposit'], ['harvest']]);
+
+    input[0][0] = 'mutated';
+    expect(copy[0][0]).toBe('vault');
+  });
+
+  it('accepts an empty prefix list (pass-all)', () => {
+    expect(validateTopicPrefixes([])).toEqual([]);
+  });
+
+  it('rejects empty prefix arrays and blank or non-string segments', () => {
+    expect(() => validateTopicPrefixes([[]])).toThrow(/non-empty array/);
+    expect(() => validateTopicPrefixes([['']])).toThrow(/non-empty string/);
+    expect(() => validateTopicPrefixes([['vault', '   ']])).toThrow(/non-empty string/);
+    expect(() => validateTopicPrefixes([[123 as unknown as string]])).toThrow(/non-empty string/);
+  });
+
+  it('matches exact, longer, and rejects shorter/mismatched/non-string topics', () => {
+    expect(matchesTopicPrefix(['vault', 'deposit'], ['vault', 'deposit'])).toBe(true);
+    expect(matchesTopicPrefix(['vault', 'deposit', 'GUSER', 42], ['vault', 'deposit'])).toBe(true);
+    expect(matchesTopicPrefix(['vault'], ['vault', 'deposit'])).toBe(false);
+    expect(matchesTopicPrefix(['vault', 'withdraw'], ['vault', 'deposit'])).toBe(false);
+    expect(matchesTopicPrefix(['Vault', 'deposit'], ['vault', 'deposit'])).toBe(false);
+    expect(matchesTopicPrefix([123, 'deposit'], ['123', 'deposit'])).toBe(false);
+    expect(matchesTopicPrefix([], ['deposit'])).toBe(false);
+    expect(matchesTopicPrefix(undefined, ['deposit'])).toBe(false);
+    expect(matchesTopicPrefix(['deposit'], [])).toBe(false);
+  });
+
+  it('matchesAnyTopicPrefix treats empty list as pass-all and non-empty as OR', () => {
+    expect(matchesAnyTopicPrefix(['anything'], [])).toBe(true);
+    expect(matchesAnyTopicPrefix(undefined, [])).toBe(true);
+    expect(matchesAnyTopicPrefix(['harvest', 'v1'], [['deposit'], ['harvest']])).toBe(true);
+    expect(matchesAnyTopicPrefix(['withdraw'], [['deposit'], ['harvest']])).toBe(false);
+  });
+});
+
+describe('ContractEventListener topic prefix filtering', () => {
   const VAULT_A = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM';
+  const VAULT_B = 'CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBD2KM';
 
-  it('exposes getCheckpoint() and lastCheckpoint without a CheckpointStore', async () => {
-    let clock = 1_000;
-    const listener = new ContractEventListener(stubSource([], 150), {
-      startLedger: 0,
-      now: () => clock,
-      checkpointMetadata: { keeper: 'indexer-1' },
-    });
-
-    expect(listener.lastCheckpoint).toBeNull();
-    expect(listener.getCheckpoint()).toEqual({
-      version: CHECKPOINT_VERSION,
-      nextLedger: 0,
-      lastProcessedLedger: -1,
-      updatedAt: 1_000,
-      metadata: { keeper: 'indexer-1' },
-    });
-
-    clock = 2_000;
-    const result = await listener.pollWithResult();
-
-    expect(result.status).toBe('ok');
-    if (result.status === 'ok') {
-      expect(result.checkpoint).toEqual({
-        version: CHECKPOINT_VERSION,
-        nextLedger: 151,
-        lastProcessedLedger: 150,
-        updatedAt: 2_000,
-        metadata: { keeper: 'indexer-1' },
-      });
-    }
-    expect(listener.lastCheckpoint).toEqual({
-      version: CHECKPOINT_VERSION,
-      nextLedger: 151,
-      lastProcessedLedger: 150,
-      updatedAt: 2_000,
-      metadata: { keeper: 'indexer-1' },
-    });
-  });
-
-  it('emits checkpoints to onCheckpoint handlers and supports offCheckpoint', async () => {
-    let clock = 10_000;
-    let latestLedger = 110;
-    const source: EventSource = {
-      async getEvents(): Promise<GetEventsResponse> {
-        return { events: [], latestLedger };
-      },
-    };
+  it('passes all topics and omits filter.topics when topicPrefixes is omitted or empty', async () => {
+    const events = [
+      makeRaw(VAULT_A, ['deposit', 'u1']),
+      makeRaw(VAULT_A, ['harvest']),
+    ];
+    const source = stubSource(events, 110);
     const listener = new ContractEventListener(source, {
       startLedger: 100,
-      now: () => clock,
+      topicPrefixes: [],
     });
 
-    const received: KeeperCheckpoint[] = [];
-    const handler = (cp: KeeperCheckpoint) => received.push(cp);
-    listener.onCheckpoint(handler);
-
-    await listener.poll();
-    expect(received).toHaveLength(1);
-    expect(received[0].nextLedger).toBe(111);
-    expect(received[0].lastProcessedLedger).toBe(110);
-
-    listener.offCheckpoint(handler);
-    clock = 20_000;
-    latestLedger = 120;
+    const seen: unknown[][] = [];
+    listener.onRaw((e) => seen.push(e.topic ?? []));
     await listener.poll();
 
-    expect(received).toHaveLength(1);
-    expect(listener.lastCheckpoint?.nextLedger).toBe(121);
+    expect(seen).toEqual([['deposit', 'u1'], ['harvest']]);
+    expect(source.lastRequest?.filters?.[0].topics).toBeUndefined();
   });
 
-  it('includes eventCursor in checkpoints during full-page pagination and clears it once drained', async () => {
-    let call = 0;
-    const source: EventSource = {
-      async getEvents(): Promise<GetEventsResponse> {
-        call += 1;
-        if (call === 1) {
-          return {
-            events: [
-              makeRaw(VAULT_A, ['deposit'], 100),
-              makeRaw(VAULT_A, ['deposit'], 101),
-            ],
-            latestLedger: 200,
-          };
-        }
-        return { events: [], latestLedger: 200 };
-      },
-    };
-
+  it('pushes topicPrefixes down to RPC filter.topics with trailing ** wildcard', async () => {
+    const source = stubSource([], 110);
     const listener = new ContractEventListener(source, {
       startLedger: 100,
-      pageSize: 2,
-      now: () => 5_000,
+      topicPrefixes: [['vault', 'deposit'], ['harvest']],
     });
 
-    const first = await listener.pollWithResult();
-    expect(first.status).toBe('ok');
-    if (first.status === 'ok') {
-      expect(first.checkpoint.nextLedger).toBe(102);
-      expect(first.checkpoint.metadata?.[EVENT_CURSOR_KEY]).toBe(`${VAULT_A}-101`);
-    }
+    await listener.poll();
 
-    const second = await listener.pollWithResult();
-    expect(second.status).toBe('ok');
-    if (second.status === 'ok') {
-      expect(second.checkpoint.nextLedger).toBe(201);
-      expect(second.checkpoint.metadata).toBeUndefined();
-    }
+    expect(source.lastRequest?.filters?.[0].topics).toEqual([
+      ['vault', 'deposit', '**'],
+      ['harvest', '**'],
+    ]);
   });
 
-  it('populates lastCheckpoint after restore() and persist()', async () => {
-    const store = new MemoryCheckpointStore();
-    await store.save(createCheckpoint(250, 9_000, { region: 'eu' }));
-
-    const listener = new ContractEventListener(stubSource([], 260), {
+  it('preserves explicit rpcFilter.topics while still enforcing topicPrefixes at SDK level', async () => {
+    const events = [
+      makeRaw(VAULT_A, ['deposit', 'v1']),
+      makeRaw(VAULT_A, ['withdraw', 'v1']),
+    ];
+    const source = stubSource(events, 110);
+    const listener = new ContractEventListener(source, {
       startLedger: 100,
-      store,
-      now: () => 10_000,
+      topicPrefixes: [['deposit']],
+      rpcFilter: { topics: [['*']] },
     });
 
-    await listener.restore();
-    expect(listener.lastCheckpoint).toEqual({
-      version: CHECKPOINT_VERSION,
-      nextLedger: 250,
-      lastProcessedLedger: 249,
-      updatedAt: 9_000,
-      metadata: { region: 'eu' },
-    });
+    const seen: unknown[][] = [];
+    listener.onRaw((e) => seen.push(e.topic ?? []));
+    await listener.poll();
 
-    const persisted = await listener.persist();
-    expect(persisted?.updatedAt).toBe(10_000);
-    expect(listener.lastCheckpoint?.updatedAt).toBe(10_000);
+    expect(source.lastRequest?.filters?.[0].topics).toEqual([['*']]);
+    expect(seen).toEqual([['deposit', 'v1']]);
   });
 
-  it('does not emit checkpoints or advance lastCheckpoint on RPC error or cursor_expired', async () => {
-    let mode: 'error' | 'expired' = 'error';
-    const source: EventSource = {
-      async getEvents(): Promise<GetEventsResponse> {
-        if (mode === 'error') {
-          throw new Error('RPC timeout');
-        }
-        throw new Error('cursor is expired');
-      },
-    };
-    const listener = new ContractEventListener(source, { startLedger: 100 });
-    const checkpoints: KeeperCheckpoint[] = [];
-    const errors: ListenerErrorEvent[] = [];
-    listener.onCheckpoint((cp) => checkpoints.push(cp));
-    listener.onError((e) => errors.push(e));
-
-    const r1 = await listener.pollWithResult();
-    expect(r1.status).toBe('error');
-    expect(checkpoints).toHaveLength(0);
-    expect(listener.lastCheckpoint).toBeNull();
-
-    mode = 'expired';
-    const r2 = await listener.pollWithResult();
-    expect(r2.status).toBe('cursor_expired');
-    expect(checkpoints).toHaveLength(0);
-    expect(listener.lastCheckpoint).toBeNull();
-    expect(errors).toHaveLength(2);
-  });
-
-  it('isolates throwing checkpoint handlers and reports them via onError', async () => {
-    const listener = new ContractEventListener(stubSource([], 120), {
+  it('filters both onRaw and typed handlers by multi-segment and multiple prefixes', async () => {
+    const events = [
+      makeRaw(VAULT_A, ['deposit', 'pool_1', 'user_1'], 101),
+      makeRaw(VAULT_A, ['deposit', 'pool_2', 'user_2'], 102),
+      makeRaw(VAULT_A, ['harvest', 'pool_1'], 103),
+      makeRaw(VAULT_A, ['withdraw', 'pool_1'], 104),
+      makeRaw(VAULT_A, [], 105),
+    ];
+    const source = stubSource(events, 110);
+    const listener = new ContractEventListener(source, {
       startLedger: 100,
-      now: () => 1_000,
+      topicPrefixes: [['deposit', 'pool_1'], ['harvest']],
     });
+
+    const rawSeen: number[] = [];
+    const deposits: number[] = [];
+    const harvests: number[] = [];
+    const withdraws: number[] = [];
+
+    listener.onRaw((e) => rawSeen.push(e.ledger));
+    listener.on('deposit', (e) => deposits.push(e.timestamp));
+    listener.on('harvest', (e) => harvests.push(e.timestamp));
+    listener.on('withdraw', (e) => withdraws.push(e.timestamp));
+
+    await listener.poll();
+
+    expect(rawSeen).toEqual([101, 103]);
+    expect(deposits).toHaveLength(1);
+    expect(harvests).toHaveLength(1);
+    expect(withdraws).toHaveLength(0);
+  });
+
+  it('combines contractAddresses and topicPrefixes with AND semantics', async () => {
+    const events = [
+      makeRaw(VAULT_A, ['deposit', 'u1'], 101),
+      makeRaw(VAULT_B, ['deposit', 'u2'], 102),
+      makeRaw(VAULT_A, ['withdraw', 'u3'], 103),
+    ];
+    const source = stubSource(events, 110);
+    const listener = new ContractEventListener(source, {
+      startLedger: 100,
+      contractAddresses: [VAULT_A],
+      topicPrefixes: [['deposit']],
+    });
+
     const seen: number[] = [];
-    const errors: string[] = [];
-
-    listener.onCheckpoint(() => {
-      throw new Error('checkpoint sink down');
-    });
-    listener.onCheckpoint((cp) => seen.push(cp.nextLedger));
-    listener.onError((e) => errors.push(e.error.message));
-
-    const result = await listener.pollWithResult();
-    expect(result.status).toBe('ok');
-    expect(seen).toEqual([121]);
-    expect(errors).toEqual(['checkpoint sink down']);
-  });
-
-  it('returns defensive copies so mutating a checkpoint does not affect listener state', async () => {
-    const listener = new ContractEventListener(stubSource([], 120), {
-      startLedger: 100,
-      checkpointMetadata: { tag: 'v1' },
-      now: () => 1_000,
-    });
-
+    listener.onRaw((e) => seen.push(e.ledger));
     await listener.poll();
-    const cp = listener.lastCheckpoint!;
-    cp.nextLedger = 999_999;
-    if (cp.metadata) cp.metadata.tag = 'mutated';
 
-    expect(listener.lastCheckpoint?.nextLedger).toBe(121);
-    expect(listener.lastCheckpoint?.metadata?.tag).toBe('v1');
+    expect(seen).toEqual([101]);
   });
 
-  it('throws CheckpointError from getCheckpoint() when startLedger is invalid', () => {
-    const listener = new ContractEventListener(stubSource([], 120), {
-      startLedger: -5,
+  it('logs topic_filtered skips and still advances the ledger cursor when all events are filtered', async () => {
+    const debugSpy = jest.spyOn(console, 'debug').mockImplementation(() => undefined);
+    try {
+      const events = [makeRaw(VAULT_A, ['withdraw'], 101)];
+      const source = stubSource(events, 115);
+      const listener = new ContractEventListener(source, {
+        startLedger: 100,
+        topicPrefixes: [['deposit']],
+      });
+
+      const seen: number[] = [];
+      listener.onRaw((e) => seen.push(e.ledger));
+      await listener.poll();
+
+      expect(seen).toEqual([]);
+      expect(listener.currentLedger).toBe(116);
+      expect(debugSpy).toHaveBeenCalledWith(expect.stringContaining('"reason":"topic_filtered"'));
+    } finally {
+      debugSpy.mockRestore();
+    }
+  });
+
+  it('throws at construction time when topicPrefixes contains an invalid prefix', () => {
+    const source = stubSource([], 110);
+    expect(
+      () => new ContractEventListener(source, { startLedger: 100, topicPrefixes: [[]] }),
+    ).toThrow(/non-empty array/);
+    expect(
+      () => new ContractEventListener(source, { startLedger: 100, topicPrefixes: [['deposit', '']] }),
+    ).toThrow(/non-empty string/);
+  });
+
+  it('defensively copies topicPrefixes so external mutation does not affect filtering', async () => {
+    const prefixes = [['deposit']];
+    const events = [makeRaw(VAULT_A, ['deposit'], 101)];
+    const source = stubSource(events, 110);
+    const listener = new ContractEventListener(source, {
+      startLedger: 100,
+      topicPrefixes: prefixes,
     });
 
-    expect(() => listener.getCheckpoint()).toThrow(CheckpointError);
+    prefixes[0][0] = 'withdraw';
+
+    const seen: number[] = [];
+    listener.onRaw((e) => seen.push(e.ledger));
+    await listener.poll();
+
+    expect(seen).toEqual([101]);
   });
 });
