@@ -93,6 +93,7 @@ export type { RpcLagReport, RpcLagOptions, RpcLagThresholds, LagSeverity, Ledger
 export {
   ContractEventListener,
   DEFAULT_PAGE_SIZE,
+  EVENT_CURSOR_KEY,
   DEFAULT_MAX_EVENT_PAYLOAD_BYTES,
   MAX_REPLAY_LEDGERS,
   CursorExpiredError,
@@ -126,6 +127,7 @@ export type {
   EventHandlerMap,
   EventHandler,
   RawEventHandler,
+  CheckpointHandler,
   ListenerErrorEvent,
   ListenerState,
   ListenerStateTransitionReason,
