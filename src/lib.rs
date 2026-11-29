@@ -174,6 +174,11 @@ impl StellarLiquidityYieldEngine {
         crate::upgrade::update_wasm(&env, &admin, new_wasm_hash);
     }
 
+    /// Return whether this contract has been initialized.
+    pub fn is_initialized(env: Env) -> bool {
+        crate::upgrade::is_initialized(&env)
+    }
+
     /// Storage schema version of this contract's stored data.
     pub fn get_storage_version(env: Env) -> u32 {
         crate::upgrade::storage_version(&env)
@@ -255,6 +260,10 @@ impl StellarLiquidityYieldEngine {
     ///
     /// Fails with [`EngineError::NotInitialized`] when the contract has not
     /// been initialized, instead of an opaque storage panic.
+    ///
+    /// Role rotation: `update_admin` replaces the admin in a single step and
+    /// requires the current admin to authorize it. Rotations are not paused
+    /// by the emergency switch, so a compromised admin can always be replaced.
     pub fn get_admin(env: Env) -> Address {
         env.storage()
             .instance()

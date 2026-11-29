@@ -94,28 +94,9 @@ git push -u origin feat/your-feature-name
 ```
 Then open a Pull Request against `main` on GitHub.
 
-## Contract Change Checklist
-
-Changes to `src/` contracts or contract-facing SDK and deployment code require the
-[contract change checklist](docs/CONTRACT_CHANGE_CHECKLIST.md). Use it when
-changing entrypoints, storage, authorization, upgrade behavior, events, fees,
-token transfers, or WASM build/deployment configuration.
-
-The pull request template includes the minimum contract-change sign-off:
-
-- [ ] Normal behavior and success paths are covered by tests.
-- [ ] Boundary values (zero, maximum, overflow, cooldown, and limit cases) are
-      covered explicitly.
-- [ ] Failure behavior (invalid inputs, unauthorized callers, pause state, and
-      migration/upgrade failures) is covered explicitly.
-- [ ] Storage compatibility and migration behavior are documented.
-- [ ] Authorization, pause, fee, and event changes are reflected in
-      `docs/SECURITY_CHECKLIST.md`.
-- [ ] Every affected contract is built as a separate WASM artifact.
-- [ ] User-facing behavior and deployment or migration steps are documented.
-
-If a contract change is not applicable to an item, explain why in the PR rather
-than leaving the checkbox unexplained.
+For SDK releases, follow
+[docs/SDK_RELEASE_AND_SEMVER.md](docs/SDK_RELEASE_AND_SEMVER.md). Do not publish
+or create a release tag from a feature branch.
 
 ## Code Standards
 
@@ -142,6 +123,23 @@ than leaving the checkbox unexplained.
 - Update README.md when adding or changing features
 - Add JSDoc comments to all exported SDK functions
 - Keep code examples in docs accurate and runnable
+- When adding or changing wallet provider support, update the "Supported Wallet Providers" table below with each provider's supported operations and required permissions
+
+### Supported Wallet Providers
+
+| Provider | Status | Permissions Required | Notes |
+|----------|--------|----------------------|-------|
+| Freighter | Supported | Read account address, sign transactions | Primary browser extension wallet |
+| Albedo | Supported | Read account address, sign transactions | Web-based signing flow, no extension install |
+| xBull | Supported | Read account address, sign transactions | Browser extension wallet |
+| Manual secret key (SDK/CLI only) | Supported (non-browser) | Full key access | Never use in browser UIs; intended for scripts and tests |
+
+**Permission boundaries:**
+- Read-only operations (balances, vault positions) must not request signing permissions.
+- Transaction signing requires explicit user approval through the wallet provider UI.
+- Providers that are unreachable or unauthorized should fail with a clear error and must not fall back to a different provider silently.
+
+**Failure behavior:** If a wallet provider is not installed, the UI should prompt installation; if the user rejects a permission request, no transaction is submitted.
 
 ## Pull Request Process
 
