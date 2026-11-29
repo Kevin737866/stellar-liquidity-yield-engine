@@ -159,6 +159,7 @@ or create a release tag from a feature branch.
 - [ ] Documentation updated where needed
 - [ ] No unrelated files included in the PR
 - [ ] `## Release notes` section filled in, if contract or SDK source changed ([docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md))
+- [ ] `npm run check:secrets` passes: no `.env` files, keys, or seeds committed (see [docs/SECRET_SCANNING.md](docs/SECRET_SCANNING.md))
 
 ## Issue Reporting
 
