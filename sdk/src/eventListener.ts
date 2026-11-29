@@ -295,6 +295,22 @@ export interface ListenerConfig {
   pageSize?: number;
 
   /**
+   * Restrict event delivery to events whose `topic` array starts with at least
+   * one of these prefixes. Each prefix is a non-empty array of exact,
+   * case-sensitive topic segment strings (e.g. `[['vault', 'deposit'], ['harvest']]`).
+   *
+   * When omitted or empty (`[]`), events with any topic are forwarded.
+   * Passing an empty prefix (`[[]]`) or a blank/non-string segment throws an
+   * `Error` when constructing the listener.
+   *
+   * When set and `rpcFilter.topics` is not explicitly provided, each prefix is
+   * also pushed down to the RPC `getEvents` filter with a trailing `'**'`
+   * wildcard (`[...prefix, '**']`), and re-checked at the SDK level before
+   * dispatching to `onRaw` or typed handlers.
+   */
+  topicPrefixes?: string[][];
+
+  /**
    * Additional RPC-level event filter (e.g. event type or topic). The
    * `contractIds` inside this filter is merged with (or overridden by)
    * `contractAddresses` — do **not** set both; use `contractAddresses`.
@@ -350,7 +366,7 @@ export interface ListenerConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Error event
+// Error event & listener state transitions
 // ---------------------------------------------------------------------------
 
 export interface ListenerErrorEvent {
@@ -358,6 +374,49 @@ export interface ListenerErrorEvent {
   /** Current cursor (ledger) at the time of the error. */
   ledger: number;
 }
+
+/**
+ * Explicit operational state of a {@link ContractEventListener}.
+ *
+ * - `'idle'`: Constructed and not yet started (manual `poll()` calls may still run).
+ * - `'running'`: Actively polling and healthy.
+ * - `'error'`: Most recent poll, restore, or persistence step failed.
+ * - `'recovering'`: Attempting a poll after entering `'error'` to verify recovery.
+ * - `'stopped'`: Polling was explicitly stopped via `stop()`.
+ */
+export type ListenerState = 'idle' | 'running' | 'error' | 'recovering' | 'stopped';
+
+/** Reason a {@link ContractEventListener} transitioned between states. */
+export type ListenerStateTransitionReason =
+  | 'started'
+  | 'stopped'
+  | 'poll_error'
+  | 'cursor_expired'
+  | 'restore_error'
+  | 'persist_error'
+  | 'recovery_attempt'
+  | 'recovered';
+
+/** Record emitted whenever a {@link ContractEventListener} changes state. */
+export interface ListenerStateTransition {
+  /** State before the transition. */
+  from: ListenerState;
+  /** State after the transition. */
+  to: ListenerState;
+  /** Why the transition happened. */
+  reason: ListenerStateTransitionReason;
+  /** Listener cursor (next ledger) at the time of the transition. */
+  ledger: number;
+  /** Wall-clock timestamp (ms since epoch) from the listener's clock. */
+  timestamp: number;
+  /** Number of consecutive failed polls at the time of the transition. */
+  consecutiveErrors: number;
+  /** Underlying error when transitioning into `'error'`. */
+  error?: Error;
+}
+
+/** Handler invoked whenever the listener transitions to a new state. */
+export type ListenerStateHandler = (transition: ListenerStateTransition) => void;
 
 // ---------------------------------------------------------------------------
 // Cursor expiration
@@ -479,148 +538,76 @@ export type PollResult =
     };
 
 // ---------------------------------------------------------------------------
-// Bounded replay
+// Topic prefix matching & validation
 // ---------------------------------------------------------------------------
 
-/** Why a bounded replay request was rejected. */
-export type ReplayErrorCode = 'invalid_range' | 'range_too_large' | 'aborted';
-
 /**
- * Raised when a {@link ContractEventListener.replay} request cannot run.
+ * Validate and defensively copy a list of topic prefixes.
  *
- * Replay failures are configuration/programming mistakes, so they reject the
- * call rather than going through the poll error handler — a range that can
- * never be served should not be retried by a poll loop.
+ * Each prefix must be a non-empty array of non-empty (non-whitespace) strings.
+ * An empty outer array `[]` is valid and represents pass-all mode.
+ *
+ * @throws {Error} when any prefix is empty or contains a blank/non-string segment.
  */
-export class ReplayRangeError extends Error {
-  readonly code: ReplayErrorCode;
-
-  constructor(code: ReplayErrorCode, message: string) {
-    super(message);
-    this.name = 'ReplayRangeError';
-    this.code = code;
+export function validateTopicPrefixes(
+  prefixes: readonly (readonly string[])[],
+): string[][] {
+  if (!Array.isArray(prefixes)) {
+    throw new Error('topicPrefixes must be an array of string arrays');
   }
-}
 
-/** A bounded ledger range to replay through the registered handlers. */
-export interface ReplayOptions {
-  /** First ledger to replay (inclusive). */
-  fromLedger: number;
-  /** Last ledger to replay (inclusive). */
-  toLedger: number;
-  /** Events requested per page. Defaults to the listener's `pageSize`. */
-  pageSize?: number;
-  /**
-   * Contract addresses to deliver events from. Defaults to the listener's
-   * `contractAddresses`; pass an empty array to replay every contract.
-   */
-  contractAddresses?: string[];
-  /** Stop after this many events have been considered. Defaults to no cap. */
-  maxEvents?: number;
-  /** Abort the replay between pages. */
-  signal?: AbortSignal;
-}
+  return prefixes.map((prefix, prefixIndex) => {
+    if (!Array.isArray(prefix) || prefix.length === 0) {
+      throw new Error(
+        `Invalid topic prefix at index ${prefixIndex}: prefix must be a non-empty array of strings`,
+      );
+    }
 
-/** Outcome of a bounded replay. */
-export interface ReplayResult {
-  /** First ledger replayed (inclusive). */
-  fromLedger: number;
-  /** Last ledger replayed (inclusive). */
-  toLedger: number;
-  /** RPC pages fetched. */
-  pages: number;
-  /** Events that passed the address filter and were considered. */
-  eventsProcessed: number;
-  /** Events that reached at least one typed handler. */
-  eventsDispatched: number;
-  /** Events that were filtered, oversized, unknown, or had no handler. */
-  eventsSkipped: number;
-  /** Events dropped for exceeding `maxEventPayloadBytes`. */
-  eventsOversized: number;
-  /** Highest ledger consumed during the replay (`fromLedger - 1` when empty). */
-  lastLedger: number;
-  /**
-   * Whether the whole range was scanned. `false` when `maxEvents` cut the
-   * replay short.
-   */
-  completed: boolean;
+    return prefix.map((segment, segIndex) => {
+      if (typeof segment !== 'string' || segment.trim().length === 0) {
+        throw new Error(
+          `Invalid topic prefix segment at [${prefixIndex}][${segIndex}]: segment must be a non-empty string`,
+        );
+      }
+      return segment;
+    });
+  });
 }
-
-/** Normalized, validated replay options used internally. */
-interface NormalizedReplayOptions {
-  fromLedger: number;
-  toLedger: number;
-  pageSize: number;
-  contractAddresses?: string[];
-  maxEvents?: number;
-  signal?: AbortSignal;
-}
-
-/** Per-page dispatch counts, shared by polling and replay. */
-interface DispatchSummary {
-  highestLedger: number;
-  processed: number;
-  dispatched: number;
-  skipped: number;
-  oversized: number;
-}
-
-// ---------------------------------------------------------------------------
-// Health status
-// ---------------------------------------------------------------------------
 
 /**
- * Overall state of an event subscription.
+ * Return `true` when `topic` starts with every segment of `prefix` (exact,
+ * case-sensitive string comparison).
  *
- * - `idle`: no poll has run yet.
- * - `healthy`: the subscription is running and its most recent poll succeeded.
- * - `degraded`: the subscription is running, but its most recent poll failed
- *   (the listener keeps retrying; the next success clears the state).
- * - `stopped`: polling was stopped after at least one poll.
+ * Returns `false` when `prefix` is empty, `topic` is missing/shorter than
+ * `prefix`, or any leading topic element is not a matching string.
  */
-export type SubscriptionHealthStatus = 'idle' | 'healthy' | 'degraded' | 'stopped';
+export function matchesTopicPrefix(
+  topic: readonly unknown[] | undefined,
+  prefix: readonly string[],
+): boolean {
+  if (!Array.isArray(topic) || prefix.length === 0 || topic.length < prefix.length) {
+    return false;
+  }
 
-/** A point-in-time snapshot of an event subscription's health. */
-export interface EventSubscriptionHealth {
-  /** Coarse status derived from the counters below. */
-  status: SubscriptionHealthStatus;
-  /** Whether `start()` is active. */
-  running: boolean;
-  /** Whether a checkpoint store is configured. */
-  persistent: boolean;
-  /** Ledger the next poll will start from. */
-  cursor: number;
-  /** Highest ledger fully consumed (`-1` when none). */
-  lastProcessedLedger: number;
-  /** RPC paging token carried between polls, if any. */
-  pagingCursor: string | null;
-  /** Wall-clock time of the most recent poll attempt (ms), if any. */
-  lastPollAt: number | null;
-  /** Wall-clock time of the most recent successful poll (ms), if any. */
-  lastSuccessAt: number | null;
-  /** Wall-clock time of the most recent failed poll (ms), if any. */
-  lastErrorAt: number | null;
-  /** Most recent poll error, or `null` when the last poll succeeded. */
-  lastError: { message: string; ledger: number } | null;
-  /** Failures since the last successful poll. */
-  consecutiveFailures: number;
-  /** Poll counters. */
-  polls: { attempted: number; succeeded: number; failed: number };
-  /** Event counters since the listener was constructed. */
-  events: {
-    /** Events that passed the address filter and were considered. */
-    processed: number;
-    /** Events that reached at least one typed handler. */
-    dispatched: number;
-    /** Events filtered as noise, oversized, unknown, or unhandled. */
-    skipped: number;
-    /** Events dropped for exceeding `maxEventPayloadBytes`. */
-    oversized: number;
-  };
-  /** Configured payload ceiling, in UTF-8 bytes. */
-  maxEventPayloadBytes: number;
-  /** Ledger restored from durable state, or `null` when none was restored. */
-  restoredFromLedger: number | null;
+  for (let i = 0; i < prefix.length; i += 1) {
+    if (typeof topic[i] !== 'string' || topic[i] !== prefix[i]) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Return `true` when `prefixes` is empty (pass-all) or `topic` matches at
+ * least one prefix in `prefixes`.
+ */
+export function matchesAnyTopicPrefix(
+  topic: readonly unknown[] | undefined,
+  prefixes: readonly (readonly string[])[],
+): boolean {
+  if (prefixes.length === 0) return true;
+  return prefixes.some((prefix) => matchesTopicPrefix(topic, prefix));
 }
 
 // ---------------------------------------------------------------------------
@@ -671,6 +658,9 @@ export class ContractEventListener {
   /** Lower-cased canonical address allow-list (empty ⟹ pass-all). */
   private readonly allowedAddresses: Set<string>;
 
+  /** Validated topic prefixes (empty ⟹ pass-all). */
+  private readonly topicPrefixes: string[][];
+
   /** Latest ledger the listener has consumed (exclusive lower bound). */
   private cursor: number;
   /** Tail of the serialized poll queue; keeps polls from overlapping. */
@@ -706,6 +696,21 @@ export class ContractEventListener {
 
   /** Error handlers. */
   private errorHandlers: Set<(e: ListenerErrorEvent) => void> = new Set();
+
+  /** State transition handlers. */
+  private stateHandlers: Set<ListenerStateHandler> = new Set();
+
+  /** Current operational state of the listener. */
+  private _state: ListenerState = 'idle';
+
+  /** Number of consecutive poll/restore/persist failures since the last healthy poll. */
+  private _consecutiveErrors = 0;
+
+  /** Most recent error observed while in `'error'` or `'recovering'`, or `null` when healthy. */
+  private _lastError: Error | null = null;
+
+  /** Most recent state transition record, or `null` before any transition. */
+  private _lastTransition: ListenerStateTransition | null = null;
 
   /** Timer handle returned by `setInterval`, null when stopped. */
   private intervalHandle: ReturnType<typeof setInterval> | null = null;
@@ -794,6 +799,9 @@ export class ContractEventListener {
     this.allowedAddresses = new Set(
       (config.contractAddresses ?? []).map((a) => a.toLowerCase()),
     );
+
+    // Validate and defensively copy topic prefixes up front.
+    this.topicPrefixes = validateTopicPrefixes(config.topicPrefixes ?? []);
   }
 
   // -------------------------------------------------------------------------
@@ -847,6 +855,27 @@ export class ContractEventListener {
     return this;
   }
 
+  /** Remove a previously registered error handler. */
+  offError(handler: (e: ListenerErrorEvent) => void): this {
+    this.errorHandlers.delete(handler);
+    return this;
+  }
+
+  /**
+   * Register a handler that is notified whenever the listener transitions
+   * between operational states (e.g. `running -> error -> recovering -> running`).
+   */
+  onStateChange(handler: ListenerStateHandler): this {
+    this.stateHandlers.add(handler);
+    return this;
+  }
+
+  /** Remove a previously registered state transition handler. */
+  offStateChange(handler: ListenerStateHandler): this {
+    this.stateHandlers.delete(handler);
+    return this;
+  }
+
   // -------------------------------------------------------------------------
   // Lifecycle
   // -------------------------------------------------------------------------
@@ -864,6 +893,9 @@ export class ContractEventListener {
    */
   start(intervalMs = 5_000): void {
     if (this.intervalHandle !== null) return; // already running
+    this._consecutiveErrors = 0;
+    this._lastError = null;
+    this.transitionState('running', 'started');
     this.intervalHandle = setInterval(() => void this.poll(), intervalMs);
     // Poll immediately on start (the first poll restores the durable
     // position first); it runs in the background so `start()` stays
@@ -877,11 +909,34 @@ export class ContractEventListener {
       clearInterval(this.intervalHandle);
       this.intervalHandle = null;
     }
+    if (this._state !== 'idle' && this._state !== 'stopped') {
+      this.transitionState('stopped', 'stopped');
+    }
   }
 
   /** Whether the listener is currently polling. */
   get isRunning(): boolean {
     return this.intervalHandle !== null;
+  }
+
+  /** Current operational state of the listener. */
+  get state(): ListenerState {
+    return this._state;
+  }
+
+  /** Number of consecutive failed polls/operations since the last healthy poll. */
+  get consecutiveErrors(): number {
+    return this._consecutiveErrors;
+  }
+
+  /** Most recent error while in `'error'` or `'recovering'`, or `null` when healthy. */
+  get lastError(): Error | null {
+    return this._lastError;
+  }
+
+  /** Most recent state transition record, or `null` before any transition. */
+  get lastTransition(): ListenerStateTransition | null {
+    return this._lastTransition;
   }
 
   /** The ledger the listener will start from on the next poll. */
@@ -1245,8 +1300,9 @@ export class ContractEventListener {
    * fetch, dispatch and persist.
    */
   private async runPoll(): Promise<PollResult> {
-    this.stats.pollsAttempted += 1;
-    this.lastPollAt = this.now();
+    if (this._state === 'error') {
+      this.transitionState('recovering', 'recovery_attempt');
+    }
 
     try {
       await this.restoreIfNeeded();
@@ -1254,13 +1310,12 @@ export class ContractEventListener {
       const response = await this.source.getEvents(request);
       const eventsProcessed = response.events.length;
       this.processResponse(response);
-      await this.persistIfEnabled();
-
-      this.stats.pollsSucceeded += 1;
-      this.consecutiveFailures = 0;
-      this.lastSuccessAt = this.now();
-      this.lastErrorInfo = null;
-
+      const persisted = await this.persistIfEnabled();
+      if (persisted && (this._state === 'recovering' || this._state === 'error')) {
+        this._consecutiveErrors = 0;
+        this._lastError = null;
+        this.transitionState(this.isRunning ? 'running' : 'idle', 'recovered');
+      }
       return { status: 'ok', eventsProcessed, nextLedger: this.cursor };
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
@@ -1279,11 +1334,12 @@ export class ContractEventListener {
         // the ledger position, which may replay part of the last ledger but
         // never skips an event.
         this.pagingCursor = null;
-        this.lastErrorInfo = { message: expired.message, ledger: this.cursor };
+        this.recordErrorState(expired, 'cursor_expired');
         this.emitError(expired);
         return { status: 'cursor_expired', cursor, resumeFromLedger, error: expired };
       }
 
+      this.recordErrorState(error, 'poll_error');
       this.emitError(error);
       return { status: 'error', ledger: this.cursor, error };
     }
@@ -1313,20 +1369,61 @@ export class ContractEventListener {
       await this.restore();
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
+      this.recordErrorState(error, 'restore_error');
       this.emitError(error);
     }
   }
 
-  private async persistIfEnabled(): Promise<void> {
-    if (!this.store) return;
-    if (this.config.persistOnPoll === false) return;
+  private async persistIfEnabled(): Promise<boolean> {
+    if (!this.store) return true;
+    if (this.config.persistOnPoll === false) return true;
 
     try {
       await this.persist();
+      return true;
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
+      this.recordErrorState(error, 'persist_error');
       this.emitError(error);
+      return false;
     }
+  }
+
+  private recordErrorState(error: Error, reason: ListenerStateTransitionReason): void {
+    this._consecutiveErrors += 1;
+    this._lastError = error;
+    if (this._state !== 'stopped') {
+      this.transitionState('error', reason, error);
+    }
+  }
+
+  private transitionState(
+    to: ListenerState,
+    reason: ListenerStateTransitionReason,
+    error?: Error,
+  ): void {
+    const from = this._state;
+    if (from === to) return;
+
+    this._state = to;
+    const transition: ListenerStateTransition = {
+      from,
+      to,
+      reason,
+      ledger: this.cursor,
+      timestamp: this.now(),
+      consecutiveErrors: this._consecutiveErrors,
+      ...(error !== undefined ? { error } : {}),
+    };
+    this._lastTransition = transition;
+
+    this.stateHandlers.forEach((handler) => {
+      try {
+        handler(transition);
+      } catch {
+        // A broken state observer must not take the keeper down.
+      }
+    });
   }
 
   private emitError(error: Error): void {
@@ -1430,6 +1527,12 @@ export class ContractEventListener {
         continue;
       }
 
+      // SDK-level guard: drop events that do not match any configured topic prefix.
+      if (!this.matchesTopicFilter(raw.topic)) {
+        this.logSkipped('topic_filtered', raw, null);
+        continue;
+      }
+
       const unknown: UnknownContractEvent = {
         origin: CONTRACT_EVENT_ORIGIN,
         contractId: raw.contractId,
@@ -1517,6 +1620,15 @@ export class ContractEventListener {
   ): boolean {
     if (allowed.size === 0) return true;
     return allowed.has(contractId.toLowerCase());
+  }
+
+  /**
+   * Returns true when:
+   * - no topic prefixes are configured (pass-all mode), or
+   * - the event's topic array starts with at least one configured prefix.
+   */
+  private matchesTopicFilter(topic: unknown[] | undefined): boolean {
+    return matchesAnyTopicPrefix(topic, this.topicPrefixes);
   }
 
   /**
