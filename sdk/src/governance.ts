@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Governance SDK Module
  * 
  * Provides JavaScript/TypeScript interface for the Stellar Yield Governance system.
@@ -15,6 +15,10 @@ import {
   scValToNative, 
   Contract
 } from 'stellar-sdk';
+import {
+  DEFAULT_CONFIRMATION_POLL_INTERVAL_MS,
+  validateConfirmationTiming,
+} from './utils/transaction';
 
 // ===== Configuration =====
 
@@ -405,6 +409,8 @@ export class GovernanceSDK {
   private votingEscrowContractId: string;
   private stakingContractId: string;
   private feeDistributorContractId: string;
+  private confirmationTimeoutMs: number;
+  private confirmationPollIntervalMs: number;
 
   /**
    * @param sorobanRpcUrl Soroban RPC endpoint for the target network.
@@ -413,16 +419,25 @@ export class GovernanceSDK {
    * @param contracts Optional contract ID overrides. Anything omitted falls
    *   back to `DEFAULT_GOVERNANCE_CONTRACTS` (environment-driven). Browser
    *   callers must pass these explicitly since they cannot read `process.env`.
+   * @param options Optional client-wide transaction confirmation timing defaults.
    */
   constructor(
     sorobanRpcUrl: string,
     networkPassphrase: string,
     keypair?: Keypair,
-    contracts: Partial<GovernanceContracts> = {}
+    contracts: Partial<GovernanceContracts> = {},
+    options: { confirmationTimeoutMs?: number; confirmationPollIntervalMs?: number } = {}
   ) {
+    const confirmationTimeoutMs = options.confirmationTimeoutMs ?? 60_000;
+    const confirmationPollIntervalMs =
+      options.confirmationPollIntervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
+    validateConfirmationTiming(confirmationTimeoutMs, confirmationPollIntervalMs);
+
     this.server = new SorobanRpc.Server(sorobanRpcUrl);
     this.networkPassphrase = networkPassphrase;
     this.keypair = keypair;
+    this.confirmationTimeoutMs = confirmationTimeoutMs;
+    this.confirmationPollIntervalMs = confirmationPollIntervalMs;
     this.governanceContractId = contracts.governance || DEFAULT_GOVERNANCE_CONTRACTS.governance;
     this.votingEscrowContractId = contracts.votingEscrow || DEFAULT_GOVERNANCE_CONTRACTS.votingEscrow;
     this.stakingContractId = contracts.staking || DEFAULT_GOVERNANCE_CONTRACTS.staking;
@@ -1531,8 +1546,9 @@ export class GovernanceSDK {
     transaction: Transaction,
     options: { timeoutMs?: number; pollIntervalMs?: number } = {}
   ): Promise<SubmittedTransaction> {
-    const timeoutMs = options.timeoutMs ?? 60_000;
-    const pollIntervalMs = options.pollIntervalMs ?? 1_000;
+    const timeoutMs = options.timeoutMs ?? this.confirmationTimeoutMs;
+    const pollIntervalMs = options.pollIntervalMs ?? this.confirmationPollIntervalMs;
+    validateConfirmationTiming(timeoutMs, pollIntervalMs);
 
     const sendResult = await this.server.sendTransaction(transaction);
     const hash = sendResult.hash;
