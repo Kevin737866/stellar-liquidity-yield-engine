@@ -95,7 +95,6 @@ stellar contract extend --source deployer --network testnet \
 stellar contract extend --source deployer --network testnet \
   --wasm-hash "$NEW_WASM_HASH" --ledgers-to-extend 535679
 
-# 2. Swap the code (admin only).
 # 2. Run the rollback readiness check below BEFORE swapping the code.
 
 # 3. Swap the code (admin only).
@@ -281,6 +280,7 @@ any persistent keys the migration touched. A new deployment needs the same
 check for every persistent entry written into the new address. The commands,
 threshold semantics and archival failure modes are in
 [Soroban TTL renewal operations](SOROBAN_TTL_RENEWAL.md).
+
 ## If an upgrade fails
 
 Recovery is a triage problem before it is a transaction problem: a failed
@@ -369,13 +369,6 @@ a no-op, and a failed rotation leaves the existing admin in place. Run
 - `tests/ttl_renewal_tests.rs` covers TTL creation, the strict extension
   threshold, `extend_to` as a floor, recovery of an archived persistent entry,
   and TTL preservation across an upgrade.
-- `tests/upgrade_tests.rs` covers all seven contracts: version recorded at
-  `initialize`, `migrate` reporting and idempotency, non-admin rejection of both
-  admin entrypoints, rejection of an unknown wasm hash, and a real code swap
-  through the host deployer (the contract's entrypoints stop existing, while the
-  address and storage survive).
-- Run `cargo test --test upgrade_tests --test ttl_renewal_tests`.
-- The tests build the "replacement" wasm bytes in-process
 - `tests/upgrade_tests.rs` covers all seven contracts: initialization status
   before and after `initialize`, version recorded at `initialize`, `migrate`
   reporting and idempotency, non-admin rejection of both
@@ -393,7 +386,6 @@ a no-op, and a failed rotation leaves the existing admin in place. Run
   rejected) and persistent-storage expiration boundaries: an entry is readable
   on its last live ledger, archived on the next one, and `extend_ttl` moves that
   boundary without losing the value.
-- Run `cargo test --test upgrade_tests`.
 - Cross-release SDK API compatibility is guarded by regression tests that pin the
   entrypoint surface (`upgrade`, `migrate`, `get_storage_version`) and the
   `contract_upgraded` / `contract_migrated` event shapes. A new release that
@@ -404,6 +396,7 @@ a no-op, and a failed rotation leaves the existing admin in place. Run
   unknown wasm hashes) are each covered explicitly.
 - The test builds the "replacement" wasm bytes in-process
   (`empty_contract_wasm`), so it needs no build artefact and runs in CI.
+- Run `cargo test --test upgrade_tests --test ttl_renewal_tests`.
 
 ## Staged validation tool
 
