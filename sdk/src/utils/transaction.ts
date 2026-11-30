@@ -1,10 +1,26 @@
 import { SorobanRpc } from 'stellar-sdk';
 
+export const DEFAULT_CONFIRMATION_TIMEOUT_MS = 30_000;
+export const DEFAULT_CONFIRMATION_POLL_INTERVAL_MS = 1_000;
+
 export interface WaitForTransactionOptions {
-  /** Maximum time (ms) to keep polling before giving up. Defaults to 30s. */
+  /** Maximum time (ms) to keep polling before giving up. Defaults to 30,000 ms. */
   timeoutMs?: number;
-  /** Delay (ms) between `getTransaction` polls. Defaults to 1s. */
+  /** Delay (ms) between `getTransaction` polls. Defaults to 1,000 ms. */
   intervalMs?: number;
+}
+
+/**
+ * Validate confirmation timeout and poll interval values.
+ * Rejects non-finite or non-positive values so callers fail fast on invalid config.
+ */
+export function validateConfirmationTiming(timeoutMs: number, intervalMs: number): void {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error(`Invalid confirmation timeoutMs: ${timeoutMs}. Must be a positive finite number.`);
+  }
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+    throw new Error(`Invalid confirmation poll intervalMs: ${intervalMs}. Must be a positive finite number.`);
+  }
 }
 
 /**
@@ -56,14 +72,16 @@ export async function waitForTransaction(
   hash: string,
   options: WaitForTransactionOptions = {},
 ): Promise<SorobanRpc.Api.GetTransactionResponse> {
-  const timeoutMs = options.timeoutMs ?? 30_000;
-  const intervalMs = options.intervalMs ?? 1_000;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_CONFIRMATION_TIMEOUT_MS;
+  const intervalMs = options.intervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
+  validateConfirmationTiming(timeoutMs, intervalMs);
+
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
     try {
       const result = await server.getTransaction(hash);
-      if (result) {
+      if (result && (result as any).status !== 'NOT_FOUND') {
         return result;
       }
     } catch {
@@ -76,5 +94,5 @@ export async function waitForTransaction(
     reason: 'timeout',
     context: { hash, timeoutMs, intervalMs },
   });
-  throw new Error(`Timed out waiting for transaction ${hash}`);
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for transaction ${hash}`);
 }
