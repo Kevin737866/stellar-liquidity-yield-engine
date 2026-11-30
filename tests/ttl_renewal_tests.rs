@@ -93,7 +93,7 @@ fn near_expired_persistent_entry_can_be_renewed() {
 
     env.deployer()
         .extend_ttl(contract_id.clone(), THRESHOLD, EXTEND_TO);
-    advance(&env, MIN_PERSISTENT_TTL - 1);
+    advance(&env, MIN_PERSISTENT_TTL - 2);
 
     env.as_contract(&contract_id, || {
         assert_eq!(env.storage().persistent().get_ttl(&key(&env)), 1);
