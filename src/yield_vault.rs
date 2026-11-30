@@ -10,6 +10,23 @@ use soroban_sdk::{
 /// bytes is enough for a short incident reference.
 pub const MAX_EMERGENCY_REASON_LENGTH: u32 = 256;
 
+/// Canonical Stellar zero-key Ed25519 account address (32 zero bytes).
+/// Rejected as a placeholder `pool_id` during vault initialization.
+pub const ZERO_ACCOUNT_ADDRESS: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+
+/// Canonical Stellar zero-hash contract address (32 zero bytes).
+/// Rejected as a placeholder `pool_id` during vault initialization.
+pub const ZERO_CONTRACT_ADDRESS: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
+
+/// Maximum allowed vault performance fee rate in basis points (20% = 2,000 bps).
+pub const MAX_FEE_RATE_BPS: u32 = 2_000;
+
+/// Maximum allowed harvest fee in basis points (10% = 1,000 bps).
+pub const MAX_HARVEST_FEE_BPS: u32 = 1_000;
+
+/// Maximum allowed withdrawal fee in basis points (5% = 500 bps).
+pub const MAX_WITHDRAWAL_FEE_BPS: u32 = 500;
+
 /// Typed failures of the yield vault.
 ///
 /// Anticipated invalid inputs - a caller who is not the admin, a deposit below
@@ -61,6 +78,18 @@ pub enum VaultError {
     EmergencyReasonRequired = 20,
     /// The emergency action reason exceeds [`MAX_EMERGENCY_REASON_LENGTH`].
     EmergencyReasonTooLong = 21,
+    /// `token_a` and `token_b` must refer to distinct token contracts.
+    IdenticalTokens = 22,
+    /// `pool_id` cannot be a zero/placeholder Stellar address.
+    InvalidPoolId = 23,
+    /// `fee_rate` exceeds [`MAX_FEE_RATE_BPS`].
+    FeeRateTooHigh = 24,
+    /// `harvest_fee` exceeds [`MAX_HARVEST_FEE_BPS`].
+    HarvestFeeTooHigh = 25,
+    /// `withdrawal_fee` exceeds [`MAX_WITHDRAWAL_FEE_BPS`].
+    WithdrawalFeeTooHigh = 26,
+    /// A harvest was attempted before the configured interval had elapsed.
+    HarvestTooEarly = 27,
 }
 
 #[contracttype]
@@ -185,13 +214,25 @@ pub const DUST_THRESHOLD: i128 = 1;
 /// through the timelock itself, so it cannot be shortened instantly.
 pub const DEFAULT_TIMELOCK_DELAY: u64 = 48 * 60 * 60;
 
+/// Minimum seconds between two vault harvests. Zero keeps the legacy behaviour
+/// (no on-chain cadence), so existing vaults and keepers keep working; an admin
+/// can opt in to a per-vault cadence with `set_harvest_interval` (Issue #261).
+pub const DEFAULT_HARVEST_INTERVAL: u64 = 0;
+
 // The contract's entrypoints are exported only when the vault itself is the
 // contract being deployed. The rebalance engine depends on this module's types
 // (and on nothing else here), and a wasm binary cannot export two contracts.
 #[cfg(feature = "yield-vault")]
 #[contractimpl]
 impl YieldVault {
-    /// Initialize a new yield vault
+    /// Initialize a new yield vault.
+    ///
+    /// # Invariants
+    /// - `token_a` and `token_b` must be distinct addresses (`VaultError::IdenticalTokens`).
+    /// - `pool_id` must not be a zero/placeholder address (`VaultError::InvalidPoolId`).
+    /// - Fee parameters (in basis points) must stay within their documented ceilings:
+    ///   `fee_rate <= MAX_FEE_RATE_BPS`, `harvest_fee <= MAX_HARVEST_FEE_BPS`,
+    ///   and `withdrawal_fee <= MAX_WITHDRAWAL_FEE_BPS`.
     pub fn initialize(
         env: Env,
         admin: Address,
@@ -205,6 +246,26 @@ impl YieldVault {
         withdrawal_fee: u32,
         treasury: Address,
     ) {
+        if token_a == token_b {
+            panic_with_error!(&env, VaultError::IdenticalTokens);
+        }
+
+        let zero_account = Address::from_string(&String::from_str(&env, ZERO_ACCOUNT_ADDRESS));
+        let zero_contract = Address::from_string(&String::from_str(&env, ZERO_CONTRACT_ADDRESS));
+        if pool_id == zero_account || pool_id == zero_contract {
+            panic_with_error!(&env, VaultError::InvalidPoolId);
+        }
+
+        if fee_rate > MAX_FEE_RATE_BPS {
+            panic_with_error!(&env, VaultError::FeeRateTooHigh);
+        }
+        if harvest_fee > MAX_HARVEST_FEE_BPS {
+            panic_with_error!(&env, VaultError::HarvestFeeTooHigh);
+        }
+        if withdrawal_fee > MAX_WITHDRAWAL_FEE_BPS {
+            panic_with_error!(&env, VaultError::WithdrawalFeeTooHigh);
+        }
+
         let vault_info = VaultInfo {
             name: name.clone(),
             token_a: token_a.clone(),
@@ -278,6 +339,11 @@ impl YieldVault {
         crate::upgrade::update_wasm(&env, &admin, new_wasm_hash);
     }
 
+    /// Return whether this contract has been initialized.
+    pub fn is_initialized(env: Env) -> bool {
+        crate::upgrade::is_initialized(&env)
+    }
+
     /// Storage schema version of this contract's stored data.
     pub fn get_storage_version(env: Env) -> u32 {
         crate::upgrade::storage_version(&env)
@@ -288,6 +354,32 @@ impl YieldVault {
     pub fn migrate(env: Env, admin: Address) -> u32 {
         Self::require_admin(&env, admin.clone());
         crate::upgrade::mark_migrated(&env, &admin)
+    }
+
+    /// Record the checksum and provenance of the release artifact this
+    /// contract runs (admin only). See [crate::upgrade::ReleaseRecord].
+    pub fn record_release(
+        env: Env,
+        admin: Address,
+        wasm_hash: soroban_sdk::BytesN<32>,
+        artifact_checksum: soroban_sdk::BytesN<32>,
+        release_version: soroban_sdk::String,
+        source_commit: soroban_sdk::String,
+    ) -> crate::upgrade::ReleaseRecord {
+        Self::require_admin(&env, admin.clone());
+        crate::upgrade::record_release(
+            &env,
+            &admin,
+            wasm_hash,
+            artifact_checksum,
+            release_version,
+            source_commit,
+        )
+    }
+
+    /// The release record written by `record_release`, if one exists.
+    pub fn get_release_record(env: Env) -> Option<crate::upgrade::ReleaseRecord> {
+        crate::upgrade::release_record(&env)
     }
 
     /// Deposit tokens into the vault in exchange for vault shares.
@@ -560,6 +652,17 @@ impl YieldVault {
         let vault_info = Self::get_vault_info(env.clone());
         let mut metrics = Self::get_metrics(env.clone());
 
+        let interval = Self::get_harvest_interval(env.clone());
+        let elapsed = env
+            .ledger()
+            .timestamp()
+            .saturating_sub(metrics.last_harvest);
+        require!(
+            &env,
+            interval == 0 || elapsed >= interval,
+            VaultError::HarvestTooEarly
+        );
+
         // Claim rewards from AMM pool (simplified - would call AMM contract)
         // This is a placeholder for actual reward claiming logic
         let rewards_a = Self::calculate_pending_rewards(&env, &vault_info.pool_id);
@@ -575,10 +678,6 @@ impl YieldVault {
 
             // Derive an annualized APY from this harvest's yield (net rewards vs the
             // vault's value before reinvestment) over the elapsed wall-clock time.
-            let elapsed = env
-                .ledger()
-                .timestamp()
-                .saturating_sub(metrics.last_harvest);
             let prev_value = metrics.tvl;
             let reward_value = Self::value_in_usd(&env, net_rewards_a, net_rewards_b);
             if elapsed > 0 && prev_value > 0 && reward_value > 0 {
@@ -760,6 +859,46 @@ impl YieldVault {
             (Symbol::new(&env, "withdraw_pacing_updated"),),
             (admin, user_max_bps, vault_max_bps, window_seconds),
         );
+    }
+
+    // ============ HARVEST CADENCE (Issue #261) ============
+
+    /// Minimum seconds between harvests for this vault. Zero means no cadence.
+    pub fn get_harvest_interval(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&Symbol::new(&env, "harvest_interval"))
+            .unwrap_or(DEFAULT_HARVEST_INTERVAL)
+    }
+
+    /// Set this vault's harvest interval in seconds (admin only). Zero restores
+    /// the legacy behaviour of unlimited permissionless harvests.
+    pub fn set_harvest_interval(env: Env, admin: Address, interval_seconds: u64) {
+        Self::require_admin(&env, admin.clone());
+        env.storage()
+            .instance()
+            .set(&Symbol::new(&env, "harvest_interval"), &interval_seconds);
+
+        env.events().publish(
+            (Symbol::new(&env, "harvest_interval_updated"),),
+            (admin, interval_seconds),
+        );
+    }
+
+    /// Seconds remaining before the next harvest is allowed; zero when it is.
+    pub fn get_seconds_until_next_harvest(env: Env) -> u64 {
+        let interval = Self::get_harvest_interval(env.clone());
+        if interval == 0 {
+            return 0;
+        }
+
+        let last = Self::get_metrics(env.clone()).last_harvest;
+        interval.saturating_sub(env.ledger().timestamp().saturating_sub(last))
+    }
+
+    /// Whether a harvest is currently allowed by this vault's cadence.
+    pub fn can_harvest(env: Env) -> bool {
+        Self::get_seconds_until_next_harvest(env) == 0
     }
 
     /// One user's withdrawal consumption in the current window.
@@ -1793,6 +1932,118 @@ mod tests {
         assert_eq!(token_b_client.balance(&admin), 0);
     }
 
+    // ============ HARVEST CADENCE TESTS (Issue #261) ============
+
+    #[test]
+    fn test_harvest_interval_defaults_to_zero() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, _, _, _, _, _, _, _) = setup(&env, 0, 0, 0);
+
+        assert_eq!(vault.get_harvest_interval(), DEFAULT_HARVEST_INTERVAL);
+        assert!(vault.can_harvest());
+        assert_eq!(vault.get_seconds_until_next_harvest(), 0);
+    }
+
+    #[test]
+    fn test_set_harvest_interval_is_admin_only() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, _, _, _, _, _, admin, _) = setup(&env, 0, 0, 0);
+        let stranger = Address::generate(&env);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vault.set_harvest_interval(&stranger, &3_600);
+        }));
+        assert!(result.is_err());
+        assert_eq!(vault.get_harvest_interval(), DEFAULT_HARVEST_INTERVAL);
+
+        vault.set_harvest_interval(&admin, &3_600);
+        assert_eq!(vault.get_harvest_interval(), 3_600);
+    }
+
+    #[test]
+    fn test_harvest_interval_blocks_early_harvests() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        env.ledger().set_timestamp(1_000);
+        let (
+            vault,
+            _token_a_client,
+            _token_b_client,
+            token_a_admin,
+            token_b_admin,
+            user,
+            admin,
+            _treasury,
+        ) = setup(&env, 0, 0, 0);
+
+        token_a_admin.mint(&user, &1_000);
+        token_b_admin.mint(&user, &1_000);
+        vault.deposit(&user, &1_000, &1_000, &0);
+        vault.set_harvest_interval(&admin, &3_600);
+
+        assert_eq!(vault.get_seconds_until_next_harvest(), 3_600);
+        assert!(!vault.can_harvest());
+
+        let err = vault.try_harvest(&user).unwrap_err().unwrap();
+        assert_eq!(err, VaultError::HarvestTooEarly.into());
+
+        env.ledger().set_timestamp(1_000 + 3_600);
+        assert!(vault.can_harvest());
+        assert_eq!(vault.get_seconds_until_next_harvest(), 0);
+        vault.harvest(&user);
+
+        assert_eq!(vault.get_metrics().last_harvest, 4_600);
+        assert_eq!(vault.get_seconds_until_next_harvest(), 3_600);
+    }
+
+    #[test]
+    fn test_harvest_interval_can_be_tuned_and_disabled() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        env.ledger().set_timestamp(1_000);
+        let (
+            vault,
+            _token_a_client,
+            _token_b_client,
+            token_a_admin,
+            token_b_admin,
+            user,
+            admin,
+            _treasury,
+        ) = setup(&env, 0, 0, 0);
+
+        token_a_admin.mint(&user, &1_000);
+        token_b_admin.mint(&user, &1_000);
+        vault.deposit(&user, &1_000, &1_000, &0);
+
+        vault.set_harvest_interval(&admin, &3_600);
+        env.ledger().set_timestamp(4_600);
+        vault.harvest(&user);
+
+        env.ledger().set_timestamp(4_700);
+        assert_eq!(vault.get_seconds_until_next_harvest(), 3_500);
+        vault.set_harvest_interval(&admin, 0);
+
+        assert!(vault.can_harvest());
+        vault.harvest(&user);
+    }
+
+    #[test]
+    fn test_harvest_interval_is_per_vault() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault_a, _, _, _, _, _, admin_a, _) = setup(&env, 0, 0, 0);
+        let (vault_b, _, _, _, _, _, admin_b, _) = setup(&env, 0, 0, 0);
+
+        vault_a.set_harvest_interval(&admin_a, &3_600);
+        vault_b.set_harvest_interval(&admin_b, &86_400);
+
+        assert_eq!(vault_a.get_harvest_interval(), 3_600);
+        assert_eq!(vault_b.get_harvest_interval(), 86_400);
+    }
+
     #[test]
     fn test_withdrawal_fee_does_not_reach_the_admin() {
         let env = Env::default();
@@ -2329,20 +2580,24 @@ mod tests {
             apy: 2_500,
         };
 
-        env.storage()
-            .instance()
-            .set(&Symbol::new(&env, "harvest_snapshot"), &snapshot);
-        env.storage().instance().set(
-            &Symbol::new(&env, "metrics"),
-            &VaultMetrics {
-                total_shares: 10,
-                total_amount_a: 5_000,
-                total_amount_b: 5_000,
-                apy: 0,
-                tvl: 10_000,
-                last_harvest: 1_000,
-            },
-        );
+        // The snapshot and metrics live in the vault's own storage, so they can
+        // only be written from inside its contract context.
+        env.as_contract(&vault.address, || {
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "harvest_snapshot"), &snapshot);
+            env.storage().instance().set(
+                &Symbol::new(&env, "metrics"),
+                &VaultMetrics {
+                    total_shares: 10,
+                    total_amount_a: 5_000,
+                    total_amount_b: 5_000,
+                    apy: 0,
+                    tvl: 10_000,
+                    last_harvest: 1_000,
+                },
+            );
+        });
 
         env.ledger().set_timestamp(20_000);
 
@@ -2555,5 +2810,148 @@ mod tests {
             <(Address, String)>::try_from_val(&env, &last_event_data(&env)).unwrap();
         assert_eq!(published_reason, reason);
         assert!(env.as_contract(&vault.address, || YieldVault::is_paused(env.clone())));
+    }
+
+    // ==================== Initialization validation (#219 / #220 / #221) ====================
+
+    #[test]
+    fn test_initialize_rejects_identical_tokens() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let vault_id = env.register(YieldVault, ());
+        let vault = YieldVaultClient::new(&env, &vault_id);
+
+        let admin = Address::generate(&env);
+        let token = Address::generate(&env);
+        let pool_id = Address::generate(&env);
+        let treasury = Address::generate(&env);
+
+        let err = vault
+            .try_initialize(
+                &admin,
+                &Symbol::new(&env, "DupTokenVault"),
+                &token,
+                &token,
+                &pool_id,
+                &1,
+                &100,
+                &50,
+                &25,
+                &treasury,
+            )
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(err, VaultError::IdenticalTokens.into());
+    }
+
+    #[test]
+    fn test_initialize_rejects_zero_placeholder_pool_ids() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+
+        let admin = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+        let treasury = Address::generate(&env);
+
+        for zero_str in [ZERO_ACCOUNT_ADDRESS, ZERO_CONTRACT_ADDRESS] {
+            let vault_id = env.register(YieldVault, ());
+            let vault = YieldVaultClient::new(&env, &vault_id);
+            let zero_pool = Address::from_string(&String::from_str(&env, zero_str));
+
+            let err = vault
+                .try_initialize(
+                    &admin,
+                    &Symbol::new(&env, "ZeroPoolVault"),
+                    &token_a,
+                    &token_b,
+                    &zero_pool,
+                    &1,
+                    &100,
+                    &50,
+                    &25,
+                    &treasury,
+                )
+                .unwrap_err()
+                .unwrap();
+            assert_eq!(err, VaultError::InvalidPoolId.into());
+        }
+    }
+
+    #[test]
+    fn test_initialize_accepts_fees_at_documented_ceilings() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let vault_id = env.register(YieldVault, ());
+        let vault = YieldVaultClient::new(&env, &vault_id);
+
+        let admin = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+        let pool_id = Address::generate(&env);
+        let treasury = Address::generate(&env);
+
+        vault.initialize(
+            &admin,
+            &Symbol::new(&env, "MaxFeeVault"),
+            &token_a,
+            &token_b,
+            &pool_id,
+            &1,
+            &MAX_FEE_RATE_BPS,
+            &MAX_HARVEST_FEE_BPS,
+            &MAX_WITHDRAWAL_FEE_BPS,
+            &treasury,
+        );
+
+        let info = vault.get_vault_info();
+        assert_eq!(info.fee_rate, MAX_FEE_RATE_BPS);
+        assert_eq!(info.harvest_fee, MAX_HARVEST_FEE_BPS);
+        assert_eq!(info.withdrawal_fee, MAX_WITHDRAWAL_FEE_BPS);
+    }
+
+    #[test]
+    fn test_initialize_rejects_fees_above_documented_ceilings() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+
+        let admin = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+        let pool_id = Address::generate(&env);
+        let treasury = Address::generate(&env);
+
+        let cases = [
+            (MAX_FEE_RATE_BPS + 1, 0, 0, VaultError::FeeRateTooHigh),
+            (0, MAX_HARVEST_FEE_BPS + 1, 0, VaultError::HarvestFeeTooHigh),
+            (
+                0,
+                0,
+                MAX_WITHDRAWAL_FEE_BPS + 1,
+                VaultError::WithdrawalFeeTooHigh,
+            ),
+        ];
+
+        for (fee_rate, harvest_fee, withdrawal_fee, expected_err) in cases {
+            let vault_id = env.register(YieldVault, ());
+            let vault = YieldVaultClient::new(&env, &vault_id);
+
+            let err = vault
+                .try_initialize(
+                    &admin,
+                    &Symbol::new(&env, "BadFeeVault"),
+                    &token_a,
+                    &token_b,
+                    &pool_id,
+                    &1,
+                    &fee_rate,
+                    &harvest_fee,
+                    &withdrawal_fee,
+                    &treasury,
+                )
+                .unwrap_err()
+                .unwrap();
+            assert_eq!(err, expected_err.into());
+        }
     }
 }

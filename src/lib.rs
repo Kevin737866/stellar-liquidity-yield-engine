@@ -13,7 +13,9 @@
 // occur on-chain.
 #![allow(ambiguous_glob_reexports)]
 
-use soroban_sdk::{contract, contracterror, contractimpl, Address, Env, Symbol};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, Symbol,
+};
 
 /// Typed failures of the umbrella engine contract.
 ///
@@ -58,7 +60,7 @@ macro_rules! require {
 // Each contract is behind its own feature: a wasm binary can export only one
 // contract's entrypoints, because Soroban exports them under their plain
 // function names. See the `[features]` section of `Cargo.toml`.
-mod upgrade;
+pub mod upgrade;
 
 // The vault module is also compiled for a rebalance-engine build, which needs
 // `VaultInfo` for its vault client but must not export the vault's entrypoints.
@@ -169,9 +171,14 @@ impl StellarLiquidityYieldEngine {
 
     /// Replace this contract's code in place, keeping its address and storage
     /// (admin only). See [crate::upgrade] and `docs/UPGRADING.md`.
-    pub fn upgrade(env: Env, admin: Address, new_wasm_hash: soroban_sdk::BytesN<32>) {
+    pub fn upgrade(env: Env, admin: Address, new_wasm_hash: BytesN<32>) {
         Self::require_admin(&env, admin.clone());
         crate::upgrade::update_wasm(&env, &admin, new_wasm_hash);
+    }
+
+    /// Return whether this contract has been initialized.
+    pub fn is_initialized(env: Env) -> bool {
+        crate::upgrade::is_initialized(&env)
     }
 
     /// Storage schema version of this contract's stored data.
@@ -184,6 +191,32 @@ impl StellarLiquidityYieldEngine {
     pub fn migrate(env: Env, admin: Address) -> u32 {
         Self::require_admin(&env, admin.clone());
         crate::upgrade::mark_migrated(&env, &admin)
+    }
+
+    /// Record the checksum and provenance of the release artifact this
+    /// contract runs (admin only). See [crate::upgrade::ReleaseRecord].
+    pub fn record_release(
+        env: Env,
+        admin: Address,
+        wasm_hash: soroban_sdk::BytesN<32>,
+        artifact_checksum: soroban_sdk::BytesN<32>,
+        release_version: soroban_sdk::String,
+        source_commit: soroban_sdk::String,
+    ) -> crate::upgrade::ReleaseRecord {
+        Self::require_admin(&env, admin.clone());
+        crate::upgrade::record_release(
+            &env,
+            &admin,
+            wasm_hash,
+            artifact_checksum,
+            release_version,
+            source_commit,
+        )
+    }
+
+    /// The release record written by `record_release`, if one exists.
+    pub fn get_release_record(env: Env) -> Option<crate::upgrade::ReleaseRecord> {
+        crate::upgrade::release_record(&env)
     }
 
     /// Check if contract is paused
@@ -255,6 +288,10 @@ impl StellarLiquidityYieldEngine {
     ///
     /// Fails with [`EngineError::NotInitialized`] when the contract has not
     /// been initialized, instead of an opaque storage panic.
+    ///
+    /// Role rotation: `update_admin` replaces the admin in a single step and
+    /// requires the current admin to authorize it. Rotations are not paused
+    /// by the emergency switch, so a compromised admin can always be replaced.
     pub fn get_admin(env: Env) -> Address {
         env.storage()
             .instance()

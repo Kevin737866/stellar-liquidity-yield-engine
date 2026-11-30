@@ -1,7 +1,7 @@
 use soroban_sdk::token::TokenClient;
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, panic_with_error, Address, Env, Map,
-    Symbol, Vec,
+    contract, contracterror, contractimpl, contracttype, panic_with_error, unwrap::UnwrapOptimized,
+    Address, Env, Map, Symbol, Vec,
 };
 
 /// Typed failures of the rebalance engine.
@@ -30,6 +30,8 @@ pub enum RebalanceError {
     AllocationsMustSumTo100Percent = 8,
     /// The published APY exceeds [`MAX_APY_BPS`].
     ApyOutOfRange = 9,
+    /// An allocation references a pool that has not been registered as known.
+    UnknownPool = 10,
 }
 
 /// The single vault call this engine makes.
@@ -53,6 +55,20 @@ pub const DEFAULT_MAX_APY_AGE: u64 = 86_400;
 /// Default number of rejected observations that excludes a pool from routing
 /// until its feed is accepted again (Issue #289).
 pub const DEFAULT_FEED_FAILURE_THRESHOLD: u32 = 3;
+
+/// Data-age snapshot of a pool's oracle feed (Issue #293).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeedDataAge {
+    /// Ledger timestamp of the most recent observation (0 when never published).
+    pub updated_at: u64,
+    /// Seconds elapsed since that observation (0 when never published).
+    pub age_seconds: u64,
+    /// Age after which the observation is considered stale.
+    pub max_age_seconds: u64,
+    /// Whether the observation is within `max_age_seconds` and was published.
+    pub fresh: bool,
+}
 
 /// Number of consecutive failed rebalances that trips the circuit breaker.
 pub const EMERGENCY_STOP_WINDOW: u32 = 3;
@@ -93,6 +109,15 @@ pub struct RebalanceProposal {
     pub timestamp: u64,
     /// Minimum acceptable output (in the moved unit) enforced at execution time.
     pub min_output: i128,
+    /// Projected impermanent-loss exposure of the strategy after the move, in
+    /// basis points (10000 = 100%).
+    ///
+    /// Built by `analyze_rebalance_opportunities` as the allocation-weighted
+    /// average of every pool's `impermanent_loss_risk` with the moved slice
+    /// re-weighted to the destination pool, so an operator can judge the move's
+    /// `expected_apy_improvement` against the IL the position would carry. The
+    /// estimate is advisory: execution does not depend on it.
+    pub post_rebalance_il_bps: u32,
 }
 
 #[contracttype]
@@ -240,6 +265,10 @@ impl RebalanceEngine {
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "pool_apy"), &apy_registry);
+        let known_pools: Map<Address, bool> = Map::new(&env);
+        env.storage()
+            .instance()
+            .set(&Symbol::new(&env, "known_pools"), &known_pools);
         let keepers: Vec<Address> = Vec::new(&env);
         env.storage()
             .instance()
@@ -263,6 +292,11 @@ impl RebalanceEngine {
         crate::upgrade::update_wasm(&env, &admin, new_wasm_hash);
     }
 
+    /// Return whether this contract has been initialized.
+    pub fn is_initialized(env: Env) -> bool {
+        crate::upgrade::is_initialized(&env)
+    }
+
     /// Storage schema version of this contract's stored data.
     pub fn get_storage_version(env: Env) -> u32 {
         crate::upgrade::storage_version(&env)
@@ -273,6 +307,32 @@ impl RebalanceEngine {
     pub fn migrate(env: Env, admin: Address) -> u32 {
         Self::require_admin(&env, admin.clone());
         crate::upgrade::mark_migrated(&env, &admin)
+    }
+
+    /// Record the checksum and provenance of the release artifact this
+    /// contract runs (admin only). See [crate::upgrade::ReleaseRecord].
+    pub fn record_release(
+        env: Env,
+        admin: Address,
+        wasm_hash: soroban_sdk::BytesN<32>,
+        artifact_checksum: soroban_sdk::BytesN<32>,
+        release_version: soroban_sdk::String,
+        source_commit: soroban_sdk::String,
+    ) -> crate::upgrade::ReleaseRecord {
+        Self::require_admin(&env, admin.clone());
+        crate::upgrade::record_release(
+            &env,
+            &admin,
+            wasm_hash,
+            artifact_checksum,
+            release_version,
+            source_commit,
+        )
+    }
+
+    /// The release record written by `record_release`, if one exists.
+    pub fn get_release_record(env: Env) -> Option<crate::upgrade::ReleaseRecord> {
+        crate::upgrade::release_record(&env)
     }
 
     /// Create a new rebalance strategy
@@ -387,6 +447,12 @@ impl RebalanceEngine {
                     Self::find_better_pools(&env, &allocation, &strategy, current_apy);
 
                 for better_pool in better_pools {
+                    let post_rebalance_il_bps = Self::project_post_rebalance_il(
+                        &strategy,
+                        &allocation.pool_id,
+                        &better_pool.pool_id,
+                        allocation.allocation_percent,
+                    );
                     let proposal = RebalanceProposal {
                         from_pool: allocation.pool_id.clone(),
                         to_pool: better_pool.pool_id,
@@ -396,6 +462,7 @@ impl RebalanceEngine {
                         estimated_gas_cost: Self::estimate_gas_cost(&env),
                         timestamp: env.ledger().timestamp(),
                         min_output: 0,
+                        post_rebalance_il_bps,
                     };
                     proposals.push_back(proposal);
                 }
@@ -417,6 +484,7 @@ impl RebalanceEngine {
         // single window. Only successful rebalances consume the budget.
         let moved_amount = proposal.amount_a + proposal.amount_b;
         if moved_amount > 0 && !Self::pacing_allows(&env, &proposal.from_pool, moved_amount) {
+            Self::record_failed_attempt(&env, &proposal);
             return false;
         }
 
@@ -425,6 +493,7 @@ impl RebalanceEngine {
         // as the only safeguard: the bound carried on the proposal must still
         // hold against the configured maximum slippage.
         if !Self::slippage_allows(&env, &proposal) {
+            Self::record_failed_attempt(&env, &proposal);
             return false;
         }
 
@@ -459,6 +528,27 @@ impl RebalanceEngine {
         Self::add_to_history(&env, history_entry);
 
         success
+    }
+
+    /// Record an attempt that was rejected before any token moved.
+    ///
+    /// A rejection is a failed rebalance, not a no-op: the circuit breaker
+    /// counts consecutive failures from the history, so dropping rejected
+    /// attempts would let a repeatedly rejected keeper mask a broken strategy.
+    fn record_failed_attempt(env: &Env, proposal: &RebalanceProposal) {
+        let apy = Self::get_pool_current_apy(env.clone(), proposal.from_pool.clone());
+        Self::add_to_history(
+            env,
+            RebalanceHistory {
+                timestamp: env.ledger().timestamp(),
+                from_pool: proposal.from_pool.clone(),
+                to_pool: proposal.to_pool.clone(),
+                amount_moved: proposal.amount_a + proposal.amount_b,
+                apy_before: apy,
+                apy_after: apy,
+                success: false,
+            },
+        );
     }
 
     /// Current maximum slippage tolerated at execution time, in basis points.
@@ -517,7 +607,8 @@ impl RebalanceEngine {
     }
 
     /// Validate that allocations are non-empty, each within bounds (<= 10000 bps),
-    /// and that the percentages sum to exactly 10000 bps (100%).
+    /// that they sum to exactly 10000 bps (100%), and - once the pool registry
+    /// has been populated - that every referenced pool is known (Issue #279).
     fn validate_allocations(env: &Env, allocations: &Vec<PoolAllocation>) {
         require!(
             env,
@@ -525,6 +616,7 @@ impl RebalanceEngine {
             RebalanceError::EmptyAllocations
         );
 
+        let known_pools = Self::get_known_pools_map(env);
         let mut total_bps: u64 = 0;
         for allocation in allocations.iter() {
             require!(
@@ -532,6 +624,13 @@ impl RebalanceEngine {
                 allocation.allocation_percent <= 10000,
                 RebalanceError::AllocationOutOfRange
             );
+            if !known_pools.is_empty() {
+                require!(
+                    env,
+                    known_pools.contains_key(allocation.pool_id.clone()),
+                    RebalanceError::UnknownPool
+                );
+            }
             total_bps += allocation.allocation_percent as u64;
         }
 
@@ -540,6 +639,15 @@ impl RebalanceEngine {
             total_bps == 10000,
             RebalanceError::AllocationsMustSumTo100Percent
         );
+    }
+
+    /// Pools that strategies may reference. An empty registry keeps legacy
+    /// deployments working; populating it turns on strict validation.
+    fn get_known_pools_map(env: &Env) -> Map<Address, bool> {
+        env.storage()
+            .instance()
+            .get(&Symbol::new(env, "known_pools"))
+            .unwrap_or_else(|| Map::new(env))
     }
 
     /// Internal: get strategies Map for O(1) access
@@ -660,7 +768,6 @@ impl RebalanceEngine {
         Self::require_not_paused(&env);
         Self::require_admin_or_apy_keeper(&env, caller.clone());
         require!(env, apy_bps <= MAX_APY_BPS, RebalanceError::ApyOutOfRange);
-        require!(apy_bps <= MAX_APY_BPS, "apy_bps exceeds maximum");
         // The caller address is part of the feed's public provenance, so it
         // must be authorized by that address rather than merely supplied as a
         // method argument.
@@ -713,6 +820,53 @@ impl RebalanceEngine {
     /// Full oracle record for a pool, if a feed exists.
     pub fn get_pool_apy_record(env: Env, pool_id: Address) -> Option<PoolApyRecord> {
         Self::get_apy_registry(env).get(pool_id)
+    }
+
+    // ============ KNOWN POOL REGISTRY (Issue #279) ============
+
+    /// Register a pool as a valid allocation target (admin only).
+    ///
+    /// Once at least one pool is registered, creating or updating a strategy
+    /// with a different `pool_id` fails with [`RebalanceError::UnknownPool`].
+    pub fn register_known_pool(env: Env, admin: Address, pool_id: Address) {
+        Self::require_admin(&env, admin.clone());
+        let mut pools = Self::get_known_pools_map(&env);
+        if !pools.contains_key(pool_id.clone()) {
+            pools.set(pool_id.clone(), true);
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "known_pools"), &pools);
+        }
+        env.events().publish(
+            (Symbol::new(&env, "known_pool_registered"), pool_id),
+            (admin,),
+        );
+    }
+
+    /// Remove a pool from the known set (admin only).
+    pub fn unregister_known_pool(env: Env, admin: Address, pool_id: Address) {
+        Self::require_admin(&env, admin.clone());
+        let mut pools = Self::get_known_pools_map(&env);
+        if pools.contains_key(pool_id.clone()) {
+            pools.remove(pool_id.clone());
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "known_pools"), &pools);
+        }
+        env.events().publish(
+            (Symbol::new(&env, "known_pool_unregistered"), pool_id),
+            (admin,),
+        );
+    }
+
+    /// Whether the given pool is registered as a valid allocation target.
+    pub fn is_known_pool(env: Env, pool_id: Address) -> bool {
+        Self::get_known_pools_map(&env).contains_key(pool_id)
+    }
+
+    /// All registered pool addresses (empty before the registry is configured).
+    pub fn get_known_pools(env: Env) -> Vec<Address> {
+        Self::get_known_pools_map(&env).keys()
     }
 
     /// Age in seconds after which an APY observation is rejected as stale.
@@ -1086,6 +1240,51 @@ impl RebalanceEngine {
         // `10000 - term` can never underflow. IL rises as the price diverges.
         let il_bp = 10000_u128.saturating_sub(term);
         il_bp.min(10000) as u32
+    }
+
+    /// Project the strategy's impermanent-loss exposure after a proposal moves
+    /// `moved_bps` of the portfolio from `from_pool` to `to_pool`.
+    ///
+    /// The projection is the allocation-weighted average of every pool's
+    /// `impermanent_loss_risk`, with the moved slice re-weighted from the source
+    /// pool to the destination pool. Both inputs are basis points, and the result
+    /// is reported in the same unit, capped at 10000 (100%). Returns 0 when
+    /// either pool is absent from the strategy, because the move cannot then be
+    /// priced - no estimate is better than a fabricated one.
+    fn project_post_rebalance_il(
+        strategy: &RebalanceStrategy,
+        from_pool: &Address,
+        to_pool: &Address,
+        moved_bps: u32,
+    ) -> u32 {
+        let mut weighted_sum: u64 = 0;
+        let mut from_il: Option<u32> = None;
+        let mut to_il: Option<u32> = None;
+
+        for allocation in strategy.allocations.iter() {
+            weighted_sum +=
+                allocation.allocation_percent as u64 * allocation.impermanent_loss_risk as u64;
+            if allocation.pool_id == *from_pool {
+                from_il = Some(allocation.impermanent_loss_risk);
+            }
+            if allocation.pool_id == *to_pool {
+                to_il = Some(allocation.impermanent_loss_risk);
+            }
+        }
+
+        let (from_il, to_il) = match (from_il, to_il) {
+            (Some(from), Some(to)) => (from, to),
+            _ => return 0,
+        };
+
+        let moved = moved_bps.min(10000) as u64;
+        let post = weighted_sum
+            .saturating_sub(moved * from_il as u64)
+            .saturating_add(moved * to_il as u64);
+
+        // `allocation_percent` sums to 10000 for a valid strategy, so dividing
+        // by 10000 turns the weighted sum back into a basis-point average.
+        ((post / 10000).min(10000)) as u32
     }
 
     /// Integer square root (Babylonian), returns floor(sqrt(n)).
@@ -1585,6 +1784,7 @@ impl RebalanceEngine {
                 estimated_gas_cost: 30000,
                 timestamp: env.ledger().timestamp(),
                 min_output: amount,
+                post_rebalance_il_bps: opportunity.il_risk,
             },
         );
 
@@ -1604,6 +1804,7 @@ impl RebalanceEngine {
                 estimated_gas_cost: 30000,
                 timestamp: env.ledger().timestamp(),
                 min_output: amount,
+                post_rebalance_il_bps: opportunity.il_risk,
             },
         );
 
@@ -1975,6 +2176,124 @@ mod tests {
         }
     }
 
+    // ============ KNOWN POOL VALIDATION TESTS (Issue #279) ============
+
+    #[test]
+    fn test_known_pool_registry_is_admin_only() {
+        let env = Env::default();
+        let (client, admin) = engine(&env);
+        let pool = Address::generate(&env);
+
+        assert!(!client.is_known_pool(&pool));
+        assert_eq!(client.get_known_pools().len(), 0);
+
+        client.register_known_pool(&admin, &pool);
+        assert!(client.is_known_pool(&pool));
+        assert_eq!(client.get_known_pools().len(), 1);
+
+        let stranger = Address::generate(&env);
+        let err = client
+            .try_register_known_pool(&stranger, &pool)
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(err, RebalanceError::Unauthorized.into());
+
+        client.unregister_known_pool(&admin, &pool);
+        assert!(!client.is_known_pool(&pool));
+        assert_eq!(client.get_known_pools().len(), 0);
+    }
+
+    #[test]
+    fn test_create_strategy_rejects_unknown_pool() {
+        let env = Env::default();
+        let (client, admin) = engine(&env);
+        let known = Address::generate(&env);
+        let unknown = Address::generate(&env);
+        client.register_known_pool(&admin, &known);
+
+        let valid = Vec::from_array(&env, [allocation(&env, &known, 10000, 500, 500)]);
+        let id = client.create_strategy(
+            &admin,
+            &Symbol::new(&env, "Known"),
+            &1,
+            &100,
+            &500,
+            &3600,
+            &valid,
+        );
+        assert!(id > 0);
+
+        let invalid = Vec::from_array(&env, [allocation(&env, &unknown, 10000, 500, 500)]);
+        let err = client
+            .try_create_strategy(
+                &admin,
+                &Symbol::new(&env, "Unknown"),
+                &1,
+                &100,
+                &500,
+                &3600,
+                &invalid,
+            )
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(err, RebalanceError::UnknownPool.into());
+    }
+
+    #[test]
+    fn test_update_strategy_rejects_unknown_pool() {
+        let env = Env::default();
+        let (client, admin) = engine(&env);
+        let known = Address::generate(&env);
+        let unknown = Address::generate(&env);
+
+        let allocations = Vec::from_array(&env, [allocation(&env, &known, 10000, 500, 500)]);
+        let id = client.create_strategy(
+            &admin,
+            &Symbol::new(&env, "First"),
+            &1,
+            &100,
+            &500,
+            &3600,
+            &allocations,
+        );
+
+        client.register_known_pool(&admin, &known);
+        let invalid = Vec::from_array(&env, [allocation(&env, &unknown, 10000, 500, 500)]);
+        let err = client
+            .try_update_strategy(
+                &admin,
+                &id,
+                &Symbol::new(&env, "Second"),
+                &1,
+                &100,
+                &500,
+                &3600,
+                &invalid,
+            )
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(err, RebalanceError::UnknownPool.into());
+    }
+
+    #[test]
+    fn test_unconfigured_pool_registry_keeps_legacy_behaviour() {
+        let env = Env::default();
+        let (client, admin) = engine(&env);
+        let pool = Address::generate(&env);
+        let allocations = Vec::from_array(&env, [allocation(&env, &pool, 10000, 500, 500)]);
+
+        let id = client.create_strategy(
+            &admin,
+            &Symbol::new(&env, "Legacy"),
+            &1,
+            &100,
+            &500,
+            &3600,
+            &allocations,
+        );
+        assert!(id > 0);
+    }
+
     #[test]
     fn test_pool_apy_defaults_to_zero_when_unpublished() {
         let env = Env::default();
@@ -2096,6 +2415,24 @@ mod tests {
     }
 
     #[test]
+    fn test_pool_apy_accepts_max_boundary_and_rejects_u32_max() {
+        let env = Env::default();
+        let (client, admin) = engine(&env);
+        let pool = Address::generate(&env);
+
+        env.ledger().set_timestamp(100);
+        client.update_pool_apy(&admin, &pool, &MAX_APY_BPS);
+        assert_eq!(client.get_pool_current_apy(&pool), MAX_APY_BPS);
+
+        let err = client
+            .try_update_pool_apy(&admin, &pool, &u32::MAX)
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(err, RebalanceError::ApyOutOfRange.into());
+        assert_eq!(client.get_pool_current_apy(&pool), MAX_APY_BPS);
+    }
+
+    #[test]
     fn test_pool_apy_metadata_is_isolated_per_pool() {
         let env = Env::default();
         let (client, admin) = engine(&env);
@@ -2206,6 +2543,117 @@ mod tests {
 
         env.ledger().with_mut(|li| li.timestamp = 1000);
         assert_eq!(client.analyze_rebalance_opportunities(&sid).len(), 0);
+    }
+
+    /// Allocation with an explicit APY and impermanent-loss risk, so the
+    /// post-rebalance IL projection (Issue #264) can be exercised.
+    fn risky_allocation(
+        env: &Env,
+        pool: &Address,
+        percent: u32,
+        current: u32,
+        target: u32,
+        il_risk: u32,
+    ) -> PoolAllocation {
+        PoolAllocation {
+            pool_id: pool.clone(),
+            token_a: Address::generate(env),
+            token_b: Address::generate(env),
+            allocation_percent: percent,
+            target_apy: target,
+            current_apy: current,
+            impermanent_loss_risk: il_risk,
+        }
+    }
+
+    fn strategy_with(env: &Env, allocations: Vec<PoolAllocation>) -> RebalanceStrategy {
+        RebalanceStrategy {
+            strategy_id: 1,
+            name: Symbol::new(env, "Proj"),
+            risk_level: 2,
+            min_apy_threshold: 100,
+            max_il_risk: 10000,
+            rebalance_frequency: 3600,
+            allocations,
+        }
+    }
+
+    /// The proposal must state the strategy's projected IL exposure after the
+    /// move, so an operator can weigh it against the APY improvement.
+    #[test]
+    fn test_proposals_carry_post_rebalance_il_estimate() {
+        let env = Env::default();
+        let (client, admin) = engine(&env);
+        let pool_a = Address::generate(&env);
+        let pool_b = Address::generate(&env);
+        let pool_c = Address::generate(&env);
+
+        // Weighted IL before any move: (4000*200 + 3000*100 + 3000*0) / 10000 = 110 bps.
+        let alloc = Vec::from_array(
+            &env,
+            [
+                risky_allocation(&env, &pool_a, 4000, 500, 1000, 200),
+                risky_allocation(&env, &pool_b, 3000, 1500, 1000, 100),
+                risky_allocation(&env, &pool_c, 3000, 1500, 1000, 0),
+            ],
+        );
+        let sid = client.create_strategy(
+            &admin,
+            &Symbol::new(&env, "Projection"),
+            &2,
+            &100,
+            &500,
+            &3600,
+            &alloc,
+        );
+
+        let proposals = client.analyze_rebalance_opportunities(&sid);
+        assert_eq!(proposals.len(), 2);
+
+        // Moving A -> B re-weights 4000 bps from IL 200 to IL 100:
+        // 110 - 80 + 40 = 70 bps.
+        let to_b = proposals.get(0).unwrap();
+        assert_eq!(to_b.to_pool, pool_b);
+        assert_eq!(to_b.post_rebalance_il_bps, 70);
+
+        // Moving A -> C re-weights the same slice to a pool with no IL:
+        // 110 - 80 + 0 = 30 bps.
+        let to_c = proposals.get(1).unwrap();
+        assert_eq!(to_c.to_pool, pool_c);
+        assert_eq!(to_c.post_rebalance_il_bps, 30);
+    }
+
+    /// The projection is bounded and refuses to price a move to a pool the
+    /// strategy does not allocate to.
+    #[test]
+    fn test_post_rebalance_il_projection_is_capped_and_requires_both_pools() {
+        let env = Env::default();
+        let pool_a = Address::generate(&env);
+        let pool_b = Address::generate(&env);
+
+        let strategy = strategy_with(
+            &env,
+            Vec::from_array(
+                &env,
+                [
+                    risky_allocation(&env, &pool_a, 5000, 0, 0, 30_000),
+                    risky_allocation(&env, &pool_b, 5000, 0, 0, 30_000),
+                ],
+            ),
+        );
+
+        // Even a nonsensical per-pool risk cannot push the estimate past 100%.
+        assert_eq!(
+            RebalanceEngine::project_post_rebalance_il(&strategy, &pool_a, &pool_b, 5000),
+            10000
+        );
+
+        // A destination the strategy does not know cannot be priced.
+        let unknown = Address::generate(&env);
+        assert_eq!(
+            RebalanceEngine::project_post_rebalance_il(&strategy, &pool_a, &unknown, 5000),
+            0
+        );
     }
 
     #[test]
@@ -2349,6 +2797,7 @@ mod tests {
             estimated_gas_cost: 0,
             timestamp: 0,
             min_output: amount,
+            post_rebalance_il_bps: 0,
         }
     }
 
@@ -2379,6 +2828,7 @@ mod tests {
             estimated_gas_cost: 0,
             timestamp: env.ledger().timestamp(),
             min_output: 0,
+            post_rebalance_il_bps: 0,
         }
     }
 
