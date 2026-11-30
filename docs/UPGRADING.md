@@ -367,8 +367,8 @@ a no-op, and a failed rotation leaves the existing admin in place. Run
 ## Testing an upgrade
 
 - `tests/ttl_renewal_tests.rs` covers TTL creation, the strict extension
-  threshold, `extend_to` as a floor, recovery of an archived persistent entry,
-  and TTL preservation across an upgrade.
+  threshold, `extend_to` as a floor, renewal of a near-expired persistent
+  entry, and TTL preservation across an upgrade.
 - `tests/upgrade_tests.rs` covers all seven contracts: initialization status
   before and after `initialize`, version recorded at `initialize`, `migrate`
   reporting and idempotency, non-admin rejection of both

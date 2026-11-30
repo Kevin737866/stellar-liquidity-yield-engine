@@ -162,7 +162,7 @@ after freezing it; freezing is not archival.
 
 `tests/ttl_renewal_tests.rs` pins the behaviour this document relies on:
 minimum TTL on creation, the threshold boundary, `extend_to` as a floor,
-recovery of an archived persistent entry, and preservation of instance TTL
+renewal of a near-expired persistent entry, and preservation of instance TTL
 across a real code swap. It runs in the same CI job as the upgrade tests:
 
 ```bash

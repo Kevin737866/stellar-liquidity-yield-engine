@@ -87,15 +87,16 @@ fn renewal_is_a_floor_and_the_threshold_is_inclusive() {
 }
 
 #[test]
-fn archived_persistent_entry_can_be_restored_by_renewal() {
+fn near_expired_persistent_entry_can_be_renewed() {
     let env = ttl_env();
     let contract_id = with_persistent_entry(&env);
 
     env.deployer()
         .extend_ttl(contract_id.clone(), THRESHOLD, EXTEND_TO);
-    advance(&env, MIN_PERSISTENT_TTL);
+    advance(&env, MIN_PERSISTENT_TTL - 1);
 
     env.as_contract(&contract_id, || {
+        assert_eq!(env.storage().persistent().get_ttl(&key(&env)), 1);
         env.storage()
             .persistent()
             .extend_ttl(&key(&env), THRESHOLD, EXTEND_TO);
