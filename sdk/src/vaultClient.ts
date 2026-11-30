@@ -28,6 +28,7 @@ import {
   VaultEvent
 } from './types';
 import { checkRpcHealth, waitForTransaction } from './utils/transaction';
+import { addressArg, simulationReturnValue } from './utils/soroban';
 
 export class VaultClient extends EventEmitter {
   private contract: Contract;

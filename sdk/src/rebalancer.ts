@@ -27,6 +27,18 @@ import {
   RebalanceEvent,
 } from "./types";
 import { checkRpcHealth, waitForTransaction } from "./utils/transaction";
+import {
+  addressArg,
+  simulationReturnValue,
+  submissionError,
+  u32Arg,
+  u64Arg,
+  i128Arg,
+  vecArg,
+  structArg,
+  symbolArg,
+  confirmedReturnValue,
+} from "./utils/soroban";
 
 export class RebalancerClient extends EventEmitter {
   private contract: Contract;
