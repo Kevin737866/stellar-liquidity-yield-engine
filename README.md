@@ -676,6 +676,8 @@ cargo test --test vault_share_model_tests
 # Run contract tests (run from the repository root)
 cargo test
 
+# Run focused authorization role-change integration tests
+cargo test --test authorization_role_change_tests
 # Run token amount boundary tests (zero, minimum, maximum)
 cargo test --test token_amount_boundary_tests
 
