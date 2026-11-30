@@ -94,6 +94,10 @@ git push -u origin feat/your-feature-name
 ```
 Then open a Pull Request against `main` on GitHub.
 
+For SDK releases, follow
+[docs/SDK_RELEASE_AND_SEMVER.md](docs/SDK_RELEASE_AND_SEMVER.md). Do not publish
+or create a release tag from a feature branch.
+
 ## Contract Change Checklist
 
 Changes to `src/` contracts or contract-facing SDK and deployment code require the
@@ -142,15 +146,33 @@ than leaving the checkbox unexplained.
 - Update README.md when adding or changing features
 - Add JSDoc comments to all exported SDK functions
 - Keep code examples in docs accurate and runnable
+- When adding or changing wallet provider support, update the "Supported Wallet Providers" table below with each provider's supported operations and required permissions
+
+### Supported Wallet Providers
+
+| Provider | Status | Permissions Required | Notes |
+|----------|--------|----------------------|-------|
+| Freighter | Supported | Read account address, sign transactions | Primary browser extension wallet |
+| Albedo | Supported | Read account address, sign transactions | Web-based signing flow, no extension install |
+| xBull | Supported | Read account address, sign transactions | Browser extension wallet |
+| Manual secret key (SDK/CLI only) | Supported (non-browser) | Full key access | Never use in browser UIs; intended for scripts and tests |
+
+**Permission boundaries:**
+- Read-only operations (balances, vault positions) must not request signing permissions.
+- Transaction signing requires explicit user approval through the wallet provider UI.
+- Providers that are unreachable or unauthorized should fail with a clear error and must not fall back to a different provider silently.
+
+**Failure behavior:** If a wallet provider is not installed, the UI should prompt installation; if the user rejects a permission request, no transaction is submitted.
 
 ## Pull Request Process
 
 1. **Title**: Keep it under 70 characters and use the conventional commit format (e.g. `feat: add governance voting UI`)
 2. **Description**: Fill out the PR template — summary of changes, what was tested, any known limitations
-3. **Linked Issues**: Reference the issue(s) your PR closes with `Closes #123`
-4. **CI Checks**: All CI checks must pass before merge
-5. **Review**: At least one approving review is required
-6. **Squash & Merge**: PRs are merged using squash commits to keep history clean
+3. **Release Notes**: If the PR changes contract source (`src/**/*.rs`, `Cargo.toml`) or SDK source (`sdk/src/**`, `package.json`), add a `## Release notes` section to the description. CI checks it. See [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md) for the fields
+4. **Linked Issues**: Reference the issue(s) your PR closes with `Closes #123`
+5. **CI Checks**: All CI checks must pass before merge
+6. **Review**: At least one approving review is required
+7. **Squash & Merge**: PRs are merged using squash commits to keep history clean
 
 ### PR Checklist
 - [ ] Code follows the project style guidelines
@@ -159,6 +181,8 @@ than leaving the checkbox unexplained.
 - [ ] New and existing tests pass
 - [ ] Documentation updated where needed
 - [ ] No unrelated files included in the PR
+- [ ] `## Release notes` section filled in, if contract or SDK source changed ([docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md))
+- [ ] `npm run check:secrets` passes: no `.env` files, keys, or seeds committed (see [docs/SECRET_SCANNING.md](docs/SECRET_SCANNING.md))
 
 ## Issue Reporting
 

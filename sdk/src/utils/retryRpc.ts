@@ -4,8 +4,10 @@
  * Wraps key RPC methods with retry logic for transient errors.
  */
 
-import { SorobanRpc } from 'stellar-sdk';
+import { Account, SorobanRpc, Transaction } from 'stellar-sdk';
 import { withRetry, RetryOptions, DEFAULT_RETRY_OPTIONS } from './retry';
+import { normalizeSorobanRpcError } from '../errors';
+import { checkRpcHealth, RpcHealthCheckOptions } from './transaction';
 
 /**
  * Retry options specifically for RPC calls.
@@ -15,12 +17,25 @@ export interface RpcRetryOptions extends RetryOptions {
   retryReads?: boolean;
   /** Whether to retry write operations (sendTransaction). Defaults to true. */
   retryWrites?: boolean;
+  /** Opt in to checking endpoint health before each transaction submission. */
+  rpcHealthCheck?: RpcHealthCheckOptions;
+  /**
+   * When true, normalize thrown Soroban RPC / transport errors into
+   * {@link SdkBoundaryError} at the SDK boundary. Defaults to false for
+   * backward compatibility with callers expecting raw errors.
+   */
+  normalizeErrors?: boolean;
 }
 
-const DEFAULT_RPC_RETRY_OPTIONS: Required<RpcRetryOptions> = {
+type ResolvedRpcRetryOptions = Required<Omit<RpcRetryOptions, 'rpcHealthCheck'>> &
+  Pick<RpcRetryOptions, 'rpcHealthCheck'>;
+
+const DEFAULT_RPC_RETRY_OPTIONS: ResolvedRpcRetryOptions = {
   ...DEFAULT_RETRY_OPTIONS,
   retryReads: true,
   retryWrites: true,
+  rpcHealthCheck: undefined,
+  normalizeErrors: false,
 };
 
 /**
@@ -28,60 +43,64 @@ const DEFAULT_RPC_RETRY_OPTIONS: Required<RpcRetryOptions> = {
  */
 export class RetryRpcServer {
   private server: SorobanRpc.Server;
-  private options: Required<RpcRetryOptions>;
+  private options: ResolvedRpcRetryOptions;
 
   constructor(server: SorobanRpc.Server, options: RpcRetryOptions = {}) {
     this.server = server;
     this.options = { ...DEFAULT_RPC_RETRY_OPTIONS, ...options };
   }
 
+  private async execute<T>(
+    operation: string,
+    shouldRetry: boolean,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    try {
+      if (!shouldRetry) {
+        return await fn();
+      }
+      const { result } = await withRetry(fn, this.options);
+      return result;
+    } catch (error) {
+      if (this.options.normalizeErrors) {
+        throw normalizeSorobanRpcError(error, operation);
+      }
+      throw error;
+    }
+  }
+
   /**
    * Get account with retry for transient errors.
    */
-  async getAccount(address: string): Promise<SorobanRpc.Api.AccountResponse> {
-    if (!this.options.retryReads) {
-      return this.server.getAccount(address);
-    }
-
-    const { result } = await withRetry(
-      () => this.server.getAccount(address),
-      this.options
+  async getAccount(address: string): Promise<Account> {
+    return this.execute('getAccount', this.options.retryReads, () =>
+      this.server.getAccount(address)
     );
-    return result;
   }
 
   /**
    * Simulate transaction with retry for transient errors.
    */
   async simulateTransaction(
-    transaction: SorobanRpc.Api.SimulateTransactionRequest
+    transaction: Transaction
   ): Promise<SorobanRpc.Api.SimulateTransactionResponse> {
-    if (!this.options.retryReads) {
-      return this.server.simulateTransaction(transaction);
-    }
-
-    const { result } = await withRetry(
-      () => this.server.simulateTransaction(transaction),
-      this.options
+    return this.execute('simulateTransaction', this.options.retryReads, () =>
+      this.server.simulateTransaction(transaction)
     );
-    return result;
   }
 
   /**
    * Send transaction with retry for transient errors.
    */
   async sendTransaction(
-    transaction: SorobanRpc.Api.SendTransactionRequest
+    transaction: Transaction
   ): Promise<SorobanRpc.Api.SendTransactionResponse> {
-    if (!this.options.retryWrites) {
-      return this.server.sendTransaction(transaction);
+    if (this.options.rpcHealthCheck) {
+      await checkRpcHealth(this.server, this.options.rpcHealthCheck);
     }
-
-    const { result } = await withRetry(
-      () => this.server.sendTransaction(transaction),
-      this.options
+    return this.execute('sendTransaction', this.options.retryWrites, () =>
+      this.server.sendTransaction(transaction)
     );
-    return result;
   }
 
   /**
@@ -89,31 +108,19 @@ export class RetryRpcServer {
    */
   async getTransaction(
     hash: string
-  ): Promise<SorobanRpc.GetTransactionResponse> {
-    if (!this.options.retryReads) {
-      return this.server.getTransaction(hash);
-    }
-
-    const { result } = await withRetry(
-      () => this.server.getTransaction(hash),
-      this.options
+  ): Promise<SorobanRpc.Api.GetTransactionResponse> {
+    return this.execute('getTransaction', this.options.retryReads, () =>
+      this.server.getTransaction(hash)
     );
-    return result;
   }
 
   /**
    * Get latest ledger with retry for transient errors.
    */
-  async getLatestLedger(): Promise<SorobanRpc.Api.LedgerSequenceResponse> {
-    if (!this.options.retryReads) {
-      return this.server.getLatestLedger();
-    }
-
-    const { result } = await withRetry(
-      () => this.server.getLatestLedger(),
-      this.options
+  async getLatestLedger(): Promise<SorobanRpc.Api.GetLatestLedgerResponse> {
+    return this.execute('getLatestLedger', this.options.retryReads, () =>
+      this.server.getLatestLedger()
     );
-    return result;
   }
 
   /**
@@ -122,30 +129,18 @@ export class RetryRpcServer {
   async getEvents(
     request: Parameters<SorobanRpc.Server["getEvents"]>[0]
   ): Promise<Awaited<ReturnType<SorobanRpc.Server["getEvents"]>>> {
-    if (!this.options.retryReads) {
-      return this.server.getEvents(request);
-    }
-
-    const { result } = await withRetry(
-      () => this.server.getEvents(request),
-      this.options
+    return this.execute('getEvents', this.options.retryReads, () =>
+      this.server.getEvents(request)
     );
-    return result;
   }
 
   /**
    * Get health with retry for transient errors.
    */
   async getHealth(): Promise<SorobanRpc.Api.GetHealthResponse> {
-    if (!this.options.retryReads) {
-      return this.server.getHealth();
-    }
-
-    const { result } = await withRetry(
-      () => this.server.getHealth(),
-      this.options
+    return this.execute('getHealth', this.options.retryReads, () =>
+      this.server.getHealth()
     );
-    return result;
   }
 
   /**

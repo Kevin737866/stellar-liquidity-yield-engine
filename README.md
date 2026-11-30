@@ -72,12 +72,26 @@ npm install
 npm run build
 ```
 
+### SDK releases
+
+The SDK uses Semantic Versioning and has a documented release, prerelease,
+backward-compatibility, rollback, and publishing policy. See
+[docs/SDK_RELEASE_AND_SEMVER.md](docs/SDK_RELEASE_AND_SEMVER.md) before
+changing the package version.
+
 ### Setup UI
 ```bash
 cd ui/
 npm install
+npm run build
 npm run dev
 ```
+
+Before starting or building the dashboard, copy `ui/.env.example` to
+`ui/.env.local` and set only the values needed for the target deployment.
+The dashboard's complete variable reference, precedence rules, public-value
+constraints, and missing-contract behavior are documented in
+[Dashboard environment variables](docs/DASHBOARD_ENVIRONMENT.md).
 
 ## 🔧 Quick Start
 
@@ -147,6 +161,15 @@ autoCompoundManager.startMonitoring(userKeyPair, 60);
 - **Target APY**: 20-35%
 - **Max IL Risk**: 30%
 - **Suitable For**: High risk tolerance, volatile assets
+
+### Per-vault harvest cadence
+
+Vault admins can tune harvest timing without redeploying via
+`set_harvest_interval(admin, interval_seconds)`. A zero interval (the default)
+keeps harvesting permissionless; a positive interval rejects early harvests with
+`HarvestTooEarly`. `get_harvest_interval`, `get_seconds_until_next_harvest` and
+`can_harvest` expose the configuration to keepers, with matching SDK methods on
+`VaultClient`.
 
 ## 🔄 Rebalancing System
 
@@ -324,7 +347,32 @@ npx ts-node examples/restart-during-outage.ts
 For on-call recovery steps, checkpoint inspection, and failure handling, see
 the [indexer checkpoint recovery runbook](docs/INDEXER_CHECKPOINT_RECOVERY.md).
 
+### Event Listener Operations
+
+The event listener also exposes operational APIs for running a keeper:
+
+- **Payload validation** — `maxEventPayloadBytes` (default 64 KiB) drops
+  oversized events before they are decoded or dispatched.
+- **Bounded replay** — `listener.replay({ fromLedger, toLedger })` re-delivers
+  a closed ledger range without moving the live cursor or checkpoint.
+- **Health status** — `listener.getHealth()` returns the subscription status,
+  cursor, recent errors, and poll/event counters for `/health` endpoints and
+  dashboards.
+
+```typescript
+const health = listener.getHealth();
+console.log(health.status, health.events.processed, health.lastError);
+```
+
+See [docs/EVENT_LISTENER_OPERATIONS.md](docs/EVENT_LISTENER_OPERATIONS.md) for
+the full behaviour and boundary rules.
+
 ## 🎛️ React Components
+
+Selection controls are keyboard operable: `Tab` enters a selection group,
+arrow keys move between options (selection follows focus), `Home`/`End` jump
+to the first/last option, and `Enter`/`Space` selects. This applies to the
+dashboard's vault rows, the strategy selector, and shared radio groups.
 
 ### YieldVaultCard
 Complete vault interface with deposit/withdraw functionality:
@@ -361,12 +409,36 @@ import { ImpermanentLossChart } from '@/components/ImpermanentLossChart';
 />
 ```
 
+### Persistent transaction status
+
+`useTxStatus` mirrors the current lifecycle snapshot to `localStorage` under
+`stellar-liquidity-yield:pending-tx`, so navigating between dashboard views (or
+refreshing) restores the hash and status instead of showing an idle state.
+Stale `submitting` entries are normalized on read and `resetTx()` returns the
+snapshot to idle. The serialization helpers live in
+`sdk/src/txStatusStorage.ts` and are covered by SDK tests.
+
 ## 🔒 Security Features
 
 ### Contract Security
 - **In-place Upgrades**: Every contract exposes admin-only `upgrade(admin, new_wasm_hash)`,
   `migrate(admin)` and `get_storage_version()` so deployed state can be fixed
   without changing the contract address — see [docs/UPGRADING.md](docs/UPGRADING.md)
+- **Release Provenance**: Admin-only `record_release(...)` stores the published
+  artifact's SHA-256 checksum, release version and source commit on-chain; anyone
+  can read it back with `get_release_record()`
+- **Failed-Upgrade Recovery**: A triage runbook for an upgrade that did not
+  land, landed on the wrong schema, or needs a rollback — see
+  [docs/RUNBOOK_FAILED_UPGRADE.md](docs/RUNBOOK_FAILED_UPGRADE.md) and
+  `planUpgradeRecovery()` in the SDK
+- **Storage-Migration Compatibility**: `checkMigrationCompatibility()` runs a
+  captured storage fixture through a migration ladder and blocks the upgrade on
+  gaps, dropped keys, downgrades and non-idempotent work before the wasm ships —
+  see [docs/STORAGE_MIGRATION_COMPATIBILITY.md](docs/STORAGE_MIGRATION_COMPATIBILITY.md)
+- **Staged Upgrade Validation**: `planStagedUpgrade()` gates a promotion on
+  installed wasm, simulation, a verified staging copy, approvals and a written
+  rollback plan, and refuses to advance until each stage is complete —   see [docs/STAGED_UPGRADE_VALIDATION.md](docs/STAGED_UPGRADE_VALIDATION.md)
+
 - **Emergency Pause**: Admin can pause all operations
 - **Access Control**: Role-based permissions
 - **Input Validation**: Comprehensive parameter checks
@@ -405,6 +477,8 @@ Real-time monitoring of:
 - Gas usage and optimization
 - User activity patterns
 
+The `/transactions` history includes expandable [transaction confirmation details](docs/TRANSACTION_CONFIRMATION_DETAILS.md) showing the vault and pool selected for each transaction.
+
 ## 🌐 Network Support
 
 ### Testnet
@@ -416,6 +490,23 @@ Real-time monitoring of:
 - **RPC**: `https://soroban.stellar.org`
 - **Horizon**: `https://horizon.stellar.org`
 - **Network Passphrase**: `Public Global Stellar Network ; September 2015`
+
+### Supported Wallet Providers
+
+The SDK and UI interact with user wallets only through the signing interface
+exposed by the connected provider. Permissions are granted per request; the
+SDK never stores private keys.
+
+| Provider | Networks | Permissions Requested | Notes |
+|----------|----------|------------------------|-------|
+| Freighter | Testnet, Mainnet | Read account address, sign transactions | Browser extension; user approves each signature |
+| Albedo | Testnet, Mainnet | Read account address, sign transactions | Web-based signer; no extension required |
+| Keypair (`Keypair` from Stellar SDK) | Testnet, Mainnet | Sign transactions locally | Server-side bots only; the key must be supplied via environment configuration |
+
+Behavior by case:
+- **Normal**: the provider returns a public address and signs requested transactions after user approval.
+- **Boundary**: a wallet on a network different from the configured `STELLAR_NETWORK` is rejected before any transaction is built.
+- **Failure**: if a provider is missing, denies a permission, or returns a malformed signature, the operation fails with an explicit error and no transaction is submitted.
 
 ## 🔧 Configuration
 
@@ -449,7 +540,9 @@ CHECK_INTERVAL=300000
 `sdk/src/governance.ts`. There is no working contract to deploy for those
 yet — see [GOVERNANCE_STATUS.md](GOVERNANCE_STATUS.md). The SDK history reader
 does support bounded pages via `getProposalPage()` / `paginateProposals()` for
-keepers and UI callers.
+keepers and UI callers, plus a per-account reporting surface through
+`getParticipationSummary()` / `summarizeGovernanceParticipation()` (proposals
+voted, for/against split, voting power used and participation rate).
 
 ### Optional Network Configuration Behavior
 
@@ -483,6 +576,37 @@ objects):
     `NetworkConfigError` (`MISSING_CONTRACT_ID`) naming the missing variable,
     and constructing `RebalancerClient` without a `rebalanceEngine` contract ID
     throws `RebalanceError` (`MISSING_CONTRACT_ID`).
+
+Protocol parameter changes (fees, rebalance threshold, insurance reserve)
+follow [docs/CONFIG_MIGRATION_CHECKLIST.md](docs/CONFIG_MIGRATION_CHECKLIST.md)
+and `buildConfigMigrationChecklist()` in the SDK. A change that alters a stored
+shape also needs the version bump and migration described in
+[docs/UPGRADING.md](docs/UPGRADING.md).
+
+### Dashboard environment variables
+
+For the Next.js dashboard, use `ui/.env.example` as the source of truth.
+Dashboard variables use the `NEXT_PUBLIC_` prefix because Next.js exposes
+their values to browser code. Copy it to `ui/.env.local` for local
+development; deployment platforms should set the variables in their
+environment. Values are inlined at build time, so rebuild/redeploy after a
+change.
+
+Precedence, from highest to lowest, is:
+
+1. existing shell or deployment-platform environment
+2. `ui/.env.local`
+3. `ui/.env.development.local` or `ui/.env.production.local`
+4. `ui/.env.development` or `ui/.env.production`
+5. `ui/.env`
+6. built-in public testnet defaults, or an empty contract ID
+
+An invalid or unknown `NEXT_PUBLIC_STELLAR_NETWORK` value defaults to
+`testnet`. Blank or unset endpoint variables use the public endpoint for the
+selected network, while blank or unset contract IDs remain empty and produce
+an actionable unconfigured-contract error. Never put private keys or seed
+phrases in dashboard variables. Full details and the variable table are in
+[Dashboard environment variables](docs/DASHBOARD_ENVIRONMENT.md).
 
 ### Contract Deployment
 
@@ -550,16 +674,28 @@ Save the resulting `CONTRACT_ID` into your `.env` file as
 need, such as `STRATEGY_REGISTRY_ADDRESS` and `REWARD_DISTRIBUTOR_ADDRESS`,
 before running step 4 above).
 
+Deployed instances, Wasm code and persistent entries also need periodic TTL
+renewal; see [Soroban TTL renewal operations](docs/SOROBAN_TTL_RENEWAL.md).
+
 ## 🧪 Testing
 
 For reproducible randomized swap path and quote tests, including seed replay
 and known router limitations, see [Router fuzzing](docs/ROUTER_FUZZING.md).
+
+For model-based `YieldVault` share accounting sequence tests (comparing
+`deposit`, `withdraw`, and `harvest` sequences against a reference state
+machine), run:
+```bash
+cargo test --test vault_share_model_tests
+```
 
 ### Unit Tests
 ```bash
 # Run contract tests (run from the repository root)
 cargo test
 
+# Run focused authorization role-change integration tests
+cargo test --test authorization_role_change_tests
 # Run token amount boundary tests (zero, minimum, maximum)
 cargo test --test token_amount_boundary_tests
 
@@ -571,6 +707,9 @@ npm test
 cd ui/
 npm test
 ```
+
+For TTL renewal across repeated contract writes, see
+[Storage TTL testing](docs/STORAGE_TTL_TESTING.md).
 
 ### Integration Tests
 ```bash
@@ -586,10 +725,12 @@ npm run test:performance
 ### VaultClient
 ```typescript
 class VaultClient {
+  constructor(vaultAddress: Address, networkConfig: NetworkConfig, options?: VaultClientOptions)
+
   // Core operations
-  deposit(keypair: any, params: DepositParams): Promise<TransactionResult>
-  withdraw(keypair: any, params: WithdrawParams): Promise<TransactionResult>
-  harvest(keypair: any): Promise<TransactionResult>
+  deposit(keypair: any, params: DepositParams, options?: TransactionOptions): Promise<TransactionResult>
+  withdraw(keypair: any, params: WithdrawParams, options?: TransactionOptions): Promise<TransactionResult>
+  harvest(keypair: any, options?: TransactionOptions): Promise<TransactionResult>
   
   // Queries
   getVaultInfo(): Promise<VaultInfo>
@@ -599,10 +740,11 @@ class VaultClient {
   getTVL(): Promise<bigint>
   
   // Admin functions
-  pause(keypair: any): Promise<TransactionResult>
-  unpause(keypair: any): Promise<TransactionResult>
+  pause(keypair: any, reason?: PauseReason, reasonDetails?: string, options?: TransactionOptions): Promise<TransactionResult>
+  unpause(keypair: any, options?: TransactionOptions): Promise<TransactionResult>
 }
 ```
+Write calls (`VaultClient` and `GovernanceSDK.submitTransaction`) accept configurable confirmation polling timeouts via `confirmationTimeoutMs` / `confirmationPollIntervalMs` (or `timeoutMs` / `pollIntervalMs` on `GovernanceSDK.submitTransaction`). Values must be positive finite numbers.
 
 ### RebalancerClient
 ```typescript

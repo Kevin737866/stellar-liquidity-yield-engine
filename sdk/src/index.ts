@@ -85,15 +85,7 @@ export {
   LEDGER_CLOSE_TIME_SECONDS,
 } from './rpcSync';
 export type { RpcLagReport, RpcLagOptions, RpcLagThresholds, LagSeverity, LedgerHeadSource, RpcLagMonitorOptions } from './rpcSync';
-
-// Keeper health metrics for ops monitoring.
-export { KeeperMetrics, KEEPER_METRICS_PREFIX, } from './keeperMetrics';
-export type {
-  KeeperMetricsSnapshot,
-  KeeperMetricsOptions,
-  MetricSample,
-  MetricType,
-} from './keeperMetrics';
+export type { RpcLagReport, RpcLagOptions, RpcLagThresholds, LagSeverity, LedgerHeadSource } from './rpcSync';
 
 // Address-filtered contract event listener for off-chain keepers.
 // Operators running multiple contracts can restrict a single listener to only
@@ -102,13 +94,26 @@ export type {
 export {
   ContractEventListener,
   DEFAULT_PAGE_SIZE,
+  EVENT_CURSOR_KEY,
+  DEFAULT_MAX_EVENT_PAYLOAD_BYTES,
+  MAX_REPLAY_LEDGERS,
   CursorExpiredError,
+  ReplayRangeError,
+  eventPayloadSizeBytes,
   isCursorExpiredError,
   classifyCursorExpiration,
+  validateTopicPrefixes,
+  matchesTopicPrefix,
+  matchesAnyTopicPrefix,
 } from './eventListener';
 export type {
   PollResult,
   CursorExpirationReason,
+  ReplayErrorCode,
+  ReplayOptions,
+  ReplayResult,
+  EventSubscriptionHealth,
+  SubscriptionHealthStatus,
   ListenerConfig,
   EventSource,
   GetEventsFilter,
@@ -123,7 +128,12 @@ export type {
   EventHandlerMap,
   EventHandler,
   RawEventHandler,
+  CheckpointHandler,
   ListenerErrorEvent,
+  ListenerState,
+  ListenerStateTransitionReason,
+  ListenerStateTransition,
+  ListenerStateHandler,
 } from './eventListener';
 
 // Durable keeper state: checkpoints let a keeper resume exactly where it left
@@ -140,6 +150,42 @@ export {
 } from './persistence';
 export type { CheckpointStore, KeeperCheckpoint } from './persistence';
 
+// Recovery planning after a failed contract upgrade. The operator runbook is
+// docs/RUNBOOK_FAILED_UPGRADE.md; this is its machine-checkable triage step.
+export {
+  UpgradeRecoveryInputError,
+  planUpgradeRecovery,
+  formatUpgradeRecoveryPlan,
+} from './upgradeRecovery';
+export type {
+  UpgradeFailurePhase,
+  LiveContractCode,
+  UpgradeRecoveryObservation,
+  UpgradeRecoveryOutcome,
+  UpgradeRecoveryPlan,
+  RecoverySeverity,
+  RecoveryStep,
+} from './upgradeRecovery';
+// Compatibility checks for contract storage migrations: run a captured storage
+// fixture through a migration ladder before shipping the wasm. The operator
+// procedure is docs/STORAGE_MIGRATION_COMPATIBILITY.md.
+export {
+  MigrationCompatibilityError,
+  assertMigrationCompatible,
+  checkMigrationCompatibility,
+  formatMigrationCompatibilityReport,
+  validateMigrationLadder,
+} from './storageMigrationCompat';
+export type {
+  MigrationCompatibilityIssue,
+  MigrationCompatibilityOptions,
+  MigrationCompatibilityResult,
+  MigrationIssueCode,
+  MigrationStep,
+  StorageFixture,
+  StoredEntry,
+} from './storageMigrationCompat';
+
 // TEMP-VERIFY-DISABLED (pre-existing syntax error unrelated to this change, restored after check): export { AutoRebalancer, runScheduledRebalancer } from './bots/autoRebalancer';
 
 // Governance SDK exports
@@ -149,7 +195,9 @@ export {
   GOVERNANCE_PAGE_SIZE,
   GOVERNANCE_MAX_PAGE_SIZE,
   paginateProposals,
+  summarizeGovernanceParticipation,
   type GovernanceProposal,
+  type SubmitTransactionOptions,
   type ProposalPage,
   type CallData,
   type LockInfo,
@@ -170,6 +218,23 @@ export {
   getTimeUntilExpiry,
   GOVERNANCE_CONSTANTS
 } from './governance';
+
+// Migration checklist for protocol configuration changes. The operator
+// procedure is docs/CONFIG_MIGRATION_CHECKLIST.md.
+export {
+  PROTOCOL_CONFIG_BOUNDS,
+  buildConfigMigrationChecklist,
+  validateProtocolConfig,
+} from './configMigration';
+export type {
+  ConfigBound,
+  ConfigChangeScope,
+  ConfigMigrationChecklist,
+  ConfigValueChange,
+  ProtocolConfig,
+  ProtocolConfigChangeRequest,
+  ProtocolConfigField,
+} from './configMigration';
 
 // Utility functions
 export function createVaultClient(
@@ -230,7 +295,6 @@ export function createGovernanceClient(
 // public export is caught before a release ships.
 
 // Version - single source of truth from package.json
-// eslint-disable-next-line @typescript-eslint/no-var-requires
 export const VERSION: string = (() => {
   try {
     return require('../../package.json').version;
@@ -252,3 +316,22 @@ export {
   isContractEvent,
 } from './eventOrigin';
 export type { EventOrigin, LedgerEvent } from './eventOrigin';
+
+// Staged validation for contract upgrades: seven gates from preflight to
+// closeout, so promotion is refused until the wasm is installed, simulated,
+// exercised on a separate contract and approved. The operator procedure is
+// docs/STAGED_UPGRADE_VALIDATION.md.
+export {
+  StagedUpgradeValidationError,
+  WASM_HASH_PATTERN,
+  assertStagedUpgradeReady,
+  formatStagedUpgradePlan,
+  planStagedUpgrade,
+} from './stagedUpgrade';
+export type {
+  StagedUpgradeEvidence,
+  StagedUpgradePlan,
+  StagedUpgradeStage,
+  StagedUpgradeStageId,
+  StagedUpgradeStageStatus,
+} from './stagedUpgrade';
