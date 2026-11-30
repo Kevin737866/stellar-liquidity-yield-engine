@@ -30,8 +30,8 @@ individually.
 
 Both storage and CLI renewal set a **floor**, not an exact value:
 
-- `threshold` — extend only when the remaining TTL is **strictly below** this
-  value. At or above the threshold the call is a no-op.
+- `threshold` — extend when the remaining TTL is **at or below** this value.
+  Above the threshold the call is a no-op.
 - `extend_to` — the minimum remaining TTL after renewal. Repeating an extension
   is harmless because an entry that already lives longer is left alone.
 - `max_entry_ttl` — the network cap. `extend_to` above it is clamped on current
@@ -161,7 +161,7 @@ after freezing it; freezing is not archival.
 ## Automated coverage
 
 `tests/ttl_renewal_tests.rs` pins the behaviour this document relies on:
-minimum TTL on creation, strict threshold boundary, `extend_to` as a floor,
+minimum TTL on creation, the threshold boundary, `extend_to` as a floor,
 recovery of an archived persistent entry, and preservation of instance TTL
 across a real code swap. It runs in the same CI job as the upgrade tests:
 

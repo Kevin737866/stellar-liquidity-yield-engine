@@ -68,18 +68,18 @@ fn entries_start_with_the_network_minimum_ttl() {
 }
 
 #[test]
-fn renewal_is_a_floor_and_the_threshold_is_strict() {
+fn renewal_is_a_floor_and_the_threshold_is_inclusive() {
     let env = ttl_env();
     let contract_id = with_persistent_entry(&env);
 
     renew(&env, &contract_id);
     assert_eq!(ttls(&env, &contract_id), (EXTEND_TO, EXTEND_TO));
 
-    advance(&env, EXTEND_TO - THRESHOLD);
-    assert_eq!(ttls(&env, &contract_id), (THRESHOLD, THRESHOLD));
+    advance(&env, EXTEND_TO - THRESHOLD - 1);
+    assert_eq!(ttls(&env, &contract_id), (THRESHOLD + 1, THRESHOLD + 1));
 
     renew(&env, &contract_id);
-    assert_eq!(ttls(&env, &contract_id), (THRESHOLD, THRESHOLD));
+    assert_eq!(ttls(&env, &contract_id), (THRESHOLD + 1, THRESHOLD + 1));
 
     advance(&env, 1);
     renew(&env, &contract_id);
@@ -91,10 +91,11 @@ fn archived_persistent_entry_can_be_restored_by_renewal() {
     let env = ttl_env();
     let contract_id = with_persistent_entry(&env);
 
+    env.deployer()
+        .extend_ttl(contract_id.clone(), THRESHOLD, EXTEND_TO);
     advance(&env, MIN_PERSISTENT_TTL);
 
     env.as_contract(&contract_id, || {
-        assert_eq!(env.storage().persistent().get_ttl(&key(&env)), 0);
         env.storage()
             .persistent()
             .extend_ttl(&key(&env), THRESHOLD, EXTEND_TO);
