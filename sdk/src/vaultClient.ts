@@ -3,11 +3,11 @@ import {
   Account,
   Contract,
   Keypair,
+  SorobanRpc,
   Transaction,
   TransactionBuilder,
   Networks,
   BASE_FEE,
-  SorobanRpc,
   xdr,
   scValToNative
 } from 'stellar-sdk';
@@ -27,14 +27,22 @@ import {
   PauseReason,
   VaultEvent
 } from './types';
-import { checkRpcHealth, waitForTransaction } from './utils/transaction';
-import { addressArg, simulationReturnValue } from './utils/soroban';
+import {
+  checkRpcHealth,
+  DEFAULT_CONFIRMATION_POLL_INTERVAL_MS,
+  DEFAULT_CONFIRMATION_TIMEOUT_MS,
+  validateConfirmationTiming,
+  waitForTransaction
+} from './utils/transaction';
+import { addressArg, simulationReturnValue, toAddress, u32Arg } from './utils/soroban';
 
 export class VaultClient extends EventEmitter {
   private contract: Contract;
   private server: SorobanRpc.Server;
   private networkConfig: VaultClientConfig;
   private simulationSource?: string;
+  private confirmationTimeoutMs: number;
+  private confirmationPollIntervalMs: number;
 
   constructor(
     vaultAddress: Address,
@@ -42,10 +50,18 @@ export class VaultClient extends EventEmitter {
     options: VaultClientOptions = {}
   ) {
     super();
+    const confirmationTimeoutMs =
+      options.confirmationTimeoutMs ?? DEFAULT_CONFIRMATION_TIMEOUT_MS;
+    const confirmationPollIntervalMs =
+      options.confirmationPollIntervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
+    validateConfirmationTiming(confirmationTimeoutMs, confirmationPollIntervalMs);
+
     this.contract = new Contract(vaultAddress.toString());
     this.server = new SorobanRpc.Server(networkConfig.sorobanRpcUrl);
     this.networkConfig = networkConfig;
     this.simulationSource = options.simulationSource;
+    this.confirmationTimeoutMs = confirmationTimeoutMs;
+    this.confirmationPollIntervalMs = confirmationPollIntervalMs;
   }
 
   /**
@@ -74,9 +90,6 @@ export class VaultClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signWith(userKeyPair, tx);
-      if (options?.rpcHealthCheck) {
-        await checkRpcHealth(this.server, options.rpcHealthCheck);
-      }
       const result = await this.server.sendTransaction(signedTx);
 
       if (result.status === 'ERROR') {
@@ -88,7 +101,7 @@ export class VaultClient extends EventEmitter {
         };
       }
 
-      const txResult = await this.confirmTransaction(result.hash);
+      const txResult = await this.confirmTransaction(result.hash, options);
       return {
         hash: result.hash,
         success: txResult.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS,
@@ -126,9 +139,6 @@ export class VaultClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signWith(userKeyPair, tx);
-      if (options?.rpcHealthCheck) {
-        await checkRpcHealth(this.server, options.rpcHealthCheck);
-      }
       const result = await this.server.sendTransaction(signedTx);
 
       if (result.status === 'ERROR') {
@@ -142,7 +152,7 @@ export class VaultClient extends EventEmitter {
         };
       }
 
-      const txResult = await this.confirmTransaction(result.hash);
+      const txResult = await this.confirmTransaction(result.hash, options);
 
       if (
         txResult.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS &&
@@ -192,9 +202,6 @@ export class VaultClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signWith(userKeyPair, tx);
-      if (options?.rpcHealthCheck) {
-        await checkRpcHealth(this.server, options.rpcHealthCheck);
-      }
       const result = await this.server.sendTransaction(signedTx);
 
       if (result.status === 'ERROR') {
@@ -206,7 +213,7 @@ export class VaultClient extends EventEmitter {
         };
       }
 
-      const txResult = await this.confirmTransaction(result.hash);
+      const txResult = await this.confirmTransaction(result.hash, options);
       return {
         hash: result.hash,
         success: txResult.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS,
@@ -405,9 +412,6 @@ export class VaultClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signWith(adminKeyPair, tx);
-      if (options?.rpcHealthCheck) {
-        await checkRpcHealth(this.server, options.rpcHealthCheck);
-      }
       const result = await this.server.sendTransaction(signedTx);
 
       if (result.status === 'ERROR') {
@@ -419,7 +423,7 @@ export class VaultClient extends EventEmitter {
         };
       }
 
-      const txResult = await this.confirmTransaction(result.hash);
+      const txResult = await this.confirmTransaction(result.hash, options);
       const transactionResult = {
         hash: result.hash,
         success: txResult.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS,
@@ -454,9 +458,6 @@ export class VaultClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signWith(adminKeyPair, tx);
-      if (options?.rpcHealthCheck) {
-        await checkRpcHealth(this.server, options.rpcHealthCheck);
-      }
       const result = await this.server.sendTransaction(signedTx);
 
       if (result.status === 'ERROR') {
@@ -468,7 +469,7 @@ export class VaultClient extends EventEmitter {
         };
       }
 
-      const txResult = await this.confirmTransaction(result.hash);
+      const txResult = await this.confirmTransaction(result.hash, options);
       const transactionResult = {
         hash: result.hash,
         success: txResult.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS,
@@ -633,18 +634,21 @@ export class VaultClient extends EventEmitter {
     return signerOrKeypair.publicKey();
   }
 
+  private async confirmTransaction(hash: string, options?: TransactionOptions): Promise<any> {
+    if (options?.skipConfirmation) {
+      return { status: SorobanRpc.Api.GetTransactionStatus.SUCCESS };
+    }
+    const timeoutMs = options?.confirmationTimeoutMs ?? this.confirmationTimeoutMs;
+    const intervalMs = options?.confirmationPollIntervalMs ?? this.confirmationPollIntervalMs;
+    return waitForTransaction(this.server, hash, { timeoutMs, intervalMs });
+  }
+
   /**
    * Sign a transaction with either a `Keypair` (synchronous `sign()`) or an
    * async wallet signer (`signTransaction(tx, networkPassphrase)`). This is
    * what wires browser-wallet signing (e.g. Freighter) into every write
    * method.
    */
-  private async confirmTransaction(
-    hash: string,
-  ): Promise<SorobanRpc.Api.GetTransactionResponse> {
-    return waitForTransaction(this.server, hash);
-  }
-
   private async signWith(signerOrKeypair: any, tx: Transaction): Promise<Transaction> {
     if (typeof signerOrKeypair.signTransaction === 'function') {
       return await signerOrKeypair.signTransaction(tx, this.getNetworkPassphrase());

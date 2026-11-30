@@ -265,6 +265,7 @@ export interface RebalanceResult {
 export interface TransactionOptions {
   gasLimit?: number;
   gasPrice?: number;
+  /** Transaction validity window in seconds (passed to `TransactionBuilder.setTimeout`). */
   timeout?: number;
   skipConfirmation?: boolean;
   /**
@@ -273,6 +274,10 @@ export interface TransactionOptions {
    * is aborted. Omitting this option preserves the existing behavior.
    */
   rpcHealthCheck?: RpcHealthCheckOptions;
+  /** Maximum time in milliseconds to poll RPC for transaction confirmation. */
+  confirmationTimeoutMs?: number;
+  /** Delay in milliseconds between `getTransaction` confirmation polls. */
+  confirmationPollIntervalMs?: number;
 }
 
 // Vault Client Options
@@ -283,6 +288,10 @@ export interface VaultClientOptions {
    * Defaults to a freshly generated test account.
    */
   simulationSource?: string;
+  /** Default confirmation polling timeout in milliseconds for write calls (default: 30,000 ms). */
+  confirmationTimeoutMs?: number;
+  /** Default delay in milliseconds between confirmation polls (default: 1,000 ms). */
+  confirmationPollIntervalMs?: number;
 }
 
 export interface TransactionResult {

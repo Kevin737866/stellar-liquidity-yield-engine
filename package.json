@@ -10,6 +10,7 @@
     "test": "jest",
     "lint": "eslint \"sdk/src/**/*.ts\"",
     "clean": "rm -rf dist",
+    "check:secrets": "node scripts/check-env-secrets.js",
     "release:check": "node scripts/check-release.cjs",
     "release:dry-run": "npm run build && npm pack --dry-run"
   },
