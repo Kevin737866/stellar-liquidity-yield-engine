@@ -26,19 +26,18 @@ import {
   PauseReason,
   RebalanceEvent,
 } from "./types";
-import { waitForTransaction } from "./utils/transaction";
+import { checkRpcHealth, waitForTransaction } from "./utils/transaction";
 import {
   addressArg,
-  confirmedReturnValue,
-  i128Arg,
   simulationReturnValue,
-  structArg,
   submissionError,
-  symbolArg,
-  toAddress,
   u32Arg,
   u64Arg,
+  i128Arg,
   vecArg,
+  structArg,
+  symbolArg,
+  confirmedReturnValue,
 } from "./utils/soroban";
 
 export class RebalancerClient extends EventEmitter {
@@ -96,6 +95,9 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = adminKeyPair.sign(tx);
+      if (options?.rpcHealthCheck) {
+        await checkRpcHealth(this.server, options.rpcHealthCheck);
+      }
       const result = await this.server.sendTransaction(signedTx);
 
       if (result.status !== "ERROR") {
@@ -163,6 +165,9 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = adminKeyPair.sign(tx);
+      if (options?.rpcHealthCheck) {
+        await checkRpcHealth(this.server, options.rpcHealthCheck);
+      }
       const result = await this.server.sendTransaction(signedTx);
 
       return {
@@ -273,6 +278,9 @@ export class RebalancerClient extends EventEmitter {
         signedTx = tx;
       }
 
+      if (options?.rpcHealthCheck) {
+        await checkRpcHealth(this.server, options.rpcHealthCheck);
+      }
       const result = await this.server.sendTransaction(signedTx);
 
       if (result.status !== "ERROR") {
@@ -640,6 +648,9 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = adminKeyPair.sign(tx);
+      if (options?.rpcHealthCheck) {
+        await checkRpcHealth(this.server, options.rpcHealthCheck);
+      }
       const result = await this.server.sendTransaction(signedTx);
 
       const transactionResult: TransactionResult = {
@@ -681,6 +692,9 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = adminKeyPair.sign(tx);
+      if (options?.rpcHealthCheck) {
+        await checkRpcHealth(this.server, options.rpcHealthCheck);
+      }
       const result = await this.server.sendTransaction(signedTx);
 
       return {
@@ -721,6 +735,9 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
+      if (options?.rpcHealthCheck) {
+        await checkRpcHealth(this.server, options.rpcHealthCheck);
+      }
       const result = await this.server.sendTransaction(signedTx);
 
       return {
@@ -792,6 +809,9 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(keeperKeyPair, tx);
+      if (options?.rpcHealthCheck) {
+        await checkRpcHealth(this.server, options.rpcHealthCheck);
+      }
       const result = await this.server.sendTransaction(signedTx);
 
       return {
@@ -900,6 +920,9 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
+      if (options?.rpcHealthCheck) {
+        await checkRpcHealth(this.server, options.rpcHealthCheck);
+      }
       const result = await this.server.sendTransaction(signedTx);
 
       return {

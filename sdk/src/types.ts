@@ -1,4 +1,5 @@
 import { Address, Transaction } from "stellar-sdk";
+import type { RpcHealthCheckOptions } from './utils/transaction';
 
 // Vault Types
 export interface VaultInfo {
@@ -267,6 +268,12 @@ export interface TransactionOptions {
   /** Transaction validity window in seconds (passed to `TransactionBuilder.setTimeout`). */
   timeout?: number;
   skipConfirmation?: boolean;
+  /**
+   * Opt in to checking the Soroban RPC endpoint before submitting. If the
+   * endpoint is unhealthy or does not respond before the timeout, submission
+   * is aborted. Omitting this option preserves the existing behavior.
+   */
+  rpcHealthCheck?: RpcHealthCheckOptions;
   /** Maximum time in milliseconds to poll RPC for transaction confirmation. */
   confirmationTimeoutMs?: number;
   /** Delay in milliseconds between `getTransaction` confirmation polls. */

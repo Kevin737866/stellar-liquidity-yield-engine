@@ -28,6 +28,7 @@ import {
   VaultEvent
 } from './types';
 import {
+  checkRpcHealth,
   DEFAULT_CONFIRMATION_POLL_INTERVAL_MS,
   DEFAULT_CONFIRMATION_TIMEOUT_MS,
   validateConfirmationTiming,
