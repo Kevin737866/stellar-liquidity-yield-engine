@@ -1,4 +1,5 @@
 import { Address, Transaction } from "stellar-sdk";
+import type { RpcHealthCheckOptions } from './utils/transaction';
 
 // Vault Types
 export interface VaultInfo {
@@ -69,6 +70,8 @@ export interface RebalanceProposal {
   expectedApyImprovement: number; // Basis points
   estimatedGasCost: bigint;
   timestamp: number;
+  // Projected IL exposure of the strategy after the move, in basis points.
+  postRebalanceIlBps: number;
 }
 
 export interface RebalanceHistory {
@@ -262,8 +265,19 @@ export interface RebalanceResult {
 export interface TransactionOptions {
   gasLimit?: number;
   gasPrice?: number;
+  /** Transaction validity window in seconds (passed to `TransactionBuilder.setTimeout`). */
   timeout?: number;
   skipConfirmation?: boolean;
+  /**
+   * Opt in to checking the Soroban RPC endpoint before submitting. If the
+   * endpoint is unhealthy or does not respond before the timeout, submission
+   * is aborted. Omitting this option preserves the existing behavior.
+   */
+  rpcHealthCheck?: RpcHealthCheckOptions;
+  /** Maximum time in milliseconds to poll RPC for transaction confirmation. */
+  confirmationTimeoutMs?: number;
+  /** Delay in milliseconds between `getTransaction` confirmation polls. */
+  confirmationPollIntervalMs?: number;
 }
 
 // Vault Client Options
@@ -274,6 +288,10 @@ export interface VaultClientOptions {
    * Defaults to a freshly generated test account.
    */
   simulationSource?: string;
+  /** Default confirmation polling timeout in milliseconds for write calls (default: 30,000 ms). */
+  confirmationTimeoutMs?: number;
+  /** Default delay in milliseconds between confirmation polls (default: 1,000 ms). */
+  confirmationPollIntervalMs?: number;
 }
 
 export interface TransactionResult {
@@ -460,6 +478,10 @@ export interface HarvestEfficiencyMetrics {
  * Pause reason categories for vault and rebalance engine pause events.
  * These help monitors and dashboards understand why a system was paused.
  */
+/**
+ * Pause reason categories for vault and rebalance engine pause events.
+ * These help monitors and dashboards understand why a system was paused.
+ */
 export type PauseReason =
   | 'security' // Security concern detected (exploit, suspicious activity)
   | 'circuit_breaker' // Circuit breaker triggered (high volatility, large slippage)
@@ -485,7 +507,7 @@ export interface VaultEvent {
 }
 
 export interface RebalanceEvent {
-  type: "proposal" | "execution" | "failure";
+  type: "proposal" | "execution" | "failure" | "pause" | "unpause";
   strategy: number;
   fromPool?: Address;
   toPool?: Address;
