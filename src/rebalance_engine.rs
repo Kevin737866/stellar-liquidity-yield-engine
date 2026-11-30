@@ -744,7 +744,6 @@ impl RebalanceEngine {
         Self::require_not_paused(&env);
         Self::require_admin_or_apy_keeper(&env, caller.clone());
         require!(env, apy_bps <= MAX_APY_BPS, RebalanceError::ApyOutOfRange);
-        require!(apy_bps <= MAX_APY_BPS, "apy_bps exceeds maximum");
         // The caller address is part of the feed's public provenance, so it
         // must be authorized by that address rather than merely supplied as a
         // method argument.
@@ -2224,6 +2223,24 @@ mod tests {
 
         assert!(result.is_err(), "apy above MAX_APY_BPS must panic");
         assert_eq!(client.get_pool_apy_record(&pool).unwrap(), before);
+    }
+
+    #[test]
+    fn test_pool_apy_accepts_max_boundary_and_rejects_u32_max() {
+        let env = Env::default();
+        let (client, admin) = engine(&env);
+        let pool = Address::generate(&env);
+
+        env.ledger().set_timestamp(100);
+        client.update_pool_apy(&admin, &pool, &MAX_APY_BPS);
+        assert_eq!(client.get_pool_current_apy(&pool), MAX_APY_BPS);
+
+        let err = client
+            .try_update_pool_apy(&admin, &pool, &u32::MAX)
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(err, RebalanceError::ApyOutOfRange.into());
+        assert_eq!(client.get_pool_current_apy(&pool), MAX_APY_BPS);
     }
 
     #[test]

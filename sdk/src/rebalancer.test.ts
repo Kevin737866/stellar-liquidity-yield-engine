@@ -1,5 +1,5 @@
 import { RebalancerClient } from './rebalancer';
-import { Account, Address, nativeToScVal } from 'stellar-sdk';
+import { Account, Address, StrKey, nativeToScVal } from 'stellar-sdk';
 import { RebalanceError } from './types';
 
 describe('RebalancerClient', () => {
@@ -103,5 +103,42 @@ describe('RebalancerClient', () => {
       const tx = mockServer.simulateTransaction.mock.calls[0][0];
       expect(tx.operations[0].func.invokeContract().functionName().toString()).toBe('is_apy_fresh');
     });
+  });
+});
+
+describe('RebalancerClient updatePoolApy', () => {
+  it('rejects out-of-range or non-integer APY observations before submitting', async () => {
+    const contractId = StrKey.encodeContract(Buffer.alloc(32, 1));
+    const client = new RebalancerClient({
+      network: 'testnet',
+      horizonUrl: 'https://horizon-testnet.stellar.org',
+      sorobanRpcUrl: 'https://soroban-testnet.stellar.org',
+      contracts: {
+        yieldEngine: contractId,
+        rewardDistributor: contractId,
+        rebalanceEngine: contractId,
+        strategyRegistry: contractId,
+      },
+    });
+    const mockServer = {
+      getAccount: jest.fn(),
+      sendTransaction: jest.fn(),
+    };
+    (client as any).server = mockServer;
+
+    const poolId = new Address('GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF');
+    const invalidValues = [-1, 1_000_001, Number.NaN, Number.POSITIVE_INFINITY, 12.5];
+
+    for (const badApy of invalidValues) {
+      await expect(
+        client.updatePoolApy({} as any, poolId, badApy),
+      ).rejects.toMatchObject({
+        name: 'RebalanceError',
+        code: 'INVALID_APY_OBSERVATION',
+      });
+    }
+
+    expect(mockServer.getAccount).not.toHaveBeenCalled();
+    expect(mockServer.sendTransaction).not.toHaveBeenCalled();
   });
 });

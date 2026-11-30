@@ -790,6 +790,13 @@ export class RebalancerClient extends EventEmitter {
     apyBps: number,
     options?: TransactionOptions,
   ): Promise<TransactionResult> {
+    if (!Number.isInteger(apyBps) || apyBps < 0 || apyBps > 1_000_000) {
+      throw new RebalanceError(
+        `Invalid APY observation: ${apyBps} (must be an integer between 0 and 1000000 bps)`,
+        "INVALID_APY_OBSERVATION",
+      );
+    }
+
     try {
       const publicKey = await this.resolvePublicKey(keeperKeyPair);
       const account = await this.server.getAccount(publicKey);
