@@ -406,6 +406,9 @@ import { ImpermanentLossChart } from '@/components/ImpermanentLossChart';
 - **In-place Upgrades**: Every contract exposes admin-only `upgrade(admin, new_wasm_hash)`,
   `migrate(admin)` and `get_storage_version()` so deployed state can be fixed
   without changing the contract address — see [docs/UPGRADING.md](docs/UPGRADING.md)
+- **Release Provenance**: Admin-only `record_release(...)` stores the published
+  artifact's SHA-256 checksum, release version and source commit on-chain; anyone
+  can read it back with `get_release_record()`
 - **Failed-Upgrade Recovery**: A triage runbook for an upgrade that did not
   land, landed on the wrong schema, or needs a rollback — see
   [docs/RUNBOOK_FAILED_UPGRADE.md](docs/RUNBOOK_FAILED_UPGRADE.md) and
@@ -416,8 +419,8 @@ import { ImpermanentLossChart } from '@/components/ImpermanentLossChart';
   see [docs/STORAGE_MIGRATION_COMPATIBILITY.md](docs/STORAGE_MIGRATION_COMPATIBILITY.md)
 - **Staged Upgrade Validation**: `planStagedUpgrade()` gates a promotion on
   installed wasm, simulation, a verified staging copy, approvals and a written
-  rollback plan, and refuses to advance until each stage is complete — see
-  [docs/STAGED_UPGRADE_VALIDATION.md](docs/STAGED_UPGRADE_VALIDATION.md)
+  rollback plan, and refuses to advance until each stage is complete —   see [docs/STAGED_UPGRADE_VALIDATION.md](docs/STAGED_UPGRADE_VALIDATION.md)
+
 - **Emergency Pause**: Admin can pause all operations
 - **Access Control**: Role-based permissions
 - **Input Validation**: Comprehensive parameter checks
