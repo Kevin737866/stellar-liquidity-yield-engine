@@ -347,6 +347,14 @@ npx ts-node examples/restart-during-outage.ts
 For on-call recovery steps, checkpoint inspection, and failure handling, see
 the [indexer checkpoint recovery runbook](docs/INDEXER_CHECKPOINT_RECOVERY.md).
 
+### Keeper strategy dry runs
+
+`RebalancerClient.executeRebalance(..., { dryRun: true })` simulates a
+rebalance against current ledger state without signing or submitting it, so an
+operator can validate the move first. See
+[docs/KEEPER_DRY_RUN.md](docs/KEEPER_DRY_RUN.md) for the result shape and
+failure behavior.
+
 ### Event Listener Operations
 
 The event listener also exposes operational APIs for running a keeper:
@@ -429,7 +437,9 @@ snapshot to idle. The serialization helpers live in
   can read it back with `get_release_record()`
 - **Failed-Upgrade Recovery**: A triage runbook for an upgrade that did not
   land, landed on the wrong schema, or needs a rollback — see
-  [docs/RUNBOOK_FAILED_UPGRADE.md](docs/RUNBOOK_FAILED_UPGRADE.md) and
+  [docs/RUNBOOK_FAILED_UPGRADE.md](docs/RUNBOOK_FAILED_UPGRADE.md), verify the
+  deployed binary with `npm run verify:wasm` (see
+  [docs/WASM_HASH_VERIFICATION.md](docs/WASM_HASH_VERIFICATION.md)), and
   `planUpgradeRecovery()` in the SDK
 - **Storage-Migration Compatibility**: `checkMigrationCompatibility()` runs a
   captured storage fixture through a migration ladder and blocks the upgrade on
@@ -576,6 +586,11 @@ objects):
     `NetworkConfigError` (`MISSING_CONTRACT_ID`) naming the missing variable,
     and constructing `RebalancerClient` without a `rebalanceEngine` contract ID
     throws `RebalanceError` (`MISSING_CONTRACT_ID`).
+
+The governance panel previews the parameter values a proposal would change
+before a vote. `previewGovernanceAction()` produces the same before/after view
+in the SDK; see
+[docs/GOVERNANCE_ACTION_PREVIEW.md](docs/GOVERNANCE_ACTION_PREVIEW.md).
 
 Protocol parameter changes (fees, rebalance threshold, insurance reserve)
 follow [docs/CONFIG_MIGRATION_CHECKLIST.md](docs/CONFIG_MIGRATION_CHECKLIST.md)

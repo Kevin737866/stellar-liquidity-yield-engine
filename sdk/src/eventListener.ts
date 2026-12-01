@@ -520,8 +520,6 @@ export type PollResult =
       eventsProcessed: number;
       /** Ledger the next poll will start from. */
       nextLedger: number;
-      /** Snapshot of the listener's ledger checkpoint after this poll. */
-      checkpoint: KeeperCheckpoint;
     }
   | {
       /** The saved cursor was rejected; the listener dropped it. */
@@ -541,6 +539,111 @@ export type PollResult =
       /** The underlying error. */
       error: Error;
     };
+
+/** Why a replay request was rejected. */
+export type ReplayErrorCode = 'invalid_range' | 'range_too_large' | 'aborted';
+
+/**
+ * Typed error raised when a replay range cannot be served.
+ *
+ * Replay is deliberately strict: a reverse, non-integer, negative, oversized,
+ * or aborted range is rejected up front with a machine-readable `code` rather
+ * than returning a silently truncated event list.
+ */
+export class ReplayRangeError extends Error {
+  constructor(
+    public readonly code: ReplayErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'ReplayRangeError';
+  }
+}
+
+/** Options accepted by {@link ContractEventListener.replay}. */
+export interface ReplayOptions {
+  /** First ledger to replay (inclusive). */
+  fromLedger: number;
+  /** Last ledger to replay (inclusive). */
+  toLedger: number;
+  /** Events requested per RPC page. Defaults to the listener's page size. */
+  pageSize?: number;
+  /**
+   * Contract addresses to replay instead of the listener's configured
+   * allow-list. An empty array means "all contracts".
+   */
+  contractAddresses?: string[];
+  /** Stop after this many processed events. */
+  maxEvents?: number;
+  /** Abort the replay between pages. */
+  signal?: AbortSignal;
+}
+
+/** {@link ReplayOptions} with defaults resolved. */
+export interface NormalizedReplayOptions {
+  fromLedger: number;
+  toLedger: number;
+  pageSize: number;
+  contractAddresses?: string[];
+  maxEvents?: number;
+  signal?: AbortSignal;
+}
+
+/** Outcome of a bounded replay. */
+export interface ReplayResult {
+  /** First replayed ledger (inclusive). */
+  fromLedger: number;
+  /** Last replayed ledger (inclusive). */
+  toLedger: number;
+  /** RPC pages fetched. */
+  pages: number;
+  /** Events that passed the address filter and were decoded. */
+  eventsProcessed: number;
+  /** Events handed to at least one handler. */
+  eventsDispatched: number;
+  /** Events dropped by a guard (address, topic, or size). */
+  eventsSkipped: number;
+  /** Events dropped because their payload exceeded the size limit. */
+  eventsOversized: number;
+  /** Highest ledger seen in the replayed events. */
+  lastLedger: number;
+  /** False when `maxEvents` stopped the replay before the range was drained. */
+  completed: boolean;
+}
+
+/** Subscription health reported by {@link ContractEventListener.getHealth}. */
+export type SubscriptionHealthStatus = 'idle' | 'healthy' | 'degraded' | 'stopped';
+
+/**
+ * Plain, JSON-serializable snapshot of a subscription's health.
+ * Safe to log or expose from a `/health` endpoint.
+ */
+export interface EventSubscriptionHealth {
+  status: SubscriptionHealthStatus;
+  running: boolean;
+  persistent: boolean;
+  cursor: number;
+  lastProcessedLedger: number;
+  pagingCursor: string | null;
+  lastPollAt: number | null;
+  lastSuccessAt: number | null;
+  lastErrorAt: number | null;
+  lastError: { message: string; ledger: number } | null;
+  consecutiveFailures: number;
+  polls: { attempted: number; succeeded: number; failed: number };
+  events: { processed: number; dispatched: number; skipped: number; oversized: number };
+  maxEventPayloadBytes: number;
+  restoredFromLedger: number | null;
+}
+
+/** Per-batch dispatch counters. */
+interface DispatchSummary {
+  processed: number;
+  dispatched: number;
+  skipped: number;
+  oversized: number;
+  highestLedger: number;
+}
 
 // ---------------------------------------------------------------------------
 // Topic prefix matching & validation
@@ -921,6 +1024,7 @@ export class ContractEventListener {
   start(intervalMs = 5_000): void {
     if (this.intervalHandle !== null) return; // already running
     this._consecutiveErrors = 0;
+    this.consecutiveFailures = 0;
     this._lastError = null;
     this.transitionState('running', 'started');
     this.intervalHandle = setInterval(() => void this.poll(), intervalMs);
@@ -1028,7 +1132,7 @@ export class ContractEventListener {
    * @throws {CheckpointError} when the current cursor or clock value is invalid.
    */
   getCheckpoint(): KeeperCheckpoint {
-    const metadata = this.buildCheckpointMetadata();
+    const metadata = this.buildCheckpointMetadata(this.config.checkpointMetadata);
     return createCheckpoint(this.cursor, this.now(), metadata);
   }
 
@@ -1089,11 +1193,11 @@ export class ContractEventListener {
    */
   getHealth(): EventSubscriptionHealth {
     const status: SubscriptionHealthStatus =
-      this.stats.pollsAttempted === 0
+      this._state === 'idle'
         ? 'idle'
-        : !this.isRunning
+        : this._state === 'stopped'
           ? 'stopped'
-          : this.consecutiveFailures > 0
+          : this.consecutiveFailures > 0 || this._state === 'error'
             ? 'degraded'
             : 'healthy';
 
@@ -1350,10 +1454,13 @@ export class ContractEventListener {
    * fetch, dispatch and persist.
    */
   private async runPoll(): Promise<PollResult> {
+    this.stats.pollsAttempted += 1;
+    this.lastPollAt = this.now();
     if (this._state === 'error') {
       this.transitionState('recovering', 'recovery_attempt');
     }
 
+    const errorsBeforePoll = this._consecutiveErrors;
     try {
       await this.restoreIfNeeded();
       const request = this.buildRequest();
@@ -1361,11 +1468,19 @@ export class ContractEventListener {
       const eventsProcessed = response.events.length;
       this.processResponse(response);
       const persisted = await this.persistIfEnabled();
-      if (persisted && (this._state === 'recovering' || this._state === 'error')) {
+      // Only a poll that introduced no new failure clears the failure state;
+      // a restore/persist error inside this poll must stay visible.
+      if (persisted && this._consecutiveErrors === errorsBeforePoll) {
         this._consecutiveErrors = 0;
+        this.consecutiveFailures = 0;
         this._lastError = null;
+        this.lastErrorInfo = null;
+      }
+      if (persisted && (this._state === 'recovering' || this._state === 'error')) {
         this.transitionState(this.isRunning ? 'running' : 'idle', 'recovered');
       }
+      this.stats.pollsSucceeded += 1;
+      this.lastSuccessAt = this.now();
       return { status: 'ok', eventsProcessed, nextLedger: this.cursor };
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
@@ -1492,6 +1607,29 @@ export class ContractEventListener {
     }
   }
 
+  /**
+   * Build the checkpoint metadata bag: the caller's metadata plus the paging
+   * cursor when the listener is mid-ledger, so a restart resumes inside the
+   * same ledger instead of re-fetching it from the start.
+   */
+  private buildCheckpointMetadata(
+    base?: Record<string, string | number | boolean>,
+  ): Record<string, string | number | boolean> | undefined {
+    const metadata: Record<string, string | number | boolean> = { ...(base ?? {}) };
+    if (this.pagingCursor !== null) {
+      metadata[EVENT_CURSOR_KEY] = this.pagingCursor;
+    }
+    return Object.keys(metadata).length > 0 ? metadata : undefined;
+  }
+
+  /** Deep-copy a checkpoint so callers cannot mutate internal state. */
+  private cloneCheckpoint(checkpoint: KeeperCheckpoint): KeeperCheckpoint {
+    return {
+      ...checkpoint,
+      ...(checkpoint.metadata ? { metadata: { ...checkpoint.metadata } } : {}),
+    };
+  }
+
   /** Build the RPC filter shared by polling and replay. */
   private buildFilter(allowed: Set<string> = this.allowedAddresses): GetEventsFilter {
     const filter: GetEventsFilter = {
@@ -1502,6 +1640,13 @@ export class ContractEventListener {
     // Push address filtering down to the RPC layer when we have an allow-list.
     if (allowed.size > 0) {
       filter.contractIds = [...allowed];
+    }
+
+    // Push topic prefixes down as wildcard filters so the RPC returns only
+    // events this listener could dispatch. An explicit `rpcFilter.topics`
+    // wins, since it is the more specific operator override.
+    if (this.topicPrefixes.length > 0 && filter.topics === undefined) {
+      filter.topics = this.topicPrefixes.map((prefix) => [...prefix, '**']);
     }
 
     return filter;

@@ -21,6 +21,7 @@ import ProposalList from './ProposalList';
 import ParticipationSummary from './ParticipationSummary';
 import VotingPanel from './VotingPanel';
 import StakingModal from './StakingModal';
+import GovernanceActionPreview from './GovernanceActionPreview';
 
 interface GovernancePanelProps {
   /** Overrides the network from the environment. */
@@ -53,6 +54,8 @@ export const GovernancePanel: React.FC<GovernancePanelProps> = ({
     tokenBalance,
     userVotingPower,
     lockInfo,
+    protocolParameters,
+    parameterError,
     loading,
     errors,
     unconfiguredRoles,
@@ -150,6 +153,15 @@ export const GovernancePanel: React.FC<GovernancePanelProps> = ({
         loading={loading}
         error={errors.length > 0 ? errors.join(' | ') : undefined}
       />
+
+      {/* Action preview (issue #491) */}
+      {activeProposal && (
+        <GovernanceActionPreview
+          proposal={activeProposal}
+          protocolParameters={protocolParameters}
+          parameterError={parameterError}
+        />
+      )}
 
       {/* Voting */}
       {activeProposal && (

@@ -9,7 +9,7 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - 'tsconfig.json'
-      - 'jest.config.js'
+      - 'jest.config.cjs'
       - '.eslintrc.json'
   pull_request:
     paths:
@@ -18,7 +18,7 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - 'tsconfig.json'
-      - 'jest.config.js'
+      - 'jest.config.cjs'
       - '.eslintrc.json'
 
 jobs:
