@@ -406,6 +406,182 @@ export interface ProtocolParameters {
   insuranceReserveTarget: number;
 }
 
+// ===== Governance action preview =====
+
+/**
+ * One protocol parameter a governance action would change.
+ *
+ * Values are normalized to display strings so they can be rendered directly
+ * and compared without losing bigint precision.
+ */
+export interface GovernanceParameterChange {
+  /** Parameter name, camelCased (e.g. `performanceFee`). */
+  name: string;
+  /** Current on-chain value, or `null` when it is not known. */
+  currentValue: string | null;
+  /** Value the action would set. */
+  proposedValue: string;
+  /** True when the proposed value differs from the current one. */
+  changed: boolean;
+}
+
+/**
+ * Human-readable preview of what a governance action would change.
+ *
+ * `hasChanges` is true only when at least one parameter would actually move;
+ * an action that re-sets a value to its current setting is reported as a
+ * no-op instead of being presented as a change.
+ */
+export interface GovernanceActionPreview {
+  contractAddress: string;
+  functionName: string;
+  parameterChanges: GovernanceParameterChange[];
+  /** Argument positions that could not be mapped to a parameter name. */
+  unresolvedParameters: string[];
+  hasChanges: boolean;
+  warnings: string[];
+}
+
+export interface GovernanceActionPreviewOptions {
+  /**
+   * Names for the call's positional arguments, in order. Overrides the built-in
+   * mapping for known parameter setters.
+   */
+  parameterNames?: string[];
+}
+
+/** Built-in argument names for the parameter setter entrypoints. */
+const GOVERNANCE_PARAMETER_CALLS: Record<string, string[]> = {
+  set_performance_fee: ['performanceFee'],
+  set_withdrawal_fee: ['withdrawalFee'],
+  set_rebalance_threshold: ['rebalanceThreshold'],
+  set_insurance_reserve_target: ['insuranceReserveTarget'],
+  propose_parameter_change: ['parameter', 'value'],
+};
+
+function snakeToCamel(name: string): string {
+  return name.replace(/_([a-z0-9])/g, (_match, char: string) => char.toUpperCase());
+}
+
+/**
+ * Normalize a parameter value to a stable display string. Bigints keep full
+ * precision, numbers use their decimal form, and unknown/structured values are
+ * serialized so two different objects do not look like a change.
+ */
+export function normalizeParameterValue(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'bigint') return value.toString();
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : String(value);
+  if (typeof value === 'string') return value.trim();
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+/**
+ * Build a preview of the parameters a governance action would affect.
+ *
+ * Normal behavior: every positional argument is resolved to a parameter name
+ * (explicit `parameterNames`, the built-in setter mapping, or `argN`), and the
+ * proposed value is compared with `currentParameters`.
+ *
+ * Boundary behavior: a call with no arguments previews no changes; asking to
+ * set a value that already matches the current one reports `changed: false`;
+ * values missing from `currentParameters` are reported with `currentValue:
+ * null` and a warning rather than being silently shown as a change.
+ *
+ * Failure behavior: a malformed `callData` object (missing `functionName`, or
+ * non-array `args`) throws a `TypeError` so a caller never renders a preview
+ * built from unvalidated input.
+ */
+export function previewGovernanceAction(
+  callData: Pick<CallData, 'contractAddress' | 'functionName' | 'args'>,
+  currentParameters: Record<string, unknown> = {},
+  options: GovernanceActionPreviewOptions = {},
+): GovernanceActionPreview {
+  if (!callData || typeof callData !== 'object') {
+    throw new TypeError('Governance action preview requires a call data object');
+  }
+  if (typeof callData.functionName !== 'string' || callData.functionName.trim() === '') {
+    throw new TypeError('Governance action preview requires a non-empty functionName');
+  }
+  if (!Array.isArray(callData.args)) {
+    throw new TypeError('Governance action preview requires an args array');
+  }
+
+  const functionName = callData.functionName.trim();
+  const warnings: string[] = [];
+  const unresolvedParameters: string[] = [];
+  let args = callData.args;
+  let names = options.parameterNames
+    ? [...options.parameterNames]
+    : [...(GOVERNANCE_PARAMETER_CALLS[functionName] ?? [])];
+
+  // `propose_parameter_change(parameter, value)` names its target in its first
+  // argument, so the preview must read the parameter name from the call itself.
+  let valueArgs = args;
+  if (names[0] === 'parameter' && args.length >= 2) {
+    names = [snakeToCamel(String(args[0]).trim()).replace(/^set/, '')];
+    names[0] = names[0].length > 0 ? names[0][0].toLowerCase() + names[0].slice(1) : names[0];
+    valueArgs = args.slice(1);
+  }
+
+  if (valueArgs.length === 0) {
+    warnings.push('This action has no arguments, so it changes no parameters.');
+  }
+  if (names.length > 0 && names.length !== valueArgs.length) {
+    warnings.push(
+      `Expected ${names.length} argument(s) for ${functionName} but received ${valueArgs.length}.`,
+    );
+  }
+
+  const parameterChanges: GovernanceParameterChange[] = valueArgs.map((proposed, index) => {
+    let name = names[index];
+    if (!name || name.trim() === '') {
+      name = `arg${index}`;
+      unresolvedParameters.push(name);
+      warnings.push(`Argument ${index} has no known parameter name.`);
+    }
+    const normalizedName = snakeToCamel(name);
+    const current =
+      Object.prototype.hasOwnProperty.call(currentParameters, normalizedName)
+        ? currentParameters[normalizedName]
+        : Object.prototype.hasOwnProperty.call(currentParameters, name)
+          ? currentParameters[name]
+          : undefined;
+
+    const proposedValue = normalizeParameterValue(proposed);
+    if (current === undefined) {
+      warnings.push(`No current value is recorded for ${normalizedName}.`);
+      return {
+        name: normalizedName,
+        currentValue: null,
+        proposedValue,
+        changed: true,
+      };
+    }
+
+    return {
+      name: normalizedName,
+      currentValue: normalizeParameterValue(current),
+      proposedValue,
+      changed: normalizeParameterValue(current) !== proposedValue,
+    };
+  });
+
+  return {
+    contractAddress: callData.contractAddress,
+    functionName,
+    parameterChanges,
+    unresolvedParameters,
+    hasChanges: parameterChanges.some((change) => change.changed),
+    warnings,
+  };
+}
+
 // ===== SDK Client Class =====
 
 /**

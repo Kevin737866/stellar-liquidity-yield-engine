@@ -82,7 +82,15 @@ export function simulationReturnValue(
   if (!response.result) {
     throw new Error('Simulation returned no result');
   }
-  return response.result.retval;
+  // Older SDK builds (and older test doubles) expose the value as
+  // `result.returnValue`; current builds use `result.retval`.
+  const retval =
+    response.result.retval ??
+    (response.result as unknown as { returnValue?: xdr.ScVal }).returnValue;
+  if (!retval) {
+    throw new Error('Simulation returned no value');
+  }
+  return retval;
 }
 
 /** Return the invocation result of a successful simulation as native JS. */

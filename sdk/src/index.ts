@@ -84,7 +84,6 @@ export {
   DEFAULT_CRITICAL_LEDGERS,
   LEDGER_CLOSE_TIME_SECONDS,
 } from './rpcSync';
-export type { RpcLagReport, RpcLagOptions, RpcLagThresholds, LagSeverity, LedgerHeadSource, RpcLagMonitorOptions } from './rpcSync';
 export type { RpcLagReport, RpcLagOptions, RpcLagThresholds, LagSeverity, LedgerHeadSource } from './rpcSync';
 
 // Address-filtered contract event listener for off-chain keepers.
@@ -203,6 +202,9 @@ export {
   type LockInfo,
   type FeeDistribution,
   type ProtocolParameters,
+  type GovernanceParameterChange,
+  type GovernanceActionPreview,
+  type GovernanceActionPreviewOptions,
   type GovernanceContracts,
   DEFAULT_GOVERNANCE_CONTRACTS,
   DEFAULT_TOKEN_DECIMALS,
@@ -216,6 +218,8 @@ export {
   formatDuration,
   hasProposalPassed,
   getTimeUntilExpiry,
+  previewGovernanceAction,
+  normalizeParameterValue,
   GOVERNANCE_CONSTANTS
 } from './governance';
 

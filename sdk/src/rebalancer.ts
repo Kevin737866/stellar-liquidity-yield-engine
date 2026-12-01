@@ -21,6 +21,8 @@ import {
   TransactionOptions,
   TransactionResult,
   TransactionSigner,
+  ExecuteRebalanceOptions,
+  RebalanceDryRunResult,
   RebalanceError,
   NetworkConfig,
   PauseReason,
@@ -258,16 +260,18 @@ export class RebalancerClient extends EventEmitter {
   async executeRebalance(
     userKeyPair: Keypair | TransactionSigner,
     proposal: RebalanceProposal,
-    options?: TransactionOptions,
-  ): Promise<TransactionResult & { executed: boolean }> {
-    try {
-      if (!userKeyPair) {
-        throw new RebalanceError(
-          "A keypair or wallet signer is required to execute a rebalance",
-          "SIGNER_REQUIRED",
-        );
-      }
+    options?: ExecuteRebalanceOptions,
+  ): Promise<
+    (TransactionResult & { executed: boolean }) | RebalanceDryRunResult
+  > {
+    if (!userKeyPair) {
+      throw new RebalanceError(
+        "A keypair or wallet signer is required to execute a rebalance",
+        "SIGNER_REQUIRED",
+      );
+    }
 
+    try {
       const usesWalletSigner =
         typeof (userKeyPair as TransactionSigner).signTransaction ===
         "function";
@@ -291,6 +295,66 @@ export class RebalancerClient extends EventEmitter {
         )
         .setTimeout(options?.timeout || 30)
         .build();
+
+      // Dry run: simulate against current ledger state and stop before
+      // signing, so no funds move and no signature is ever requested.
+      if (options?.dryRun) {
+        const hash = tx.hash.toString();
+        const simulation = await this.server.simulateTransaction(tx);
+        if (SorobanRpc.Api.isSimulationError(simulation)) {
+          return {
+            hash,
+            success: false,
+            gasUsed: 0,
+            executed: false,
+            dryRun: true,
+            wouldExecute: false,
+            proposal,
+            error: `Simulation failed: ${simulation.error}`,
+          };
+        }
+        if (SorobanRpc.Api.isSimulationRestore(simulation)) {
+          return {
+            hash,
+            success: false,
+            gasUsed: 0,
+            executed: false,
+            dryRun: true,
+            wouldExecute: false,
+            proposal,
+            error:
+              "Simulation requires restoring archived ledger entries before the rebalance can be evaluated",
+          };
+        }
+
+        let wouldExecute = false;
+        try {
+          wouldExecute = Boolean(
+            scValToNative(simulationReturnValue(simulation)),
+          );
+        } catch (simulationError: any) {
+          return {
+            hash,
+            success: false,
+            gasUsed: 0,
+            executed: false,
+            dryRun: true,
+            wouldExecute: false,
+            proposal,
+            error: simulationError?.message ?? "Simulation returned no value",
+          };
+        }
+
+        return {
+          hash,
+          success: true,
+          gasUsed: 0,
+          executed: false,
+          dryRun: true,
+          wouldExecute,
+          proposal,
+        };
+      }
 
       let signedTx: Transaction;
       if (usesWalletSigner) {
@@ -658,8 +722,6 @@ export class RebalancerClient extends EventEmitter {
     reason?: PauseReason,
     reasonDetails?: string,
     options?: TransactionOptions,
-    reason?: PauseReason,
-    reasonDetails?: string,
   ): Promise<TransactionResult> {
     try {
       const account = await this.server.getAccount(adminKeyPair.publicKey());
@@ -947,8 +1009,7 @@ export class RebalancerClient extends EventEmitter {
         networkPassphrase: this.getNetworkPassphrase(),
       })
         .addOperation(
-          this.contract.call("register_known_pool", publicKey, poolId.toString()),
-          this.contract.call("set_max_apy_age", addressArg(publicKey), u64Arg(maxAge)),
+          this.contract.call("register_known_pool", addressArg(publicKey), addressArg(poolId)),
         )
         .setTimeout(options?.timeout || 30)
         .build();
@@ -986,7 +1047,7 @@ export class RebalancerClient extends EventEmitter {
         networkPassphrase: this.getNetworkPassphrase(),
       })
         .addOperation(
-          this.contract.call("unregister_known_pool", publicKey, poolId.toString()),
+          this.contract.call("unregister_known_pool", addressArg(publicKey), addressArg(poolId)),
         )
         .setTimeout(options?.timeout || 30)
         .build();
@@ -996,9 +1057,9 @@ export class RebalancerClient extends EventEmitter {
 
       return {
         hash: result.hash,
-        success: result.status === "SUCCESS",
+        success: result.status !== "ERROR",
         gasUsed: 0,
-        error: result.status === "ERROR" ? result.errorResult : undefined,
+        error: submissionError(result),
       };
     } catch (error: any) {
       throw new RebalanceError(
@@ -1020,15 +1081,16 @@ export class RebalancerClient extends EventEmitter {
             networkPassphrase: this.getNetworkPassphrase(),
           },
         )
-          .addOperation(this.contract.call("is_known_pool", poolId.toString()))
+          .addOperation(this.contract.call("is_known_pool", addressArg(poolId)))
+          .setTimeout(30)
           .build(),
       );
 
-      if (result.result?.status !== "SUCCESS") {
+      if (SorobanRpc.Api.isSimulationError(result)) {
         throw new Error("Failed to check known pool");
       }
 
-      return Boolean(scValToNative(result.result.returnValue));
+      return Boolean(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
       throw new RebalanceError(
         `Failed to check known pool: ${error.message}`,
@@ -1050,20 +1112,16 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("get_known_pools"))
+          .setTimeout(30)
           .build(),
       );
 
-      if (result.result?.status !== "SUCCESS") {
+      if (SorobanRpc.Api.isSimulationError(result)) {
         throw new Error("Failed to get known pools");
       }
 
-      const pools = scValToNative(result.result.returnValue) as any[];
+      const pools = scValToNative(simulationReturnValue(result)) as any[];
       return Array.isArray(pools) ? pools.map((pool) => pool.toString()) : [];
-      if (SorobanRpc.Api.isSimulationError(result)) {
-        throw new Error("Failed to get max APY age");
-      }
-
-      return Number(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
       throw new RebalanceError(
         `Failed to get known pools: ${error.message}`,
@@ -1085,7 +1143,7 @@ export class RebalancerClient extends EventEmitter {
         networkPassphrase: this.getNetworkPassphrase(),
       })
         .addOperation(
-          this.contract.call("set_max_apy_age", publicKey, maxAge.toString()),
+          this.contract.call("set_max_apy_age", addressArg(publicKey), u64Arg(maxAge)),
         )
         .setTimeout(options?.timeout || 30)
         .build();
@@ -1095,9 +1153,9 @@ export class RebalancerClient extends EventEmitter {
 
       const transactionResult: TransactionResult = {
         hash: result.hash,
-        success: result.status === "SUCCESS",
+        success: result.status !== "ERROR",
         gasUsed: 0,
-        error: result.status === "ERROR" ? result.errorResult : undefined,
+        error: submissionError(result),
       };
 
       return transactionResult;
@@ -1122,18 +1180,40 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("get_max_apy_age"))
+          .setTimeout(30)
           .build(),
       );
 
-      if (result.result?.status !== "SUCCESS") {
+      if (SorobanRpc.Api.isSimulationError(result)) {
         throw new Error("Failed to get max APY age");
       }
 
-      return Number(scValToNative(result.result.returnValue));
+      return Number(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
       throw new RebalanceError(
         `Failed to get max APY age: ${error.message}`,
         "GET_MAX_APY_AGE_ERROR",
+      );
+    }
+  }
+
+  /**
+   * Report whether the recorded APY for `poolId` is still within the
+   * contract's maximum age. A stale observation makes the pool ineligible for
+   * rebalance proposals until a keeper publishes a fresh one.
+   */
+  async isApyFresh(poolId: Address | string): Promise<boolean> {
+    try {
+      const result = await this.server.simulateTransaction(
+        new TransactionBuilder(
+          await this.server.getAccount(
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+          ),
+          {
+            fee: BASE_FEE,
+            networkPassphrase: this.getNetworkPassphrase(),
+          },
+        )
           .addOperation(this.contract.call("is_apy_fresh", addressArg(poolId)))
           .setTimeout(30)
           .build(),

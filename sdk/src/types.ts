@@ -302,6 +302,32 @@ export interface TransactionResult {
   events?: any[];
 }
 
+/**
+ * Options for a keeper strategy execution.
+ *
+ * `dryRun` simulates the contract call against the current ledger state and
+ * never signs or submits it, so an operator can validate a rebalance before
+ * moving funds.
+ */
+export interface ExecuteRebalanceOptions extends TransactionOptions {
+  dryRun?: boolean;
+}
+
+/**
+ * Result of a dry-run strategy execution.
+ *
+ * `hash` is the hash of the transaction that was simulated (not submitted),
+ * and `wouldExecute` is the contract's simulated return value.
+ */
+export interface RebalanceDryRunResult extends TransactionResult {
+  dryRun: true;
+  executed: false;
+  /** Contract's simulated `execute_rebalance` return value. */
+  wouldExecute: boolean;
+  /** The proposal that was evaluated. */
+  proposal: RebalanceProposal;
+}
+
 // Configuration Types
 export interface NetworkConfig {
   network: "testnet" | "mainnet" | "futurenet";

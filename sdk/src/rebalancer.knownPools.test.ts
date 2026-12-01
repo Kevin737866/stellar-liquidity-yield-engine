@@ -1,4 +1,4 @@
-import { Account, Address } from 'stellar-sdk';
+import { Account, Address, nativeToScVal } from 'stellar-sdk';
 import { RebalancerClient } from './rebalancer';
 import { PoolAllocation, RebalanceError } from './types';
 
@@ -122,7 +122,7 @@ describe('RebalancerClient known pool validation', () => {
     mockServer.simulateTransaction.mockResolvedValue({
       result: {
         status: 'SUCCESS',
-        returnValue: { value: { boolean: true } },
+        retval: nativeToScVal(true, { type: 'bool' }),
       },
     });
 
@@ -131,7 +131,7 @@ describe('RebalancerClient known pool validation', () => {
     );
 
     const tx = mockServer.simulateTransaction.mock.calls[0][0];
-    expect(tx.operations[0].body.invokeContract.functionName).toBe(
+    expect(tx.operations[0].func.invokeContract().functionName().toString()).toBe(
       'is_known_pool',
     );
   });

@@ -29,6 +29,7 @@ import {
   type GovernanceProposal,
   type GovernanceContracts,
   type LockInfo,
+  type ProtocolParameters,
   type SubmittedTransaction,
 } from 'stellar-liquidity-yield-engine-sdk';
 import {
@@ -129,6 +130,10 @@ export interface UseGovernanceReturn {
   tokenBalance: bigint;
   userVotingPower: bigint;
   lockInfo: LockInfo | null;
+  /** Current on-chain protocol parameters, used to preview governance actions. */
+  protocolParameters: ProtocolParameters | null;
+  /** Why protocol parameters could not be read, when they could not. */
+  parameterError: string | null;
   stakeBalance: bigint;
   pendingRewards: bigint;
   loading: boolean;
@@ -165,6 +170,8 @@ export const useGovernance = ({
   const [tokenBalance, setTokenBalance] = useState<bigint>(0n);
   const [userVotingPower, setUserVotingPower] = useState<bigint>(0n);
   const [lockInfo, setLockInfo] = useState<LockInfo | null>(null);
+  const [protocolParameters, setProtocolParameters] = useState<ProtocolParameters | null>(null);
+  const [parameterError, setParameterError] = useState<string | null>(null);
   const [stakeBalance, setStakeBalance] = useState<bigint>(0n);
   const [pendingRewards, setPendingRewards] = useState<bigint>(0n);
   const [loading, setLoading] = useState(true);
@@ -252,6 +259,18 @@ export const useGovernance = ({
         setProposals
       ),
       read('governance', () => sdk.getTotalSupply(), setTotalSupply),
+      isConfigured(resolved.governance)
+        ? sdk
+            .getProtocolParameters()
+            .then((parameters) => {
+              setProtocolParameters(parameters);
+              setParameterError(null);
+            })
+            .catch((err) => {
+              setProtocolParameters(null);
+              setParameterError(err instanceof Error ? err.message : String(err));
+            })
+        : Promise.resolve(),
       activeAddress
         ? read('governance', () => sdk.getTokenBalance(activeAddress), setTokenBalance)
         : Promise.resolve(),
@@ -377,6 +396,8 @@ export const useGovernance = ({
     tokenBalance,
     userVotingPower,
     lockInfo,
+    protocolParameters,
+    parameterError,
     stakeBalance,
     pendingRewards,
     loading,

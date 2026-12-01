@@ -20,6 +20,8 @@ import {
 import { useYieldVault } from '../hooks/useYieldVault';
 import { useTxStatus } from '../hooks/useTxStatus';
 import { shortenAddress } from '../lib/freighter';
+import { buildDepositReview, type DepositReview } from '../lib/depositReview';
+import { DepositReviewPanel } from './DepositReviewPanel';
 
 interface YieldVaultCardProps {
   vaultAddress: string;
@@ -91,6 +93,9 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
     null,
   );
   const [error, setError] = useState<string | null>(null);
+  // Deposit review step (#454): the deposit is not submitted until the user
+  // confirms the summary shown here.
+  const [depositReview, setDepositReview] = useState<DepositReview | null>(null);
 
   const { txStatus, txHash, txError, runTx, resetTx } = useTxStatus();
 
@@ -130,16 +135,37 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
     }
   }, [hookError]);
 
+  /** Build the review shown before a deposit is submitted. */
+  const startDepositReview = () => {
+    const review = buildDepositReview({
+      vaultName: vaultInfo?.name || 'Yield Vault',
+      tokenA: 'Token A',
+      tokenB: 'Token B',
+      amountA: depositAmountA,
+      amountB: depositAmountB,
+      feeRateBps: vaultInfo?.feeRate ?? 0,
+    });
+    setError(null);
+    setDepositReview(review);
+  };
+
+  const cancelDepositReview = () => {
+    if (txStatus === 'submitting' || txStatus === 'pending') return;
+    setDepositReview(null);
+  };
+
   const handleDeposit = async () => {
-    if (!depositAmountA || !depositAmountB) return;
+    if (!depositReview || !depositReview.valid) return;
+    const [amountA, amountB] = depositReview.lines;
     setLastTxAction('deposit');
     resetTx();
     setError(null);
 
     await runTx(async () => {
-      const result = await deposit(BigInt(depositAmountA), BigInt(depositAmountB), 0n);
+      const result = await deposit(amountA.raw, amountB.raw, 0n);
       setDepositAmountA('');
       setDepositAmountB('');
+      setDepositReview(null);
       return result;
     });
   };
@@ -441,17 +467,22 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
                 />
               </div>
             </div>
-            <Button
-              onClick={handleDeposit}
-              disabled={!depositAmountA || !depositAmountB || isPaused || (!walletConnected && !hasKeypair) || isTxInFlight}
-              className="w-full"
-            >
-              {isTxInFlight ? (
-                <><Loader2 className="h-4 w-4 mr-2 animate-spin" />Processing…</>
-              ) : (
-                'Deposit'
-              )}
-            </Button>
+            {depositReview ? (
+              <DepositReviewPanel
+                review={depositReview}
+                onConfirm={handleDeposit}
+                onCancel={cancelDepositReview}
+                submitting={isTxInFlight}
+              />
+            ) : (
+              <Button
+                onClick={startDepositReview}
+                disabled={!depositAmountA || !depositAmountB || isPaused || (!walletConnected && !hasKeypair) || isTxInFlight}
+                className="w-full"
+              >
+                Review deposit
+              </Button>
+            )}
             {!walletConnected && !hasKeypair && (
               <p className="text-xs text-gray-500 text-center">
                 Connect Freighter wallet or configure a keypair to deposit funds.

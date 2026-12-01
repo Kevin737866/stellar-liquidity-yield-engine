@@ -30,6 +30,9 @@
     "src/components/ui/**/*.tsx",
     "src/lib/sampleTransactions.ts",
     "src/lib/transactionConfirmation.ts",
+    "src/lib/depositReview.ts",
+    "src/components/DepositReviewPanel.tsx",
+    "src/components/GovernanceActionPreview.tsx",
     "src/lib/transactionFilters.ts",
     ".next/types/**/*.ts"
   ],

@@ -34,7 +34,7 @@ import {
   validateConfirmationTiming,
   waitForTransaction
 } from './utils/transaction';
-import { addressArg, simulationReturnValue, toAddress, u32Arg } from './utils/soroban';
+import { addressArg, simulationReturnValue, toAddress, u32Arg, u64Arg } from './utils/soroban';
 
 export class VaultClient extends EventEmitter {
   private contract: Contract;
@@ -307,14 +307,15 @@ export class VaultClient extends EventEmitter {
           networkPassphrase: this.getNetworkPassphrase()
         })
           .addOperation(this.contract.call('can_harvest'))
+          .setTimeout(30)
           .build()
       );
 
-      if (result.result?.status !== 'SUCCESS') {
+      if (SorobanRpc.Api.isSimulationError(result)) {
         throw new Error('Failed to check harvest availability');
       }
 
-      return Boolean(scValToNative(result.result.returnValue));
+      return Boolean(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
       throw new VaultError(`Failed to check harvest availability: ${error.message}`, 'CAN_HARVEST_ERROR');
     }
@@ -338,7 +339,7 @@ export class VaultClient extends EventEmitter {
         networkPassphrase: this.getNetworkPassphrase()
       })
         .addOperation(
-          this.contract.call('set_harvest_interval', adminAddress, intervalSeconds.toString())
+          this.contract.call('set_harvest_interval', addressArg(adminAddress), u64Arg(intervalSeconds))
         )
         .setTimeout(options?.timeout || 30)
         .build();
@@ -375,14 +376,15 @@ export class VaultClient extends EventEmitter {
           networkPassphrase: this.getNetworkPassphrase()
         })
           .addOperation(this.contract.call(method))
+          .setTimeout(30)
           .build()
       );
 
-      if (result.result?.status !== 'SUCCESS') {
+      if (SorobanRpc.Api.isSimulationError(result)) {
         throw new Error(`Failed to read ${method}`);
       }
 
-      return Number(scValToNative(result.result.returnValue));
+      return Number(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
       throw new VaultError(error.message, code);
     }
@@ -762,6 +764,7 @@ export class VaultClient extends EventEmitter {
     if (typeof signerOrKeypair.signTransaction === 'function') {
       return await signerOrKeypair.signTransaction(tx, this.getNetworkPassphrase());
     }
-    return signerOrKeypair.sign(tx);
+    tx.sign(signerOrKeypair);
+    return tx;
   }
 }
