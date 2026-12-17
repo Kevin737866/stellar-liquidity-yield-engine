@@ -1,5 +1,6 @@
 import { ArbitrageScanner, ArbitrageExecutor, ArbitrageOptimizer, Opportunity } from '../arbitrage';
 import { LedgerHeadSource, RpcLagMonitor, RpcLagOptions, RpcLagReport } from '../rpcSync';
+import { YieldCalculator } from '../yieldCalculator';
 import { SorobanRpc } from 'stellar-sdk';
 import axios from 'axios';
 
@@ -21,6 +22,23 @@ export interface RebalancerConfig {
   rpcHeadSource?: LedgerHeadSource;
   /** Thresholds for the RPC lag warning. */
   lagOptions?: RpcLagOptions;
+  /**
+   * Initial price ratio used for IL-tolerance checks.
+   * When set, each harvest cycle is vetted against `maxIlTolerance` before
+   * being executed; cycles that would breach the tolerance are skipped with
+   * a recorded reason.
+   *
+   * Issue #273.
+   */
+  initialPriceRatio?: number;
+  /**
+   * Current price ratio of the vault's pool, supplied externally (e.g. from
+   * an oracle or the last on-chain observation). Used together with
+   * `initialPriceRatio` for IL-tolerance checks.
+   *
+   * Issue #273.
+   */
+  currentPriceRatio?: number;
 }
 
 export interface RebalanceResult {
@@ -99,6 +117,29 @@ export class AutoRebalancer {
           lag,
         });
         return results;
+      }
+
+      // Issue #273: skip the harvest cycle when the current IL already exceeds
+      // the configured tolerance. Re-investing rewards would deepen the loss in
+      // absolute terms, so we record the skip with a human-readable reason.
+      if (
+        this.config.initialPriceRatio !== undefined &&
+        this.config.currentPriceRatio !== undefined
+      ) {
+        const ilCheck = YieldCalculator.shouldSkipHarvestForIL(
+          this.config.initialPriceRatio,
+          this.config.currentPriceRatio,
+          this.config.maxIlTolerance
+        );
+        if (ilCheck.skip) {
+          results.push({
+            timestamp: Date.now(),
+            success: false,
+            message: ilCheck.reason!,
+            lag,
+          });
+          return results;
+        }
       }
 
       // Scan for opportunities
