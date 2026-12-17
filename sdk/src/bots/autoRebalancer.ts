@@ -31,6 +31,11 @@ export interface RebalanceResult {
   message: string;
   /** RPC lag observed for this run, when a head source is configured. */
   lag?: RpcLagReport;
+  /**
+   * When success is false, the reason the proposal was rejected or skipped.
+   * Issue #275: persisted alongside the execution record for auditability.
+   */
+  rejectionReason?: string;
 }
 
 export class AutoRebalancer {
@@ -92,10 +97,12 @@ export class AutoRebalancer {
 
       // Check cooldown
       if (!this.isReadyForRebalance()) {
+        const reason = `Cooldown active. Last execution: ${new Date(this.lastExecutionTime).toISOString()}`;
         results.push({
           timestamp: Date.now(),
           success: false,
-          message: `Cooldown active. Last execution: ${new Date(this.lastExecutionTime).toISOString()}`,
+          message: reason,
+          rejectionReason: reason,
           lag,
         });
         return results;
@@ -109,10 +116,12 @@ export class AutoRebalancer {
       );
 
       if (opportunities.length === 0) {
+        const reason = 'No profitable opportunities found';
         results.push({
           timestamp: Date.now(),
           success: false,
-          message: 'No profitable opportunities found',
+          message: reason,
+          rejectionReason: reason,
           lag,
         });
         return results;
@@ -132,11 +141,13 @@ export class AutoRebalancer {
       );
 
       if (profitability.netProfit <= BigInt(0)) {
+        const reason = `Best opportunity not profitable. Net profit: ${profitability.netProfit}`;
         results.push({
           timestamp: Date.now(),
           success: false,
           opportunity: bestOpportunity,
-          message: `Best opportunity not profitable. Net profit: ${profitability.netProfit}`,
+          message: reason,
+          rejectionReason: reason,
         });
         return results;
       }
@@ -148,11 +159,13 @@ export class AutoRebalancer {
       );
 
       if (!simulation.profitable) {
+        const reason = `Simulation shows negative profit: ${simulation.netProfit}`;
         results.push({
           timestamp: Date.now(),
           success: false,
           opportunity: bestOpportunity,
-          message: `Simulation shows negative profit: ${simulation.netProfit}`,
+          message: reason,
+          rejectionReason: reason,
         });
         return results;
       }
@@ -181,11 +194,13 @@ export class AutoRebalancer {
         // Send notifications
         await this.notifyExecution(result);
       } else {
+        const reason = `Execution failed: ${executionResult.error}`;
         results.push({
           timestamp: Date.now(),
           success: false,
           opportunity: bestOpportunity,
-          message: `Execution failed: ${executionResult.error}`,
+          message: reason,
+          rejectionReason: reason,
           lag,
         });
       }
