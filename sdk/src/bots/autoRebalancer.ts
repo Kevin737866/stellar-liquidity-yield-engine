@@ -126,6 +126,15 @@ export class AutoRebalancer {
 
       // Execute best opportunity if profitable
       const bestOpportunity = rankedOpps[0];
+
+      // Issue #277: attach a human-readable explanation of why this vault was
+      // chosen so callers can surface it in a UI without re-deriving it.
+      const selectionReason =
+        `Selected pool ${bestOpportunity.pool_id}: APY delta of ` +
+        `${bestOpportunity.apy_delta} bps (current ${bestOpportunity.current_apy} bps → ` +
+        `projected ${bestOpportunity.projected_apy} bps), IL risk ${bestOpportunity.il_risk} bps.`;
+      (bestOpportunity as any).selectionReason = selectionReason;
+
       const profitability = ArbitrageOptimizer.calculateProfitability(
         bestOpportunity,
         this.config.maxPositionSize,
