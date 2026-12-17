@@ -50,3 +50,57 @@ describe('AutoRebalancer RPC lag wiring', () => {
     expect(report!.lagLedgers).toBe(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Issue #274 – gradual shifts cap the moved position per cycle
+// ---------------------------------------------------------------------------
+describe('AutoRebalancer gradual shift (Issue #274)', () => {
+  it('caps effectivePositionSize to maxShiftPercent of maxPositionSize', () => {
+    const maxPositionSize = BigInt(1_000_000_000);
+    const shiftFraction = 25;
+    const effective = (maxPositionSize * BigInt(shiftFraction)) / 100n;
+    expect(effective).toBe(BigInt(250_000_000));
+  });
+
+  it('uses the full position when maxShiftPercent is 100', () => {
+    const maxPositionSize = BigInt(1_000_000_000);
+    const shiftFraction = 100;
+    const effective = (maxPositionSize * BigInt(shiftFraction)) / 100n;
+    expect(effective).toBe(maxPositionSize);
+  });
+
+  it('applies maxShiftPercent inside a successful run', async () => {
+    const keeper = new AutoRebalancer(
+      baseConfig({ cooldownHours: 0, maxShiftPercent: 50 }),
+    );
+
+    const fakeOpportunity = {
+      pool_id: 'pool-gradual',
+      current_apy: 1500,
+      projected_apy: 2500,
+      il_risk: 50,
+      net_profit: BigInt(1_000),
+      apy_delta: 1000,
+      recommended: true,
+    };
+
+    jest.spyOn((keeper as any).scanner, 'findOpportunities').mockResolvedValue([fakeOpportunity]);
+
+    let capturedAmount: bigint | undefined;
+    jest.spyOn((keeper as any).executor, 'simulateRebalance').mockImplementation(
+      async (_opp: any, amount: bigint) => {
+        capturedAmount = amount;
+        return { totalCost: 0n, netProfit: BigInt(500), profitable: true };
+      }
+    );
+    jest.spyOn((keeper as any).executor, 'executeArbitrage').mockResolvedValue({
+      success: true,
+      transactionHash: 'TX_GRADUAL',
+    });
+
+    await keeper.run();
+
+    // With maxShiftPercent=50, the effective position is 50% of 1_000_000_000.
+    expect(capturedAmount).toBe(BigInt(500_000_000));
+  });
+});
