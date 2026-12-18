@@ -599,11 +599,16 @@ export class RebalancerClient extends EventEmitter {
 
   /**
    * Simulate rebalance before execution
+   *
+   * @param maxShiftPercent - Issue #274: cap each rebalance to this percentage
+   *   (1–100) of the total position so liquidity moves gradually. Omit or
+   *   pass 100 to retain the previous all-or-nothing behaviour.
    */
   async simulateRebalance(
     strategyId: number,
     currentAllocations: PoolAllocation[],
     marketConditions: any,
+    maxShiftPercent: number = 100
   ): Promise<{
     proposals: RebalanceProposal[];
     expectedApyImprovement: number;
@@ -611,6 +616,17 @@ export class RebalancerClient extends EventEmitter {
     riskAssessment: number;
   }> {
     try {
+      const rawProposals = await this.analyzeRebalanceOpportunities(strategyId);
+
+      // Issue #274: scale each proposal's amounts down to the allowed shift
+      // fraction so a single cycle never moves more than `maxShiftPercent`% of
+      // the position.
+      const shiftFraction = Math.min(Math.max(maxShiftPercent, 1), 100);
+      const proposals: RebalanceProposal[] = rawProposals.map((p) => ({
+        ...p,
+        amountA: (p.amountA * BigInt(shiftFraction)) / 100n,
+        amountB: (p.amountB * BigInt(shiftFraction)) / 100n,
+      }));
       const proposals = await this.analyzeRebalanceOpportunities(strategyId);
 
       // Calculate expected APY improvement

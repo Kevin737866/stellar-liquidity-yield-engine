@@ -45,6 +45,18 @@ export interface RebalancerConfig {
   /** Thresholds for the RPC lag warning. */
   lagOptions?: RpcLagOptions;
   /**
+   * Maximum fraction of the total position that may be moved in a single
+   * rebalance cycle, expressed as a percentage (0–100). When set, the
+   * rebalancer shifts liquidity gradually instead of moving the full position
+   * at once.
+   *
+   * Example: a value of 25 means at most 25 % of the position is rebalanced
+   * per cycle. If omitted or set to 100, the full position is moved (previous
+   * all-or-nothing behaviour).
+   *
+   * Issue #274.
+   */
+  maxShiftPercent?: number;
    * Initial price ratio used for IL-tolerance checks.
    * When set, each harvest cycle is vetted against `maxIlTolerance` before
    * being executed; cycles that would breach the tolerance are skipped with
@@ -427,6 +439,14 @@ export class AutoRebalancer {
       // Execute best opportunity if profitable
       const bestOpportunity = rankedOpps[0];
 
+      // Issue #274: cap the position size to a gradual shift fraction when
+      // maxShiftPercent is configured, instead of moving the full position.
+      const shiftFraction = Math.min(
+        Math.max(this.config.maxShiftPercent ?? 100, 1),
+        100
+      );
+      const effectivePositionSize =
+        (this.config.maxPositionSize * BigInt(shiftFraction)) / 100n;
       // Issue #277: attach a human-readable explanation of why this vault was
       // chosen so callers can surface it in a UI without re-deriving it.
       const selectionReason =
@@ -437,7 +457,7 @@ export class AutoRebalancer {
 
       const profitability = ArbitrageOptimizer.calculateProfitability(
         bestOpportunity,
-        this.config.maxPositionSize,
+        effectivePositionSize,
       );
 
       if (profitability.netProfit <= BigInt(0)) {
@@ -474,7 +494,7 @@ export class AutoRebalancer {
       // Simulate first
       const simulation = await this.executor.simulateRebalance(
         bestOpportunity,
-        this.config.maxPositionSize,
+        effectivePositionSize,
       );
 
       if (!simulation.profitable) {
@@ -514,7 +534,7 @@ export class AutoRebalancer {
       const executionResult = await this.executor.executeArbitrage(
         bestOpportunity,
         this.config.currentPoolId,
-        this.config.maxPositionSize,
+        effectivePositionSize,
         process.env.STELLAR_PRIVATE_KEY || '',
       );
 
