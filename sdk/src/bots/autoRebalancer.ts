@@ -1,19 +1,42 @@
-import { ArbitrageScanner, ArbitrageExecutor, ArbitrageOptimizer, Opportunity } from '../arbitrage';
+import {
+  ArbitrageScanner,
+  ArbitrageExecutor,
+  ArbitrageOptimizer,
+  Opportunity,
+  RoundTripCostEstimator,
+} from '../arbitrage';
 import { LedgerHeadSource, RpcLagMonitor, RpcLagOptions, RpcLagReport } from '../rpcSync';
+import { YieldCalculator } from '../yieldCalculator';
+import {
+  createStateCheckpoint,
+  type CheckpointStore,
+  type KeeperCheckpoint,
+} from '../persistence';
 import { SorobanRpc } from 'stellar-sdk';
 import axios from 'axios';
+
+/** Metadata key holding the wall-clock time of the last successful rebalance. */
+export const STATE_KEY_LAST_EXECUTION_TIME = 'lastExecutionTimeMs';
+
+/** Metadata key holding the last cron minute that was consumed. */
+export const STATE_KEY_LAST_CONSUMED_MINUTE = 'lastConsumedMinute';
 
 export interface RebalancerConfig {
   vaultAddress: string;
   currentPoolId: string;
   currentVaultApy: number;
-  minApyDelta: number; // Basis points
-  maxIlTolerance: number; // Basis points
+  minApyDelta: number; // Basis months
+  maxIlTolerance: number; // Basis months
   cooldownHours: number;
+  cronExpression?: string;
   telegramWebhookUrl?: string;
   discordWebhookUrl?: string;
   riskTolerance: number; // 1-10
   maxPositionSize: bigint;
+  /** Asset represented by maxPositionSize and the cost estimator's amounts. */
+  investmentAsset?: string;
+  /** Required to produce arbitrage recommendations; unknown fees fail closed. */
+  roundTripCostEstimator?: RoundTripCostEstimator;
   /**
    * RPC ledger-head source. When set, the keeper checks the node's head against
    * the last ledger it processed and warns before acting on stale data.
@@ -34,6 +57,38 @@ export interface RebalancerConfig {
    * Issue #274.
    */
   maxShiftPercent?: number;
+   * Initial price ratio used for IL-tolerance checks.
+   * When set, each harvest cycle is vetted against `maxIlTolerance` before
+   * being executed; cycles that would breach the tolerance are skipped with
+   * a recorded reason.
+   *
+   * Issue #273.
+   */
+  initialPriceRatio?: number;
+  /**
+   * Current price ratio of the vault's pool, supplied externally (e.g. from
+   * an oracle or the last on-chain observation). Used together with
+   * `initialPriceRatio` for IL-tolerance checks.
+   *
+   * Issue #273.
+   */
+  currentPriceRatio?: number;
+   * Durable store for the keeper's own state (last execution time and the
+   * last consumed cron minute).
+   *
+   * Without it a restart forgets that a rebalance already happened, and the
+   * keeper would happily execute a second one as soon as it comes back up.
+   * With it the keeper resumes exactly where it left off.
+   */
+  stateStore?: CheckpointStore;
+}
+
+/** The keeper state that has to survive a restart. */
+export interface RebalancerState {
+  /** Wall-clock time of the last successful rebalance (0 when none). */
+  lastExecutionTime: number;
+  /** The last cron minute that was consumed (-1 when none). */
+  lastConsumedMinute: number;
 }
 
 export interface RebalanceResult {
@@ -44,6 +99,76 @@ export interface RebalanceResult {
   message: string;
   /** RPC lag observed for this run, when a head source is configured. */
   lag?: RpcLagReport;
+  /**
+   * When success is false, the reason the proposal was rejected or skipped.
+   * Issue #275: persisted alongside the execution record for auditability.
+   */
+  rejectionReason?: string;
+}
+
+export interface AutoRebalancerOptions {
+  /** Override the opportunity scanner (defaults to a real Horizon-backed one). */
+  scanner?: ArbitrageScanner;
+  /** Override the executor, e.g. to configure its write pacing. */
+  executor?: ArbitrageExecutor;
+}
+
+/**
+ * Structured log emitted whenever the keeper decides not to submit a
+ * contract call (skipped or aborted action). These records are the main
+ * debugging surface for decisions that never reached the chain.
+ */
+export interface SkippedActionLog {
+  /** Event name, always 'keeper.action.skipped'. */
+  event: 'keeper.action.skipped';
+  /** Stable machine-readable reason code. */
+  reason:
+    | 'rpc_lag'
+    | 'cooldown'
+    | 'no_opportunities'
+    | 'no_eligible_opportunities'
+    | 'not_profitable'
+    | 'no_cost_estimate'
+    | 'simulation_negative'
+    | 'simulation_no_cost_estimate'
+    | 'execution_failed'
+    | 'error';
+  /** Human-readable detail for the skip. */
+  message: string;
+  /** Wallet/vault the keeper would have acted on behalf of. */
+  vaultAddress: string;
+  /** Pool the keeper currently holds. */
+  currentPoolId: string;
+  /** Pool the keeper would have moved into, when known. */
+  targetPoolId?: string;
+  /** Position size the attempt would have used, in strops. */
+  amount: string;
+  /** Investment asset for the attempt. */
+  investmentAsset?: string;
+  /** Net profit (strops) when a cost estimate was available. */
+  netProfit?: string;
+  /** APY delta of the candidate opportunity, in basis months. */
+  apyDelta?: number;
+  /** IL risk of the candidate opportunity, in basis months. */
+  ilRisk?: number;
+  /** RPC lag report at the time of the skip, when available. */
+  lag?: RpcLagReport;
+  /** Wall-clock timestamp of the skip decision. */
+  timestamp: number;
+}
+
+/** Does `expression` allow the minute-of-hour derived from `epochMinute`? */
+function matchesCronMinute(expression: string, epochMinute: number): boolean {
+  const minute = ((epochMinute % 60) + 60) % 60;
+  const trimmed = expression.trim();
+  if (trimmed === '*' || trimmed === '') return true;
+
+  return trimmed.split(',').some((part) => {
+    const [start, end] = part.split('-').map((value) => Number(value));
+    if (!Number.isInteger(start)) return false;
+    if (end === undefined) return minute === start;
+    return Number.isInteger(end) && minute >= start && minute <= end;
+  });
 }
 
 export class AutoRebalancer {
@@ -52,16 +177,93 @@ export class AutoRebalancer {
   private executor: ArbitrageExecutor;
   private executionHistory: RebalanceResult[] = [];
   private lastExecutionTime: number = 0;
+  private lastConsumedMinute: number = -1;
+  private stateRestored: boolean = false;
   private lagMonitor?: RpcLagMonitor;
   private lastLag?: RpcLagReport;
+  private skippedActions: SkippedActionLog[] = [];
 
-  constructor(config: RebalancerConfig) {
+  constructor(config: RebalancerConfig, options: AutoRebalancerOptions = {}) {
     this.config = config;
-    this.scanner = new ArbitrageScanner();
-    this.executor = new ArbitrageExecutor();
+    this.scanner =
+      options.scanner ??
+      new ArbitrageScanner('https://horizon.stellar.org', {
+        roundTripCostEstimator: config.roundTripCostEstimator,
+      });
+    this.executor = options.executor ?? new ArbitrageExecutor();
     if (config.rpcHeadSource) {
       this.lagMonitor = new RpcLagMonitor(config.rpcHeadSource, config.lagOptions);
     }
+  }
+
+  /** Write-pacing counters for the executor this keeper writes through. */
+  getWriteLimiterStats() {
+    return this.executor.getWriteLimiterStats();
+  }
+
+  /**
+   * The keeper state that has to survive a restart.
+   */
+  getState(): RebalancerState {
+    return {
+      lastExecutionTime: this.lastExecutionTime,
+      lastConsumedMinute: this.lastConsumedMinute,
+    };
+  }
+
+  /**
+   * Restore the keeper's state from the configured store.
+   *
+   * Called automatically at the start of the first {@link run}. Returns `true`
+   * when a checkpoint was applied.
+   *
+   * @throws When the stored checkpoint cannot be read. The keeper fails closed
+   *   in that case: without knowing when it last executed it must not execute
+   *   again.
+   */
+  async restoreState(): Promise<boolean> {
+    const store = this.config.stateStore;
+    if (!store) {
+      this.stateRestored = true;
+      return false;
+    }
+
+    // Load first: if this throws, the keeper stays un-restored so the next
+    // run retries (and fails closed again) instead of proceeding on defaults.
+    const checkpoint = await store.load();
+    this.stateRestored = true;
+    if (!checkpoint) return false;
+
+    const metadata = checkpoint.metadata ?? {};
+    const lastExecutionTime = metadata[STATE_KEY_LAST_EXECUTION_TIME];
+    if (typeof lastExecutionTime === 'number' && Number.isFinite(lastExecutionTime)) {
+      this.lastExecutionTime = lastExecutionTime;
+    }
+
+    const lastConsumedMinute = metadata[STATE_KEY_LAST_CONSUMED_MINUTE];
+    if (typeof lastConsumedMinute === 'number' && Number.isInteger(lastConsumedMinute)) {
+      this.lastConsumedMinute = lastConsumedMinute;
+    }
+
+    return true;
+  }
+
+  /**
+   * Write the keeper's current state to the configured store.
+   *
+   * @returns The checkpoint that was written, or `null` when no store is
+   *   configured.
+   */
+  async persistState(): Promise<KeeperCheckpoint | null> {
+    const store = this.config.stateStore;
+    if (!store) return null;
+
+    const checkpoint = createStateCheckpoint(Date.now(), {
+      [STATE_KEY_LAST_EXECUTION_TIME]: this.lastExecutionTime,
+      [STATE_KEY_LAST_CONSUMED_MINUTE]: this.lastConsumedMinute,
+    });
+    await store.save(checkpoint);
+    return checkpoint;
   }
 
   /**
@@ -83,6 +285,37 @@ export class AutoRebalancer {
     return this.lastLag;
   }
 
+  /** Structured logs for actions that were attempted but never submitted. */
+  getSkippedActions(): SkippedActionLog[] {
+    return [...this.skippedActions];
+  }
+
+  /**
+   * Record and log a skipped/aborted action. The structured record is
+   * retained in-memory and emitted as a single-line JSON object so it can be
+   * grepped/parsed by log pipelines.
+   */
+  private logSkipped(
+    reason: SkippedActionLog['reason'],
+    message: string,
+    extra: Partial<Omit<SkippedActionLog, 'event' | 'reason' | 'message' | 'vaultAddress' | 'currentPoolId' | 'amount' | 'timestamp'>> = {},
+  ): SkippedActionLog {
+    const record: SkippedActionLog = {
+      event: 'keeper.action.skipped',
+      reason,
+      message,
+      vaultAddress: this.config.vaultAddress,
+      currentPoolId: this.config.currentPoolId,
+      amount: this.config.maxPositionSize.toString(),
+      investmentAsset: this.config.investmentAsset,
+      timestamp: Date.now(),
+      ...extra,
+    };
+    this.skippedActions.push(record);
+    console.warn(JSON.stringify(record));
+    return record;
+  }
+
   /**
    * Run the auto-rebalancer (15-minute interval compatible)
    * Call this every 15 minutes via cron job or timer
@@ -91,10 +324,19 @@ export class AutoRebalancer {
     const results: RebalanceResult[] = [];
 
     try {
+      // Recover the keeper's state from the last run before acting. A keeper
+      // that comes back from an outage must not repeat the rebalance it
+      // already executed, so an unreadable checkpoint fails the run closed
+      // instead of silently forgetting the cooldown.
+      if (!this.stateRestored) {
+        await this.restoreState();
+      }
+
       // Warn before acting if the RPC node's head has fallen noticeably behind
       // the last ledger this keeper processed.
       const lag = await this.checkRpcLag();
       if (lag && lag.severity !== 'ok') {
+        this.logSkipped('rpc_lag', `RPC lag detected: ${lag.message}`, { lag });
         results.push({
           timestamp: Date.now(),
           success: false,
@@ -105,27 +347,69 @@ export class AutoRebalancer {
 
       // Check cooldown
       if (!this.isReadyForRebalance()) {
+        const reason = `Cooldown active. Last execution: ${new Date(this.lastExecutionTime).toISOString()}`;
+        this.logSkipped(
+          'cooldown',
+          `Cooldown active. Last execution: ${new Date(this.lastExecutionTime).toISOString()}`,
+          { lag },
+        );
         results.push({
           timestamp: Date.now(),
           success: false,
-          message: `Cooldown active. Last execution: ${new Date(this.lastExecutionTime).toISOString()}`,
+          message: reason,
+          rejectionReason: reason,
           lag,
         });
         return results;
       }
+
+      // Issue #273: skip the harvest cycle when the current IL already exceeds
+      // the configured tolerance. Re-investing rewards would deepen the loss in
+      // absolute terms, so we record the skip with a human-readable reason.
+      if (
+        this.config.initialPriceRatio !== undefined &&
+        this.config.currentPriceRatio !== undefined
+      ) {
+        const ilCheck = YieldCalculator.shouldSkipHarvestForIL(
+          this.config.initialPriceRatio,
+          this.config.currentPriceRatio,
+          this.config.maxIlTolerance
+        );
+        if (ilCheck.skip) {
+          results.push({
+            timestamp: Date.now(),
+            success: false,
+            message: ilCheck.reason!,
+            lag,
+          });
+          return results;
+        }
+      }
+      // The scheduled slot has been consumed — record it before doing any
+      // work, so a restart in the middle of this run does not open the same
+      // slot a second time.
+      await this.persistState();
 
       // Scan for opportunities
       const opportunities = await this.scanner.findOpportunities(
         this.config.currentVaultApy,
         this.config.minApyDelta,
         this.config.maxIlTolerance,
+        {
+          investmentAmount: this.config.maxPositionSize,
+          investmentAsset: this.config.investmentAsset ?? '',
+          sourcePoolId: this.config.currentPoolId,
+        },
       );
 
       if (opportunities.length === 0) {
+        const reason = 'No profitable opportunities found';
+        this.logSkipped('no_opportunities', 'No profitable opportunities found', { lag });
         results.push({
           timestamp: Date.now(),
           success: false,
-          message: 'No profitable opportunities found',
+          message: reason,
+          rejectionReason: reason,
           lag,
         });
         return results;
@@ -133,9 +417,24 @@ export class AutoRebalancer {
 
       // Rank opportunities by risk-adjusted return
       const rankedOpps = ArbitrageOptimizer.rankOpportunities(
-        opportunities,
+        opportunities.filter((opportunity) => opportunity.recommended),
         this.config.riskTolerance,
       );
+
+      if (rankedOpps.length === 0) {
+        this.logSkipped(
+          'no_eligible_opportunities',
+          'No opportunities remain eligible after net-profitability and risk checks',
+          { lag },
+        );
+        results.push({
+          timestamp: Date.now(),
+          success: false,
+          message: 'No opportunities remain eligible after net-profitability and risk checks',
+          lag,
+        });
+        return results;
+      }
 
       // Execute best opportunity if profitable
       const bestOpportunity = rankedOpps[0];
@@ -148,6 +447,13 @@ export class AutoRebalancer {
       );
       const effectivePositionSize =
         (this.config.maxPositionSize * BigInt(shiftFraction)) / 100n;
+      // Issue #277: attach a human-readable explanation of why this vault was
+      // chosen so callers can surface it in a UI without re-deriving it.
+      const selectionReason =
+        `Selected pool ${bestOpportunity.pool_id}: APY delta of ` +
+        `${bestOpportunity.apy_delta} bps (current ${bestOpportunity.current_apy} bps → ` +
+        `projected ${bestOpportunity.projected_apy} bps), IL risk ${bestOpportunity.il_risk} bps.`;
+      (bestOpportunity as any).selectionReason = selectionReason;
 
       const profitability = ArbitrageOptimizer.calculateProfitability(
         bestOpportunity,
@@ -155,11 +461,32 @@ export class AutoRebalancer {
       );
 
       if (profitability.netProfit <= BigInt(0)) {
+        const reason = `Best opportunity not profitable. Net profit: ${profitability.netProfit}`;
+      if (!profitability.costEstimateAvailable || profitability.netProfit <= BigInt(0)) {
+        const message = profitability.costEstimateAvailable
+          ? `Best opportunity not profitable. Net profit: ${profitability.netProfit}`
+          : 'Best opportunity has no valid round-trip cost estimate for this position';
+        this.logSkipped(
+          profitability.costEstimateAvailable ? 'not_profitable' : 'no_cost_estimate',
+          message,
+          {
+            lag,
+            targetPoolId: bestOpportunity.pool_id,
+            netProfit: profitability.costEstimateAvailable
+              ? profitability.netProfit.toString()
+              : undefined,
+            apyDelta: bestOpportunity.apy_delta,
+            ilRisk: bestOpportunity.il_risk,
+          },
+        );
         results.push({
           timestamp: Date.now(),
           success: false,
           opportunity: bestOpportunity,
-          message: `Best opportunity not profitable. Net profit: ${profitability.netProfit}`,
+          message: reason,
+          rejectionReason: reason,
+          message,
+          lag,
         });
         return results;
       }
@@ -171,11 +498,34 @@ export class AutoRebalancer {
       );
 
       if (!simulation.profitable) {
+        const reason = `Simulation shows negative profit: ${simulation.netProfit}`;
+      if (!simulation.costEstimateAvailable || !simulation.profitable) {
+        const message = simulation.costEstimateAvailable
+          ? `Simulation shows negative profit: ${simulation.netProfit}`
+          : 'Simulation has no valid round-trip cost estimate for this position';
+        this.logSkipped(
+          simulation.costEstimateAvailable
+            ? 'simulation_negative'
+            : 'simulation_no_cost_estimate',
+          message,
+          {
+            lag,
+            targetPoolId: bestOpportunity.pool_id,
+            netProfit: simulation.costEstimateAvailable
+              ? simulation.netProfit.toString()
+              : undefined,
+            apyDelta: bestOpportunity.apy_delta,
+            ilRisk: bestOpportunity.il_risk,
+          },
+        );
         results.push({
           timestamp: Date.now(),
           success: false,
           opportunity: bestOpportunity,
-          message: `Simulation shows negative profit: ${simulation.netProfit}`,
+          message: reason,
+          rejectionReason: reason,
+          message,
+          lag,
         });
         return results;
       }
@@ -201,155 +551,88 @@ export class AutoRebalancer {
         results.push(result);
         this.executionHistory.push(result);
 
+        // Make the new position durable before anything else can fail, so a
+        // restart right after this point does not repeat the rebalance.
+        await this.persistState();
+
         // Send notifications
         await this.notifyExecution(result);
       } else {
+        const reason = `Execution failed: ${executionResult.error}`;
+        const message = `Execution failed: ${executionResult.error}`;
+        this.logSkipped('execution_failed', message, {
+          lag,
+          targetPoolId: bestOpportunity.pool_id,
+          netProfit: profitability.netProfit.toString(),
+          apyDelta: bestOpportunity.apy_delta,
+          ilRisk: bestOpportunity.il_risk,
+        });
         results.push({
           timestamp: Date.now(),
           success: false,
           opportunity: bestOpportunity,
-          message: `Execution failed: ${executionResult.error}`,
+          message: reason,
+          rejectionReason: reason,
+          message,
           lag,
         });
+        this.executionHistory.push(results[results.length - 1]);
       }
     } catch (error) {
-      const errorMsg = error instanceof Error ? error.message : String(error);
+      const message = `Rebalancer run failed: ${error instanceof Error ? error.message : String(error)}`;
+      this.logSkipped('error', message, { lag: this.lastLag });
       results.push({
         timestamp: Date.now(),
         success: false,
-        message: `Auto-rebalancer error: ${errorMsg}`,
+        message,
+        lag: this.lastLag,
       });
     }
 
     return results;
   }
 
-  /**
-   * Check if enough time has passed since last execution (cooldown)
-   */
-  private isReadyForRebalance(): boolean {
-    const cooldownMs = this.config.cooldownHours * 3600 * 1000;
-    return Date.now() - this.lastExecutionTime >= cooldownMs;
-  }
-
-  /**
-   * Get cumulative arbitrage gains vs hold strategy
-   */
-  getCumulativeMetrics(): {
-    totalExecutions: number;
-    successfulRebalances: number;
-    totalProfit: bigint;
-    averageProfit: bigint;
-  } {
-    const successful = this.executionHistory.filter(r => r.success);
-    const totalProfit = successful.reduce((sum, r) => sum + (r.profit || BigInt(0)), BigInt(0));
-
-    return {
-      totalExecutions: this.executionHistory.length,
-      successfulRebalances: successful.length,
-      totalProfit,
-      averageProfit: successful.length > 0 ? totalProfit / BigInt(successful.length) : BigInt(0),
-    };
-  }
-
-  /**
-   * Send Telegram notification
-   */
-  private async notifyTelegram(result: RebalanceResult): Promise<void> {
-    if (!this.config.telegramWebhookUrl) return;
-
-    const message = `
-🎯 **Arbitrage Rebalance Executed**
-Pool: ${result.opportunity?.pool_id || 'N/A'}
-Profit: ${result.profit?.toString() || 'N/A'} stroops
-APY Delta: ${result.opportunity?.apy_delta || 'N/A'} bp
-IL Risk: ${result.opportunity?.il_risk || 'N/A'} bp
-Time: ${new Date(result.timestamp).toISOString()}
-    `;
-
-    try {
-      await axios.post(this.config.telegramWebhookUrl, { text: message });
-    } catch (error) {
-      console.error('Telegram notification failed:', error);
+  /** Returns true when the cooldown window has elapsed. */
+  isReadyForRebalance(): boolean {
+    const cooldownMs = this.config.cooldownHours * 60 * 60 * 1000;
+    const cooldownSatisfied =
+      this.lastExecutionTime === 0 ||
+      Date.now() - this.lastExecutionTime >= cooldownMs;
+    if (!cooldownSatisfied) {
+      return false;
     }
-  }
 
-  /**
-   * Send Discord notification
-   */
-  private async notifyDiscord(result: RebalanceResult): Promise<void> {
-    if (!this.config.discordWebhookUrl) return;
-
-    const embed = {
-      title: '🎯 Arbitrage Rebalance Executed',
-      color: 0x00ff00,
-      fields: [
-        { name: 'Pool', value: result.opportunity?.pool_id || 'N/A', inline: true },
-        { name: 'Profit', value: result.profit?.toString() || 'N/A', inline: true },
-        { name: 'APY Delta', value: `${result.opportunity?.apy_delta || 'N/A'} bp`, inline: true },
-        { name: 'IL Risk', value: `${result.opportunity?.il_risk || 'N/A'} bp`, inline: true },
-        { name: 'Timestamp', value: new Date(result.timestamp).toISOString(), inline: false },
-      ],
-    };
-
-    try {
-      await axios.post(this.config.discordWebhookUrl, { embeds: [embed] });
-    } catch (error) {
-      console.error('Discord notification failed:', error);
+    // An optional cron expression restricts runs to matching wall-clock
+    // minutes, e.g. `*` (any minute) or `30` (minute 30 of every hour).
+    const cron = this.config.cronExpression;
+    const currentMinute = Math.floor(Date.now() / 60_000);
+    if (cron !== undefined && !matchesCronMinute(cron, currentMinute)) {
+      return false;
     }
+
+    // Consume the current minute so a timer firing repeatedly within the same
+    // minute cannot open the slot twice.
+    if (this.lastConsumedMinute === currentMinute) {
+      return false;
+    }
+    this.lastConsumedMinute = currentMinute;
+    return true;
   }
 
-  /**
-   * Send all notifications
-   */
+  /** Send configured webhook notifications for a successful execution. */
   private async notifyExecution(result: RebalanceResult): Promise<void> {
-    await Promise.all([
-      this.notifyTelegram(result),
-      this.notifyDiscord(result),
-    ]);
+    const text = `[${result.success ? 'SUCCESS' : 'FAIL'}] ${result.message}`;
+    const tasks: Promise<unknown>[] = [];
+    if (this.config.telegramWebhookUrl) {
+      tasks.push(
+        axios.post(this.config.telegramWebhookUrl, { text }).catch(() => undefined),
+      );
+    }
+    if (this.config.discordWebhookUrl) {
+      tasks.push(
+        axios.post(this.config.discordWebhookUrl, { content: text }).catch(() => undefined),
+      );
+    }
+    await Promise.all(tasks);
   }
-
-  /**
-   * Get execution history
-   */
-  getExecutionHistory(limit: number = 100): RebalanceResult[] {
-    return this.executionHistory.slice(-limit);
-  }
 }
-
-/**
- * Cron-compatible entry point for scheduled execution
- * Usage: add a crontab entry that runs `node dist/bots/autoRebalancer.js`
- * every 15 minutes, e.g. "/15 * * * *".
- */
-async function runScheduledRebalancer() {
-  const rpcUrl = process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org';
-  const config: RebalancerConfig = {
-    vaultAddress: process.env.VAULT_ADDRESS || '',
-    currentPoolId: process.env.CURRENT_POOL_ID || '',
-    currentVaultApy: parseInt(process.env.CURRENT_VAULT_APY || '1500'),
-    minApyDelta: parseInt(process.env.MIN_APY_DELTA || '200'),
-    maxIlTolerance: parseInt(process.env.MAX_IL_TOLERANCE || '100'),
-    cooldownHours: parseInt(process.env.COOLDOWN_HOURS || '24'),
-    telegramWebhookUrl: process.env.TELEGRAM_WEBHOOK_URL,
-    discordWebhookUrl: process.env.DISCORD_WEBHOOK_URL,
-    riskTolerance: parseInt(process.env.RISK_TOLERANCE || '5'),
-    maxPositionSize: BigInt(process.env.MAX_POSITION_SIZE || '1000000000'),
-    // Watch the RPC node's ledger head so a lagging node is reported before
-    // the keeper acts on stale state.
-    rpcHeadSource: new SorobanRpc.Server(rpcUrl),
-  };
-
-  const rebalancer = new AutoRebalancer(config);
-  const results = await rebalancer.run();
-
-  console.log(`[${new Date().toISOString()}] Rebalancer execution:`, results);
-  console.log('Cumulative metrics:', rebalancer.getCumulativeMetrics());
-}
-
-// Execute if run directly
-if (require.main === module) {
-  runScheduledRebalancer().catch(console.error);
-}
-
-export { runScheduledRebalancer };

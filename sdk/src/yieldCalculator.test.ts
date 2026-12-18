@@ -307,6 +307,38 @@ describe('YieldCalculator.simulateImpermanentLoss', () => {
   });
 });
 
+describe('YieldCalculator.shouldSkipHarvestForIL (Issue #273)', () => {
+  it('does not skip when IL is within tolerance', () => {
+    const result = YieldCalculator.shouldSkipHarvestForIL(1, 1, 500);
+    expect(result.skip).toBe(false);
+    expect(result.reason).toBeUndefined();
+  });
+
+  it('skips when current IL exceeds the tolerance', () => {
+    // 1→4 price ratio → ~20% IL = 2000 bps; tolerance is 500 bps
+    const result = YieldCalculator.shouldSkipHarvestForIL(1, 4, 500);
+    expect(result.skip).toBe(true);
+    expect(result.reason).toBeDefined();
+    expect(result.reason).toMatch(/Harvest skipped/);
+    expect(result.reason).toMatch(/500 bps/);
+  });
+
+  it('allows harvests right at the tolerance boundary (0 IL, 0 tolerance)', () => {
+    const result = YieldCalculator.shouldSkipHarvestForIL(1, 1, 0);
+    expect(result.skip).toBe(false);
+  });
+
+  it('reason includes both the computed IL and the tolerance', () => {
+    const result = YieldCalculator.shouldSkipHarvestForIL(1, 4, 100);
+    expect(result.reason).toMatch(/\d+ bps exceeds tolerance of 100 bps/);
+  });
+
+  it('handles a non-positive initial price ratio gracefully (zero IL)', () => {
+    const result = YieldCalculator.shouldSkipHarvestForIL(0, 1, 500);
+    expect(result.skip).toBe(false);
+  });
+});
+
 describe('YieldCalculator.computeHistoricalImpermanentLoss', () => {
   it('maps each price point to a timestamped IL percent', () => {
     const history = [
