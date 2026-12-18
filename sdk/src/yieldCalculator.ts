@@ -503,6 +503,41 @@ export class YieldCalculator {
   }
 
   /**
+   * Decide whether auto-compound should skip a harvest because executing it
+   * would push the vault's projected impermanent loss past its tolerance limit.
+   *
+   * The harvest itself does not change the price ratio, but re-investing the
+   * rewards increases the vault's exposure to the pool. This method checks
+   * whether the IL at the current price ratio already exceeds `ilToleranceBps`
+   * (basis points). When it does, compounding would deepen the loss in
+   * absolute terms, so the harvest should be skipped.
+   *
+   * Returns `{ skip: true, reason }` when the tolerance would be breached and
+   * `{ skip: false }` otherwise. `reason` is a human-readable string callers
+   * can surface in logs or a UI.
+   *
+   * Issue #273.
+   */
+  static shouldSkipHarvestForIL(
+    initialPriceRatio: number,
+    currentPriceRatio: number,
+    ilToleranceBps: number
+  ): { skip: boolean; reason?: string } {
+    const il = this.calculateImpermanentLoss(initialPriceRatio, currentPriceRatio, 0);
+    // ilPercent is negative (a loss), so we compare the absolute value.
+    const ilBps = Math.abs(il.ilPercent) * 100; // convert percent → basis points
+    if (ilBps > ilToleranceBps) {
+      return {
+        skip: true,
+        reason:
+          `Harvest skipped: projected IL of ${ilBps.toFixed(0)} bps exceeds tolerance ` +
+          `of ${ilToleranceBps} bps (price ratio moved from ${initialPriceRatio} to ${currentPriceRatio}).`
+      };
+    }
+    return { skip: false };
+  }
+
+  /**
    * Compute historical impermanent loss from a series of price ratios.
    *
    * Issue #133: replaces simulated projection with actual indexed history
