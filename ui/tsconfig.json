@@ -27,6 +27,8 @@
     "src/components/Dashboard.tsx",
     "src/components/TransactionHistory.tsx",
     "src/components/ui/**/*.tsx",
+    "src/features/**/*.ts",
+    "src/features/**/*.tsx",
     "src/lib/sampleTransactions.ts",
     "src/lib/transactionFilters.ts",
     ".next/types/**/*.ts"

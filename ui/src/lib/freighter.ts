@@ -1,5 +1,14 @@
 import { Transaction, TransactionBuilder, Networks } from 'stellar-sdk';
-import type { TransactionSigner } from 'stellar-liquidity-yield-engine-sdk';
+
+/**
+ * Structural copy of the SDK's wallet signer shape. Keeping it local stops the
+ * UI type-check from pulling the whole SDK entrypoint (and its unrelated
+ * source files) into the Next.js build.
+ */
+export interface FreighterTransactionSigner {
+  getPublicKey(): Promise<string>;
+  signTransaction(transaction: Transaction, networkPassphrase: string): Promise<Transaction>;
+}
 
 /**
  * Minimal typings for the Freighter browser extension's injected API
@@ -50,7 +59,7 @@ export const getNetworkPassphrase = (network: FreighterNetwork): string =>
  * the client detects the async `getPublicKey`/`signTransaction` shape and
  * signs real transactions through the wallet.
  */
-export const createFreighterSigner = (network: FreighterNetwork): TransactionSigner => ({
+export const createFreighterSigner = (network: FreighterNetwork): FreighterTransactionSigner => ({
   async getPublicKey() {
     return getFreighterPublicKey();
   },
@@ -61,7 +70,7 @@ export const createFreighterSigner = (network: FreighterNetwork): TransactionSig
     const signedXdr = await window.freighterApi!.signTransaction(tx.toXDR(), {
       networkPassphrase
     });
-    return TransactionBuilder.fromXDR(signedXdr, networkPassphrase);
+    return TransactionBuilder.fromXDR(signedXdr, networkPassphrase) as Transaction;
   }
 });
 
