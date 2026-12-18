@@ -1330,6 +1330,8 @@ export class RebalancerClient extends EventEmitter {
       apyBefore: Number(item.apy_before),
       apyAfter: Number(item.apy_after),
       success: Boolean(item.success),
+      // Issue #275: expose the rejection reason when the contract records one.
+      rejectionReason: item.rejection_reason ?? undefined,
     }));
   }
 

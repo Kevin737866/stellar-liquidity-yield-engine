@@ -87,6 +87,11 @@ export interface RebalanceResult {
   message: string;
   /** RPC lag observed for this run, when a head source is configured. */
   lag?: RpcLagReport;
+  /**
+   * When success is false, the reason the proposal was rejected or skipped.
+   * Issue #275: persisted alongside the execution record for auditability.
+   */
+  rejectionReason?: string;
 }
 
 export interface AutoRebalancerOptions {
@@ -330,6 +335,7 @@ export class AutoRebalancer {
 
       // Check cooldown
       if (!this.isReadyForRebalance()) {
+        const reason = `Cooldown active. Last execution: ${new Date(this.lastExecutionTime).toISOString()}`;
         this.logSkipped(
           'cooldown',
           `Cooldown active. Last execution: ${new Date(this.lastExecutionTime).toISOString()}`,
@@ -338,7 +344,8 @@ export class AutoRebalancer {
         results.push({
           timestamp: Date.now(),
           success: false,
-          message: `Cooldown active. Last execution: ${new Date(this.lastExecutionTime).toISOString()}`,
+          message: reason,
+          rejectionReason: reason,
           lag,
         });
         return results;
@@ -384,11 +391,13 @@ export class AutoRebalancer {
       );
 
       if (opportunities.length === 0) {
+        const reason = 'No profitable opportunities found';
         this.logSkipped('no_opportunities', 'No profitable opportunities found', { lag });
         results.push({
           timestamp: Date.now(),
           success: false,
-          message: 'No profitable opportunities found',
+          message: reason,
+          rejectionReason: reason,
           lag,
         });
         return results;
@@ -422,6 +431,8 @@ export class AutoRebalancer {
         this.config.maxPositionSize,
       );
 
+      if (profitability.netProfit <= BigInt(0)) {
+        const reason = `Best opportunity not profitable. Net profit: ${profitability.netProfit}`;
       if (!profitability.costEstimateAvailable || profitability.netProfit <= BigInt(0)) {
         const message = profitability.costEstimateAvailable
           ? `Best opportunity not profitable. Net profit: ${profitability.netProfit}`
@@ -443,6 +454,8 @@ export class AutoRebalancer {
           timestamp: Date.now(),
           success: false,
           opportunity: bestOpportunity,
+          message: reason,
+          rejectionReason: reason,
           message,
           lag,
         });
@@ -455,6 +468,8 @@ export class AutoRebalancer {
         this.config.maxPositionSize,
       );
 
+      if (!simulation.profitable) {
+        const reason = `Simulation shows negative profit: ${simulation.netProfit}`;
       if (!simulation.costEstimateAvailable || !simulation.profitable) {
         const message = simulation.costEstimateAvailable
           ? `Simulation shows negative profit: ${simulation.netProfit}`
@@ -478,6 +493,8 @@ export class AutoRebalancer {
           timestamp: Date.now(),
           success: false,
           opportunity: bestOpportunity,
+          message: reason,
+          rejectionReason: reason,
           message,
           lag,
         });
@@ -512,6 +529,7 @@ export class AutoRebalancer {
         // Send notifications
         await this.notifyExecution(result);
       } else {
+        const reason = `Execution failed: ${executionResult.error}`;
         const message = `Execution failed: ${executionResult.error}`;
         this.logSkipped('execution_failed', message, {
           lag,
@@ -524,6 +542,8 @@ export class AutoRebalancer {
           timestamp: Date.now(),
           success: false,
           opportunity: bestOpportunity,
+          message: reason,
+          rejectionReason: reason,
           message,
           lag,
         });

@@ -82,6 +82,11 @@ export interface RebalanceHistory {
   apyBefore: number;
   apyAfter: number;
   success: boolean;
+  /**
+   * When success is false, the reason the proposal was rejected.
+   * Issue #275: recorded so operators can audit why a rebalance was skipped.
+   */
+  rejectionReason?: string;
 }
 
 export interface PoolApyRecord {
@@ -259,6 +264,11 @@ export interface RebalanceResult {
   opportunity?: ArbitrageOpportunity;
   profit?: bigint;
   message: string;
+  /**
+   * When success is false, the reason the proposal was rejected or skipped.
+   * Issue #275: persisted alongside the execution record for auditability.
+   */
+  rejectionReason?: string;
 }
 
 // Transaction Types
