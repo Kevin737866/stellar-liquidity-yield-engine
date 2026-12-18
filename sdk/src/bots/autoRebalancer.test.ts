@@ -149,6 +149,65 @@ describe('AutoRebalancer RPC lag wiring', () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// Issue #273 – auto-compound skips harvests that would breach IL tolerance
+// ---------------------------------------------------------------------------
+describe('AutoRebalancer IL tolerance check (Issue #273)', () => {
+  it('skips the harvest cycle when IL exceeds the configured tolerance', async () => {
+    // 1→4 price ratio produces ~20% IL = 2000 bps; tolerance is 500 bps.
+    const keeper = new AutoRebalancer(
+      baseConfig({
+        initialPriceRatio: 1,
+        currentPriceRatio: 4,
+        maxIlTolerance: 500,
+        cooldownHours: 0,
+      }),
+    );
+
+    const results = await keeper.run();
+
+    expect(results).toHaveLength(1);
+    expect(results[0].success).toBe(false);
+    expect(results[0].message).toMatch(/Harvest skipped/);
+    expect(results[0].message).toMatch(/500 bps/);
+  });
+
+  it('does not skip when IL is within tolerance', async () => {
+    // Price ratio unchanged (1→1) → 0% IL; tolerance is 500 bps.
+    const keeper = new AutoRebalancer(
+      baseConfig({
+        initialPriceRatio: 1,
+        currentPriceRatio: 1,
+        maxIlTolerance: 500,
+        cooldownHours: 0,
+      }),
+    );
+
+    const results = await keeper.run();
+
+    // If a failure is returned it must NOT be an IL-tolerance rejection.
+    for (const r of results) {
+      if (!r.success) {
+        expect(r.message).not.toMatch(/Harvest skipped/);
+      }
+    }
+  });
+
+  it('skips when price ratio halves (symmetric IL)', async () => {
+    // 1→0.25 also gives ~20% IL = 2000 bps.
+    const keeper = new AutoRebalancer(
+      baseConfig({
+        initialPriceRatio: 1,
+        currentPriceRatio: 0.25,
+        maxIlTolerance: 500,
+        cooldownHours: 0,
+      }),
+    );
+
+    const results = await keeper.run();
+
+    expect(results[0].success).toBe(false);
+    expect(results[0].message).toMatch(/Harvest skipped/);
 describe('AutoRebalancer cron scheduling', () => {
   it('isReadyForRebalance returns true when cooldown has passed (cooldown-only mode)', () => {
     const config = baseConfig({
