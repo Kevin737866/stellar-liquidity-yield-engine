@@ -94,6 +94,7 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
   const [error, setError] = useState<string | null>(null);
 
   const { txStatus, txHash, txError, runTx, resetTx } = useTxStatus();
+  const { performanceData, loading: performanceLoading, error: performanceError, trackPerformance } = useVaultPerformance(vaultAddress, network);
 
   const {
     vaultInfo,
@@ -235,7 +236,6 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
   const depositDisabledReason = getVaultActionDisabledReason('deposit', actionAvailability);
   const withdrawDisabledReason = getVaultActionDisabledReason('withdraw', actionAvailability);
   const harvestDisabledReason = getVaultActionDisabledReason('harvest', actionAvailability);
-  const { performanceData, loading: performanceLoading, error: performanceError, trackPerformance } = useVaultPerformance(vaultAddress, network);
 
   const handleExportPerformance = () => {
     if (performanceData.timestamps.length === 0) return;
