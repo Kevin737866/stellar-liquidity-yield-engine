@@ -22,28 +22,46 @@ import {
   TransactionResult,
   VaultError,
   NetworkConfig,
+  VaultClientConfig,
   VaultClientOptions,
   PauseReason,
   VaultEvent
 } from './types';
-import { waitForTransaction } from './utils/transaction';
+import {
+  checkRpcHealth,
+  DEFAULT_CONFIRMATION_POLL_INTERVAL_MS,
+  DEFAULT_CONFIRMATION_TIMEOUT_MS,
+  validateConfirmationTiming,
+  waitForTransaction
+} from './utils/transaction';
+import { addressArg, simulationReturnValue, toAddress, u32Arg } from './utils/soroban';
 
 export class VaultClient extends EventEmitter {
   private contract: Contract;
   private server: SorobanRpc.Server;
-  private networkConfig: NetworkConfig;
+  private networkConfig: VaultClientConfig;
   private simulationSource?: string;
+  private confirmationTimeoutMs: number;
+  private confirmationPollIntervalMs: number;
 
   constructor(
     vaultAddress: Address,
-    networkConfig: NetworkConfig,
+    networkConfig: VaultClientConfig,
     options: VaultClientOptions = {}
   ) {
     super();
+    const confirmationTimeoutMs =
+      options.confirmationTimeoutMs ?? DEFAULT_CONFIRMATION_TIMEOUT_MS;
+    const confirmationPollIntervalMs =
+      options.confirmationPollIntervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
+    validateConfirmationTiming(confirmationTimeoutMs, confirmationPollIntervalMs);
+
     this.contract = new Contract(vaultAddress.toString());
     this.server = new SorobanRpc.Server(networkConfig.sorobanRpcUrl);
     this.networkConfig = networkConfig;
     this.simulationSource = options.simulationSource;
+    this.confirmationTimeoutMs = confirmationTimeoutMs;
+    this.confirmationPollIntervalMs = confirmationPollIntervalMs;
   }
 
   /**
@@ -83,14 +101,14 @@ export class VaultClient extends EventEmitter {
         };
       }
 
-      const txResult = await this.confirmTransaction(result.hash);
+      const txResult = await this.confirmTransaction(result.hash, options);
       return {
         hash: result.hash,
         success: txResult.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS,
         gasUsed: 0,
         error: txResult.status === SorobanRpc.Api.GetTransactionStatus.FAILED ? txResult.status : undefined
       };
-    } catch (error) {
+    } catch (error: any) {
       throw new VaultError(`Deposit failed: ${error.message}`, 'DEPOSIT_ERROR');
     }
   }
@@ -134,7 +152,7 @@ export class VaultClient extends EventEmitter {
         };
       }
 
-      const txResult = await this.confirmTransaction(result.hash);
+      const txResult = await this.confirmTransaction(result.hash, options);
 
       if (
         txResult.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS &&
@@ -159,7 +177,7 @@ export class VaultClient extends EventEmitter {
         amountA: 0n,
         amountB: 0n
       };
-    } catch (error) {
+    } catch (error: any) {
       throw new VaultError(`Withdraw failed: ${error.message}`, 'WITHDRAW_ERROR');
     }
   }
@@ -179,7 +197,7 @@ export class VaultClient extends EventEmitter {
         fee: options?.gasLimit ? `${options.gasLimit}` : BASE_FEE,
         networkPassphrase: this.getNetworkPassphrase()
       })
-        .addOperation(this.contract.call('harvest', userAddress))
+        .addOperation(this.contract.call('harvest', addressArg(userAddress)))
         .setTimeout(options?.timeout || 30)
         .build();
 
@@ -195,14 +213,14 @@ export class VaultClient extends EventEmitter {
         };
       }
 
-      const txResult = await this.confirmTransaction(result.hash);
+      const txResult = await this.confirmTransaction(result.hash, options);
       return {
         hash: result.hash,
         success: txResult.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS,
         gasUsed: 0,
         error: txResult.status === SorobanRpc.Api.GetTransactionStatus.FAILED ? txResult.status : undefined
       };
-    } catch (error) {
+    } catch (error: any) {
       throw new VaultError(`Harvest failed: ${error.message}`, 'HARVEST_ERROR');
     }
   }
@@ -224,12 +242,12 @@ export class VaultClient extends EventEmitter {
           .build()
       );
 
-      if (result.result?.status !== 'SUCCESS') {
+      if (SorobanRpc.Api.isSimulationError(result)) {
         throw new Error('Failed to get vault info');
       }
 
-      return this.parseVaultInfo(result.result.returnValue);
-    } catch (error) {
+      return this.parseVaultInfo(simulationReturnValue(result));
+    } catch (error: any) {
       throw new VaultError(`Failed to get vault info: ${error.message}`, 'GET_INFO_ERROR');
     }
   }
@@ -251,13 +269,122 @@ export class VaultClient extends EventEmitter {
           .build()
       );
 
-      if (result.result?.status !== 'SUCCESS') {
+      if (SorobanRpc.Api.isSimulationError(result)) {
         throw new Error('Failed to get metrics');
       }
 
-      return this.parseMetrics(result.result.returnValue);
-    } catch (error) {
+      return this.parseMetrics(simulationReturnValue(result));
+    } catch (error: any) {
       throw new VaultError(`Failed to get metrics: ${error.message}`, 'GET_METRICS_ERROR');
+    }
+  }
+
+  /**
+   * Minimum seconds between two harvests for this vault (zero = unlimited).
+   */
+  async getHarvestInterval(): Promise<number> {
+    return this.readHarvestConfig('get_harvest_interval', 'GET_HARVEST_INTERVAL_ERROR');
+  }
+
+  /**
+   * Seconds remaining before the next harvest is allowed (zero = allowed now).
+   */
+  async getSecondsUntilNextHarvest(): Promise<number> {
+    return this.readHarvestConfig(
+      'get_seconds_until_next_harvest',
+      'GET_SECONDS_UNTIL_NEXT_HARVEST_ERROR'
+    );
+  }
+
+  /**
+   * Whether this vault's configured harvest cadence currently allows a harvest.
+   */
+  async canHarvest(): Promise<boolean> {
+    try {
+      const result = await this.server.simulateTransaction(
+        new TransactionBuilder(await this.getSimulationAccount(), {
+          fee: BASE_FEE,
+          networkPassphrase: this.getNetworkPassphrase()
+        })
+          .addOperation(this.contract.call('can_harvest'))
+          .build()
+      );
+
+      if (result.result?.status !== 'SUCCESS') {
+        throw new Error('Failed to check harvest availability');
+      }
+
+      return Boolean(scValToNative(result.result.returnValue));
+    } catch (error: any) {
+      throw new VaultError(`Failed to check harvest availability: ${error.message}`, 'CAN_HARVEST_ERROR');
+    }
+  }
+
+  /**
+   * Configure this vault's harvest cadence in seconds (admin only).
+   * Pass zero to restore unlimited permissionless harvesting.
+   */
+  async setHarvestInterval(
+    adminKeyPair: any,
+    intervalSeconds: number,
+    options?: TransactionOptions
+  ): Promise<TransactionResult> {
+    try {
+      const adminAddress = await this.resolvePublicKey(adminKeyPair);
+      const account = await this.server.getAccount(adminAddress);
+
+      const tx = new TransactionBuilder(account, {
+        fee: options?.gasLimit ? `${options.gasLimit}` : BASE_FEE,
+        networkPassphrase: this.getNetworkPassphrase()
+      })
+        .addOperation(
+          this.contract.call('set_harvest_interval', adminAddress, intervalSeconds.toString())
+        )
+        .setTimeout(options?.timeout || 30)
+        .build();
+
+      const signedTx = await this.signWith(adminKeyPair, tx);
+      const result = await this.server.sendTransaction(signedTx);
+
+      if (result.status === 'ERROR') {
+        return {
+          hash: result.hash,
+          success: false,
+          gasUsed: 0,
+          error: result.errorResult?.toXDR('base64')
+        };
+      }
+
+      const txResult = await this.confirmTransaction(result.hash);
+      return {
+        hash: result.hash,
+        success: txResult.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS,
+        gasUsed: 0,
+        error: txResult.status === SorobanRpc.Api.GetTransactionStatus.FAILED ? txResult.status : undefined
+      };
+    } catch (error: any) {
+      throw new VaultError(`Set harvest interval failed: ${error.message}`, 'SET_HARVEST_INTERVAL_ERROR');
+    }
+  }
+
+  private async readHarvestConfig(method: string, code: string): Promise<number> {
+    try {
+      const result = await this.server.simulateTransaction(
+        new TransactionBuilder(await this.getSimulationAccount(), {
+          fee: BASE_FEE,
+          networkPassphrase: this.getNetworkPassphrase()
+        })
+          .addOperation(this.contract.call(method))
+          .build()
+      );
+
+      if (result.result?.status !== 'SUCCESS') {
+        throw new Error(`Failed to read ${method}`);
+      }
+
+      return Number(scValToNative(result.result.returnValue));
+    } catch (error: any) {
+      throw new VaultError(error.message, code);
     }
   }
 
@@ -274,16 +401,16 @@ export class VaultClient extends EventEmitter {
             networkPassphrase: this.getNetworkPassphrase()
           }
         )
-          .addOperation(this.contract.call('get_user_position', userAddress))
+          .addOperation(this.contract.call('get_user_position', addressArg(userAddress)))
           .build()
       );
 
-      if (result.result?.status !== 'SUCCESS') {
+      if (SorobanRpc.Api.isSimulationError(result)) {
         throw new Error('Failed to get user position');
       }
 
-      return this.parseUserPosition(result.result.returnValue);
-    } catch (error) {
+      return this.parseUserPosition(simulationReturnValue(result));
+    } catch (error: any) {
       throw new VaultError(`Failed to get user position: ${error.message}`, 'GET_POSITION_ERROR');
     }
   }
@@ -305,12 +432,12 @@ export class VaultClient extends EventEmitter {
           .build()
       );
 
-      if (result.result?.status !== 'SUCCESS') {
+      if (SorobanRpc.Api.isSimulationError(result)) {
         throw new Error('Failed to get APY');
       }
 
-      return Number(scValToNative(result.result.returnValue));
-    } catch (error) {
+      return Number(scValToNative(simulationReturnValue(result)));
+    } catch (error: any) {
       throw new VaultError(`Failed to get APY: ${error.message}`, 'GET_APY_ERROR');
     }
   }
@@ -332,12 +459,12 @@ export class VaultClient extends EventEmitter {
           .build()
       );
 
-      if (result.result?.status !== 'SUCCESS') {
+      if (SorobanRpc.Api.isSimulationError(result)) {
         throw new Error('Failed to get TVL');
       }
 
-      return BigInt(scValToNative(result.result.returnValue));
-    } catch (error) {
+      return BigInt(scValToNative(simulationReturnValue(result)));
+    } catch (error: any) {
       throw new VaultError(`Failed to get TVL: ${error.message}`, 'GET_TVL_ERROR');
     }
   }
@@ -359,12 +486,12 @@ export class VaultClient extends EventEmitter {
           .build()
       );
 
-      if (result.result?.status !== 'SUCCESS') {
+      if (SorobanRpc.Api.isSimulationError(result)) {
         throw new Error('Failed to check pause status');
       }
 
-      return Boolean(scValToNative(result.result.returnValue));
-    } catch (error) {
+      return Boolean(scValToNative(simulationReturnValue(result)));
+    } catch (error: any) {
       throw new VaultError(`Failed to check pause status: ${error.message}`, 'PAUSE_CHECK_ERROR');
     }
   }
@@ -405,7 +532,7 @@ export class VaultClient extends EventEmitter {
         };
       }
 
-      const txResult = await this.confirmTransaction(result.hash);
+      const txResult = await this.confirmTransaction(result.hash, options);
       const transactionResult = {
         hash: result.hash,
         success: txResult.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS,
@@ -451,7 +578,7 @@ export class VaultClient extends EventEmitter {
         };
       }
 
-      const txResult = await this.confirmTransaction(result.hash);
+      const txResult = await this.confirmTransaction(result.hash, options);
       const transactionResult = {
         hash: result.hash,
         success: txResult.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS,
@@ -614,6 +741,15 @@ export class VaultClient extends EventEmitter {
       return await signerOrKeypair.getPublicKey();
     }
     return signerOrKeypair.publicKey();
+  }
+
+  private async confirmTransaction(hash: string, options?: TransactionOptions): Promise<any> {
+    if (options?.skipConfirmation) {
+      return { status: SorobanRpc.Api.GetTransactionStatus.SUCCESS };
+    }
+    const timeoutMs = options?.confirmationTimeoutMs ?? this.confirmationTimeoutMs;
+    const intervalMs = options?.confirmationPollIntervalMs ?? this.confirmationPollIntervalMs;
+    return waitForTransaction(this.server, hash, { timeoutMs, intervalMs });
   }
 
   /**
