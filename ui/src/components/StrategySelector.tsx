@@ -18,12 +18,7 @@ interface StrategySelectorProps {
 
 /** Build a minimal NetworkConfig for the registry client from a network string and optional registry address. */
 function networkConfigFor(network: 'testnet' | 'mainnet', registryAddress?: string) {
-  const envAddress =
-    typeof process !== 'undefined'
-      ? process.env?.NEXT_PUBLIC_STRATEGY_REGISTRY_CONTRACT_ID ||
-        process.env?.STRATEGY_REGISTRY_CONTRACT_ID ||
-        ''
-      : '';
+  const envAddress = getNetworkConfig(network).contracts.strategyRegistry;
 
   return {
     network,
@@ -187,7 +182,7 @@ export const StrategySelector: React.FC<StrategySelectorProps> = ({
                     />
                     <Label
                       htmlFor={`strategy-${strategy.strategyId}`}
-                      className={`cursor-pointer block p-4 border-2 rounded-lg transition-all ${
+                      className={`cursor-pointer block p-4 border-2 rounded-lg transition-all focus-within:outline-none focus-within:ring-2 focus-within:ring-blue-500 focus-within:ring-offset-2 ${
                         isSelected 
                           ? 'border-blue-500 bg-blue-50' 
                           : 'border-gray-200 hover:border-gray-300'
