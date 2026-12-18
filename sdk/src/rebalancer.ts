@@ -1259,10 +1259,29 @@ export class RebalancerClient extends EventEmitter {
    * The contract encodes each proposal as a struct; `scValToNative` converts
    * the outer vector to an array and each struct to an object with snake_case
    * keys, mapping i128s to bigints and u64s/u32s to numbers.
+   *
+   * Issue #277: a `selectionReason` is synthesised from the struct fields so
+   * callers can display a human-readable explanation without re-deriving it.
    */
   private parseRebalanceProposals(returnValue: xdr.ScVal): RebalanceProposal[] {
     const data = scValToNative(returnValue) as any[];
 
+    return data.map((item) => {
+      const expectedApyImprovement = Number(item.expected_apy_improvement);
+      const selectionReason =
+        `Pool selected: APY improvement of ${expectedApyImprovement} bps expected ` +
+        `(from pool ${item.from_pool} → ${item.to_pool}).`;
+      return {
+        fromPool: new Address(item.from_pool),
+        toPool: new Address(item.to_pool),
+        amountA: BigInt(item.amount_a),
+        amountB: BigInt(item.amount_b),
+        expectedApyImprovement,
+        estimatedGasCost: BigInt(item.estimated_gas_cost),
+        timestamp: Number(item.timestamp),
+        selectionReason,
+      };
+    });
     return data.map((item) => ({
       fromPool: new Address(item.from_pool),
       toPool: new Address(item.to_pool),

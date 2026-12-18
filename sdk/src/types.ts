@@ -70,6 +70,12 @@ export interface RebalanceProposal {
   expectedApyImprovement: number; // Basis points
   estimatedGasCost: bigint;
   timestamp: number;
+  /**
+   * Human-readable explanation of why this target vault was selected.
+   * Issue #277: set by the analyser when it builds the proposal so callers
+   * can surface the rationale in a UI without re-deriving it.
+   */
+  selectionReason?: string;
   // Projected IL exposure of the strategy after the move, in basis points.
   postRebalanceIlBps: number;
 }
@@ -256,6 +262,11 @@ export interface ArbitrageOpportunity {
   netProfit: bigint; // In native token units
   apyDelta: number; // Difference in basis points
   recommended: boolean;
+  /**
+   * Human-readable explanation of why this vault was selected as the target.
+   * Issue #277.
+   */
+  selectionReason?: string;
 }
 
 export interface RebalanceResult {
