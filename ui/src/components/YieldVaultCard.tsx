@@ -17,7 +17,8 @@ import {
   RefreshCw,
   Key
 } from 'lucide-react';
-import { useYieldVault } from '../hooks/useYieldVault';
+import { useYieldVault, useVaultPerformance } from '../hooks/useYieldVault';
+import { createVaultPerformanceSnapshot, getVaultActionDisabledReason } from '../lib/vaultReporting';
 import { useTxStatus } from '../hooks/useTxStatus';
 import { shortenAddress } from '../lib/freighter';
 
@@ -222,6 +223,33 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
 
   const isTxInFlight = txStatus === 'submitting' || txStatus === 'pending';
   const hasKeypair = Boolean(keypair);
+  const actionAvailability = {
+    paused: isPaused,
+    walletAvailable: walletConnected || hasKeypair,
+    transactionInFlight: isTxInFlight,
+    depositAmountA,
+    depositAmountB,
+    userShares,
+    withdrawShares,
+  };
+  const depositDisabledReason = getVaultActionDisabledReason('deposit', actionAvailability);
+  const withdrawDisabledReason = getVaultActionDisabledReason('withdraw', actionAvailability);
+  const harvestDisabledReason = getVaultActionDisabledReason('harvest', actionAvailability);
+  const { performanceData, loading: performanceLoading, error: performanceError, trackPerformance } = useVaultPerformance(vaultAddress, network);
+
+  const handleExportPerformance = () => {
+    if (performanceData.timestamps.length === 0) return;
+    const snapshot = createVaultPerformanceSnapshot({ vaultAddress, ...performanceData });
+    const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `vault-performance-${vaultAddress.slice(0, 8)}-${Date.now()}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  };
 
   return (
     <Card className="w-full max-w-2xl mx-auto">
@@ -452,10 +480,8 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
                 'Deposit'
               )}
             </Button>
-            {!walletConnected && !hasKeypair && (
-              <p className="text-xs text-gray-500 text-center">
-                Connect Freighter wallet or configure a keypair to deposit funds.
-              </p>
+            {depositDisabledReason && (
+              <p className="text-xs text-amber-700" role="status">{depositDisabledReason}</p>
             )}
           </div>
         </div>
@@ -503,6 +529,9 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
               'Harvest Rewards'
             )}
           </Button>
+          {harvestDisabledReason && (
+            <p className="sr-only" role="status">{harvestDisabledReason}</p>
+          )}
           <Button
             onClick={() => refresh()}
             variant="outline"
@@ -513,6 +542,22 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
             Refresh
           </Button>
         </div>
+
+        <section className="border-t pt-4 space-y-3" aria-labelledby="performance-export-heading">
+          <div>
+            <h3 id="performance-export-heading" className="text-sm font-semibold">Performance snapshots</h3>
+            <p className="text-xs text-gray-500">Capture APY and TVL readings, then export the recorded history as JSON.</p>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={() => void trackPerformance()} disabled={performanceLoading}>
+              {performanceLoading ? 'Capturing…' : 'Capture snapshot'}
+            </Button>
+            <Button type="button" variant="secondary" size="sm" onClick={handleExportPerformance} disabled={performanceData.timestamps.length === 0}>
+              Export JSON ({performanceData.timestamps.length})
+            </Button>
+          </div>
+          {performanceError && <p className="text-xs text-amber-700" role="status">Latest snapshot warning: {performanceError}</p>}
+        </section>
 
         {/* Transaction Status Banner */}
         {txStatus !== 'idle' && (
