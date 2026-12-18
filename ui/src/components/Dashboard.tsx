@@ -141,6 +141,11 @@ export function Dashboard() {
                   Activity
                 </a>
               </li>
+              <li>
+                <a className="hover:text-slate-900" href="/receipts">
+                  Receipts
+                </a>
+              </li>
             </ul>
           </nav>
         </div>
