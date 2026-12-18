@@ -89,7 +89,9 @@ function MetricDataStatus({
 }) {
   const state = getDashboardDataState(value, updatedAt, { loading });
   const label = error
-    ? 'Refresh failed · showing last available value'
+    ? value === null || value === undefined || value === ''
+      ? 'Refresh failed · no data available'
+      : 'Refresh failed · showing last available value'
     : state === 'loading'
       ? 'Updating…'
       : state === 'empty'
