@@ -51,6 +51,7 @@ export {
   ArbitrageOptimizer,
   HorizonVolatilitySource,
   realizedVolatilityBp,
+  DEFAULT_POOL_CACHE_CAPACITY,
 } from './arbitrage';
 export type {
   VolatilitySource,

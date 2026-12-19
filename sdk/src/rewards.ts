@@ -9,6 +9,10 @@ import {
 } from 'stellar-sdk';
 import { VaultClient } from './vaultClient';
 import { VaultClientConfig } from './types';
+import { BoundedCache, type BoundedCacheStats } from './utils/boundedCache';
+
+/** Default number of per-vault clients retained by `RewardsSDK`. */
+export const DEFAULT_VAULT_CLIENT_CACHE_CAPACITY = 100;
 
 /** Maximum router slippage tolerance in basis points (1%). */
 export const MAX_SLIPPAGE_BPS = 100;
@@ -192,6 +196,8 @@ export interface RewardsSDKConfig {
     rewardDistributor: string;
     swapRouter: string;
     networkConfig: VaultClientConfig;
+    /** Maximum per-vault clients retained in memory. Default 100. */
+    vaultClientCacheCapacity?: number;
 }
 
 /**
@@ -203,7 +209,7 @@ export class RewardsSDK {
     private rewardDistributor: Address;
     private swapRouter: Address;
     private networkConfig: VaultClientConfig;
-    private vaultClients = new Map<string, VaultClient>();
+    private vaultClients: BoundedCache<string, VaultClient>;
 
     constructor(config: RewardsSDKConfig) {
         this.horizonServer = config.horizonServer;
@@ -211,6 +217,14 @@ export class RewardsSDK {
         this.rewardDistributor = new Address(config.rewardDistributor);
         this.swapRouter = new Address(config.swapRouter);
         this.networkConfig = config.networkConfig;
+        this.vaultClients = new BoundedCache<string, VaultClient>({
+            capacity: config.vaultClientCacheCapacity ?? DEFAULT_VAULT_CLIENT_CACHE_CAPACITY,
+        });
+    }
+
+    /** Cache counters for the per-vault client cache. */
+    get vaultClientCacheStats(): BoundedCacheStats {
+        return this.vaultClients.stats;
     }
 
     /**

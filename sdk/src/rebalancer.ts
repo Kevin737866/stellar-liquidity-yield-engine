@@ -26,6 +26,8 @@ import {
   PauseReason,
   RebalanceEvent,
 } from "./types";
+import { waitForTransaction } from "./utils/transaction";
+import { assertWalletMatches, readWalletContext } from "./utils/walletGuard";
 import { checkRpcHealth, waitForTransaction } from "./utils/transaction";
 import {
   addressArg,
@@ -1230,10 +1232,14 @@ export class RebalancerClient extends EventEmitter {
       typeof (signer as TransactionSigner).signTransaction === "function";
 
     if (usesWalletSigner) {
-      return await (signer as TransactionSigner).signTransaction(
-        tx,
-        this.getNetworkPassphrase(),
-      );
+      const networkPassphrase = this.getNetworkPassphrase();
+      const walletSigner = signer as TransactionSigner;
+      const wallet = await readWalletContext(walletSigner);
+      assertWalletMatches(wallet, {
+        expectedPublicKey: tx.source,
+        expectedNetworkPassphrase: networkPassphrase,
+      });
+      return await walletSigner.signTransaction(tx, networkPassphrase);
     }
 
     tx.sign(signer as Keypair);
