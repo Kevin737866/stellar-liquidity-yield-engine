@@ -627,7 +627,6 @@ export class RebalancerClient extends EventEmitter {
         amountA: (p.amountA * BigInt(shiftFraction)) / 100n,
         amountB: (p.amountB * BigInt(shiftFraction)) / 100n,
       }));
-      const proposals = await this.analyzeRebalanceOpportunities(strategyId);
 
       // Calculate expected APY improvement
       let totalApyImprovement = 0;
@@ -674,8 +673,6 @@ export class RebalancerClient extends EventEmitter {
     reason?: PauseReason,
     reasonDetails?: string,
     options?: TransactionOptions,
-    reason?: PauseReason,
-    reasonDetails?: string,
   ): Promise<TransactionResult> {
     try {
       const account = await this.server.getAccount(adminKeyPair.publicKey());
@@ -963,8 +960,7 @@ export class RebalancerClient extends EventEmitter {
         networkPassphrase: this.getNetworkPassphrase(),
       })
         .addOperation(
-          this.contract.call("register_known_pool", publicKey, poolId.toString()),
-          this.contract.call("set_max_apy_age", addressArg(publicKey), u64Arg(maxAge)),
+          this.contract.call("register_known_pool", addressArg(publicKey), addressArg(poolId)),
         )
         .setTimeout(options?.timeout || 30)
         .build();
@@ -1002,7 +998,7 @@ export class RebalancerClient extends EventEmitter {
         networkPassphrase: this.getNetworkPassphrase(),
       })
         .addOperation(
-          this.contract.call("unregister_known_pool", publicKey, poolId.toString()),
+          this.contract.call("unregister_known_pool", addressArg(publicKey), addressArg(poolId)),
         )
         .setTimeout(options?.timeout || 30)
         .build();
@@ -1012,9 +1008,9 @@ export class RebalancerClient extends EventEmitter {
 
       return {
         hash: result.hash,
-        success: result.status === "SUCCESS",
+        success: result.status !== "ERROR",
         gasUsed: 0,
-        error: result.status === "ERROR" ? result.errorResult : undefined,
+        error: submissionError(result),
       };
     } catch (error: any) {
       throw new RebalanceError(
@@ -1036,15 +1032,21 @@ export class RebalancerClient extends EventEmitter {
             networkPassphrase: this.getNetworkPassphrase(),
           },
         )
-          .addOperation(this.contract.call("is_known_pool", poolId.toString()))
+          .addOperation(this.contract.call("is_known_pool", addressArg(poolId)))
+          .setTimeout(30)
           .build(),
       );
 
-      if (result.result?.status !== "SUCCESS") {
+      if (SorobanRpc.Api.isSimulationError(result) || !('result' in result) || !result.result) {
         throw new Error("Failed to check known pool");
       }
 
-      return Boolean(scValToNative(result.result.returnValue));
+      const simulated = result.result as unknown as { returnValue?: xdr.ScVal; retval?: xdr.ScVal };
+      const value = simulated.returnValue ?? simulated.retval;
+      if (!value) {
+        throw new Error("Failed to check known pool");
+      }
+      return Boolean(scValToNative(value));
     } catch (error: any) {
       throw new RebalanceError(
         `Failed to check known pool: ${error.message}`,
@@ -1066,20 +1068,16 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("get_known_pools"))
+          .setTimeout(30)
           .build(),
       );
 
-      if (result.result?.status !== "SUCCESS") {
+      if (SorobanRpc.Api.isSimulationError(result)) {
         throw new Error("Failed to get known pools");
       }
 
-      const pools = scValToNative(result.result.returnValue) as any[];
+      const pools = scValToNative(simulationReturnValue(result)) as any[];
       return Array.isArray(pools) ? pools.map((pool) => pool.toString()) : [];
-      if (SorobanRpc.Api.isSimulationError(result)) {
-        throw new Error("Failed to get max APY age");
-      }
-
-      return Number(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
       throw new RebalanceError(
         `Failed to get known pools: ${error.message}`,
@@ -1101,22 +1099,23 @@ export class RebalancerClient extends EventEmitter {
         networkPassphrase: this.getNetworkPassphrase(),
       })
         .addOperation(
-          this.contract.call("set_max_apy_age", publicKey, maxAge.toString()),
+          this.contract.call("set_max_apy_age", addressArg(publicKey), u64Arg(maxAge)),
         )
         .setTimeout(options?.timeout || 30)
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
+      if (options?.rpcHealthCheck) {
+        await checkRpcHealth(this.server, options.rpcHealthCheck);
+      }
       const result = await this.server.sendTransaction(signedTx);
 
-      const transactionResult: TransactionResult = {
+      return {
         hash: result.hash,
-        success: result.status === "SUCCESS",
+        success: result.status !== "ERROR",
         gasUsed: 0,
-        error: result.status === "ERROR" ? result.errorResult : undefined,
+        error: submissionError(result),
       };
-
-      return transactionResult;
     } catch (error: any) {
       throw new RebalanceError(
         `Set max APY age failed: ${error.message}`,
@@ -1138,18 +1137,35 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("get_max_apy_age"))
+          .setTimeout(30)
           .build(),
       );
 
-      if (result.result?.status !== "SUCCESS") {
+      if (SorobanRpc.Api.isSimulationError(result)) {
         throw new Error("Failed to get max APY age");
       }
 
-      return Number(scValToNative(result.result.returnValue));
+      return Number(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
       throw new RebalanceError(
         `Failed to get max APY age: ${error.message}`,
         "GET_MAX_APY_AGE_ERROR",
+      );
+    }
+  }
+
+  async isApyFresh(poolId: Address | string): Promise<boolean> {
+    try {
+      const result = await this.server.simulateTransaction(
+        new TransactionBuilder(
+          await this.server.getAccount(
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+          ),
+          {
+            fee: BASE_FEE,
+            networkPassphrase: this.getNetworkPassphrase(),
+          },
+        )
           .addOperation(this.contract.call("is_apy_fresh", addressArg(poolId)))
           .setTimeout(30)
           .build(),
@@ -1295,19 +1311,10 @@ export class RebalancerClient extends EventEmitter {
         expectedApyImprovement,
         estimatedGasCost: BigInt(item.estimated_gas_cost),
         timestamp: Number(item.timestamp),
+        postRebalanceIlBps: Number(item.post_rebalance_il_bps),
         selectionReason,
       };
     });
-    return data.map((item) => ({
-      fromPool: new Address(item.from_pool),
-      toPool: new Address(item.to_pool),
-      amountA: BigInt(item.amount_a),
-      amountB: BigInt(item.amount_b),
-      expectedApyImprovement: Number(item.expected_apy_improvement),
-      estimatedGasCost: BigInt(item.estimated_gas_cost),
-      timestamp: Number(item.timestamp),
-      postRebalanceIlBps: Number(item.post_rebalance_il_bps),
-    }));
   }
 
   private parseStrategies(returnValue: xdr.ScVal): RebalanceStrategy[] {

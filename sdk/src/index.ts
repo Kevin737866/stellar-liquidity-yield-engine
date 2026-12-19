@@ -84,7 +84,6 @@ export {
   DEFAULT_CRITICAL_LEDGERS,
   LEDGER_CLOSE_TIME_SECONDS,
 } from './rpcSync';
-export type { RpcLagReport, RpcLagOptions, RpcLagThresholds, LagSeverity, LedgerHeadSource, RpcLagMonitorOptions } from './rpcSync';
 export type { RpcLagReport, RpcLagOptions, RpcLagThresholds, LagSeverity, LedgerHeadSource } from './rpcSync';
 
 // Address-filtered contract event listener for off-chain keepers.

@@ -57,6 +57,7 @@ export interface RebalancerConfig {
    * Issue #274.
    */
   maxShiftPercent?: number;
+  /**
    * Initial price ratio used for IL-tolerance checks.
    * When set, each harvest cycle is vetted against `maxIlTolerance` before
    * being executed; cycles that would breach the tolerance are skipped with
@@ -73,6 +74,7 @@ export interface RebalancerConfig {
    * Issue #273.
    */
   currentPriceRatio?: number;
+  /**
    * Durable store for the keeper's own state (last execution time and the
    * last consumed cron minute).
    *
@@ -460,8 +462,6 @@ export class AutoRebalancer {
         effectivePositionSize,
       );
 
-      if (profitability.netProfit <= BigInt(0)) {
-        const reason = `Best opportunity not profitable. Net profit: ${profitability.netProfit}`;
       if (!profitability.costEstimateAvailable || profitability.netProfit <= BigInt(0)) {
         const message = profitability.costEstimateAvailable
           ? `Best opportunity not profitable. Net profit: ${profitability.netProfit}`
@@ -483,9 +483,8 @@ export class AutoRebalancer {
           timestamp: Date.now(),
           success: false,
           opportunity: bestOpportunity,
-          message: reason,
-          rejectionReason: reason,
           message,
+          rejectionReason: message,
           lag,
         });
         return results;
@@ -497,8 +496,6 @@ export class AutoRebalancer {
         effectivePositionSize,
       );
 
-      if (!simulation.profitable) {
-        const reason = `Simulation shows negative profit: ${simulation.netProfit}`;
       if (!simulation.costEstimateAvailable || !simulation.profitable) {
         const message = simulation.costEstimateAvailable
           ? `Simulation shows negative profit: ${simulation.netProfit}`
@@ -522,9 +519,8 @@ export class AutoRebalancer {
           timestamp: Date.now(),
           success: false,
           opportunity: bestOpportunity,
-          message: reason,
-          rejectionReason: reason,
           message,
+          rejectionReason: message,
           lag,
         });
         return results;
@@ -558,7 +554,6 @@ export class AutoRebalancer {
         // Send notifications
         await this.notifyExecution(result);
       } else {
-        const reason = `Execution failed: ${executionResult.error}`;
         const message = `Execution failed: ${executionResult.error}`;
         this.logSkipped('execution_failed', message, {
           lag,
@@ -571,9 +566,8 @@ export class AutoRebalancer {
           timestamp: Date.now(),
           success: false,
           opportunity: bestOpportunity,
-          message: reason,
-          rejectionReason: reason,
           message,
+          rejectionReason: message,
           lag,
         });
         this.executionHistory.push(results[results.length - 1]);

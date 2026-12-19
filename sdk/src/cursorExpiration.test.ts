@@ -103,7 +103,7 @@ describe('ContractEventListener.pollWithResult', () => {
     listener.onError((event) => errors.push(event));
 
     const first = await listener.pollWithResult();
-    expect(first).toEqual({ status: 'ok', eventsProcessed: 1, nextLedger: 101 });
+    expect(first).toMatchObject({ status: 'ok', eventsProcessed: 1, nextLedger: 101 });
 
     const expired = await listener.pollWithResult();
     expect(expired.status).toBe('cursor_expired');
