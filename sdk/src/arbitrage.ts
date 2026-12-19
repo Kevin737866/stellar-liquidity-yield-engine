@@ -1,6 +1,16 @@
 import { Address, Horizon } from 'stellar-sdk';
 import axios from 'axios';
 import { WriteRateLimiter } from './utils/rateLimiter';
+import { BoundedCache, type BoundedCacheStats } from './utils/boundedCache';
+
+/**
+ * Default number of scanned pools retained in `ArbitrageScanner`'s cache.
+ *
+ * A scan reads at most 200 pools (Horizon's page limit), so the default keeps
+ * every pool from several scans without allowing an unbounded map to grow in a
+ * long-running keeper.
+ */
+export const DEFAULT_POOL_CACHE_CAPACITY = 500;
 
 export interface Opportunity {
   pool_id: string;
@@ -209,7 +219,7 @@ export class ArbitrageScanner {
   private horizonServer: Horizon.Server;
   private volatilitySource: VolatilitySource;
   private roundTripCostEstimator?: RoundTripCostEstimator;
-  private poolCache: Map<string, PoolMetrics> = new Map();
+  private poolCache: BoundedCache<string, PoolMetrics>;
   private lastScanTime: number = 0;
   private cacheExpiry: number = 60000; // 60 seconds
 
@@ -218,11 +228,24 @@ export class ArbitrageScanner {
     options: {
       volatilitySource?: VolatilitySource;
       roundTripCostEstimator?: RoundTripCostEstimator;
+      /** Maximum pools retained in the scan cache. Default 500. */
+      cacheCapacity?: number;
+      /** Optional per-entry TTL in ms; omitted means entries never expire. */
+      cacheTtlMs?: number;
     } = {},
   ) {
     this.horizonServer = new Horizon.Server(horizonUrl);
     this.volatilitySource = options.volatilitySource ?? new HorizonVolatilitySource(horizonUrl);
     this.roundTripCostEstimator = options.roundTripCostEstimator;
+    this.poolCache = new BoundedCache<string, PoolMetrics>({
+      capacity: options.cacheCapacity ?? DEFAULT_POOL_CACHE_CAPACITY,
+      ttlMs: options.cacheTtlMs,
+    });
+  }
+
+  /** Cache counters, useful for keeper health/metrics endpoints. */
+  get cacheStats(): BoundedCacheStats {
+    return this.poolCache.stats;
   }
 
   /**

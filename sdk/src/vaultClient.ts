@@ -27,6 +27,17 @@ import {
   VaultEvent
 } from './types';
 import { waitForTransaction } from './utils/transaction';
+import {
+  WalletMismatchError,
+  assertWalletMatches,
+  readWalletContext,
+} from './utils/walletGuard';
+
+function wrapVaultFailure(error: unknown, message: string, code: string): Error {
+  if (error instanceof WalletMismatchError) return error;
+  const detail = error instanceof Error ? error.message : String(error);
+  return new VaultError(`${message}: ${detail}`, code);
+}
 
 export class VaultClient extends EventEmitter {
   private contract: Contract;
@@ -91,7 +102,7 @@ export class VaultClient extends EventEmitter {
         error: txResult.status === SorobanRpc.Api.GetTransactionStatus.FAILED ? txResult.status : undefined
       };
     } catch (error) {
-      throw new VaultError(`Deposit failed: ${error.message}`, 'DEPOSIT_ERROR');
+      throw wrapVaultFailure(error, 'Deposit failed', 'DEPOSIT_ERROR');
     }
   }
 
@@ -160,7 +171,7 @@ export class VaultClient extends EventEmitter {
         amountB: 0n
       };
     } catch (error) {
-      throw new VaultError(`Withdraw failed: ${error.message}`, 'WITHDRAW_ERROR');
+      throw wrapVaultFailure(error, 'Withdraw failed', 'WITHDRAW_ERROR');
     }
   }
 
@@ -203,7 +214,7 @@ export class VaultClient extends EventEmitter {
         error: txResult.status === SorobanRpc.Api.GetTransactionStatus.FAILED ? txResult.status : undefined
       };
     } catch (error) {
-      throw new VaultError(`Harvest failed: ${error.message}`, 'HARVEST_ERROR');
+      throw wrapVaultFailure(error, 'Harvest failed', 'HARVEST_ERROR');
     }
   }
 
@@ -420,7 +431,7 @@ export class VaultClient extends EventEmitter {
 
       return transactionResult;
     } catch (error: any) {
-      throw new VaultError(`Pause failed: ${error.message}`, 'PAUSE_ERROR');
+      throw wrapVaultFailure(error, 'Pause failed', 'PAUSE_ERROR');
     }
   }
 
@@ -466,7 +477,7 @@ export class VaultClient extends EventEmitter {
 
       return transactionResult;
     } catch (error: any) {
-      throw new VaultError(`Unpause failed: ${error.message}`, 'UNPAUSE_ERROR');
+      throw wrapVaultFailure(error, 'Unpause failed', 'UNPAUSE_ERROR');
     }
   }
 
@@ -624,7 +635,13 @@ export class VaultClient extends EventEmitter {
    */
   private async signWith(signerOrKeypair: any, tx: Transaction): Promise<Transaction> {
     if (typeof signerOrKeypair.signTransaction === 'function') {
-      return await signerOrKeypair.signTransaction(tx, this.getNetworkPassphrase());
+      const networkPassphrase = this.getNetworkPassphrase();
+      const wallet = await readWalletContext(signerOrKeypair);
+      assertWalletMatches(wallet, {
+        expectedPublicKey: tx.source,
+        expectedNetworkPassphrase: networkPassphrase,
+      });
+      return await signerOrKeypair.signTransaction(tx, networkPassphrase);
     }
     return signerOrKeypair.sign(tx);
   }

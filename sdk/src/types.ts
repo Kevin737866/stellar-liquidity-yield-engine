@@ -317,6 +317,15 @@ export interface NetworkConfig {
 export interface TransactionSigner {
   /** Resolve the signer's account address. */
   getPublicKey(): Promise<string>;
+  /**
+   * Optional: report the network passphrase the wallet is configured for.
+   *
+   * When present, `VaultClient`/`RebalancerClient` and `guardWalletSigner`
+   * compare it with the passphrase they are about to sign for and refuse to
+   * request a signature on a mismatch. Wallets that cannot report their
+   * network simply omit this method.
+   */
+  getNetworkPassphrase?(): Promise<string | null | undefined>;
   /** Sign `transaction` for `networkPassphrase` and return the signed tx. */
   signTransaction(
     transaction: Transaction,

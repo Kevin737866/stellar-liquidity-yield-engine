@@ -318,6 +318,22 @@ model and `examples/restart-during-outage.ts` for a runnable demonstration:
 npx ts-node examples/restart-during-outage.ts
 ```
 
+### SDK hardening for keepers and wallets
+The SDK ships the safety rails long-running bots and browser flows need:
+
+- [Safe ledger sequence parsing](docs/LEDGER_SEQUENCE_PARSING.md) —
+  `parseLedgerSequence` rejects `NaN`, fractions, precision loss, and
+  out-of-range values instead of coercing them.
+- [Bounded SDK caches](docs/BOUNDED_CACHES.md) — `BoundedCache` caps the
+  scanner pool cache and the rewards per-vault client cache, with configurable
+  capacity and TTL.
+- [Wallet account and network guards](docs/WALLET_GUARDS.md) —
+  `guardWalletSigner` checks the connected account and network before the
+  wallet prompt opens.
+- [Contract event schema versioning](docs/EVENT_SCHEMA_VERSIONING.md) —
+  every delivered event carries a `schemaVersion`, with strict or lenient
+  handling of unknown versions.
+
 ## 🎛️ React Components
 
 ### YieldVaultCard

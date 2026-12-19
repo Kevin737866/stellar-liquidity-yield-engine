@@ -17,6 +17,7 @@ export {
   ArbitrageOptimizer,
   HorizonVolatilitySource,
   realizedVolatilityBp,
+  DEFAULT_POOL_CACHE_CAPACITY,
 } from './arbitrage';
 export type {
   VolatilitySource,
@@ -236,3 +237,19 @@ export {
   isContractEvent,
 } from './eventOrigin';
 export type { EventOrigin, LedgerEvent } from './eventOrigin';
+
+// Contract event schema versioning metadata for indexers and consumers.
+export {
+  EVENT_SCHEMA_VERSION,
+  LEGACY_EVENT_SCHEMA_VERSION,
+  MAX_EVENT_SCHEMA_VERSION,
+  SUPPORTED_EVENT_SCHEMA_VERSIONS,
+  EventSchemaVersionError,
+  parseEventSchemaVersion,
+  isSupportedEventSchemaVersion,
+  getEventSchemaMetadata,
+} from './eventSchema';
+export type {
+  EventSchemaMetadata,
+  EventSchemaVersionErrorCode,
+} from './eventSchema';
