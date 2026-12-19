@@ -31,8 +31,10 @@
     "src/features/**/*.ts",
     "src/features/**/*.tsx",
     "src/lib/sampleTransactions.ts",
+    "src/lib/sorobanTxHelpers.ts",
     "src/lib/transactionConfirmation.ts",
     "src/lib/transactionFilters.ts",
+    "src/lib/wallet.ts",
     ".next/types/**/*.ts"
   ],
   "exclude": ["node_modules", ".next"]

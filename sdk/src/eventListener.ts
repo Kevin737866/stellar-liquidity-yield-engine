@@ -576,6 +576,147 @@ export type PollResult =
       error: Error;
     };
 
+/** Why a bounded replay request was rejected. */
+export type ReplayErrorCode = 'invalid_range' | 'range_too_large' | 'aborted';
+
+/**
+ * Raised when a {@link ContractEventListener.replay} request cannot run.
+ *
+ * Replay failures are configuration/programming mistakes, so they reject the
+ * call rather than going through the poll error handler — a range that can
+ * never be served should not be retried by a poll loop.
+ */
+export class ReplayRangeError extends Error {
+  readonly code: ReplayErrorCode;
+
+  constructor(code: ReplayErrorCode, message: string) {
+    super(message);
+    this.name = 'ReplayRangeError';
+    this.code = code;
+  }
+}
+
+/** A bounded ledger range to replay through the registered handlers. */
+export interface ReplayOptions {
+  /** First ledger to replay (inclusive). */
+  fromLedger: number;
+  /** Last ledger to replay (inclusive). */
+  toLedger: number;
+  /** Events requested per page. Defaults to the listener's `pageSize`. */
+  pageSize?: number;
+  /**
+   * Contract addresses to deliver events from. Defaults to the listener's
+   * `contractAddresses`; pass an empty array to replay every contract.
+   */
+  contractAddresses?: string[];
+  /** Stop after this many events have been considered. Defaults to no cap. */
+  maxEvents?: number;
+  /** Abort the replay between pages. */
+  signal?: AbortSignal;
+}
+
+/** Outcome of a bounded replay. */
+export interface ReplayResult {
+  /** First ledger replayed (inclusive). */
+  fromLedger: number;
+  /** Last ledger replayed (inclusive). */
+  toLedger: number;
+  /** RPC pages fetched. */
+  pages: number;
+  /** Events that passed the address filter and were considered. */
+  eventsProcessed: number;
+  /** Events that reached at least one typed handler. */
+  eventsDispatched: number;
+  /** Events that were filtered, oversized, unknown, or had no handler. */
+  eventsSkipped: number;
+  /** Events dropped for exceeding `maxEventPayloadBytes`. */
+  eventsOversized: number;
+  /** Highest ledger consumed during the replay (`fromLedger - 1` when empty). */
+  lastLedger: number;
+  /**
+   * Whether the whole range was scanned. `false` when `maxEvents` cut the
+   * replay short.
+   */
+  completed: boolean;
+}
+
+/** Normalized, validated replay options used internally. */
+interface NormalizedReplayOptions {
+  fromLedger: number;
+  toLedger: number;
+  pageSize: number;
+  contractAddresses?: string[];
+  maxEvents?: number;
+  signal?: AbortSignal;
+}
+
+/** Per-page dispatch counts, shared by polling and replay. */
+interface DispatchSummary {
+  highestLedger: number;
+  processed: number;
+  dispatched: number;
+  skipped: number;
+  oversized: number;
+}
+
+// ---------------------------------------------------------------------------
+// Health status
+// ---------------------------------------------------------------------------
+
+/**
+ * Overall state of an event subscription.
+ *
+ * - `idle`: no poll has run yet.
+ * - `healthy`: the subscription is running and its most recent poll succeeded.
+ * - `degraded`: the subscription is running, but its most recent poll failed
+ *   (the listener keeps retrying; the next success clears the state).
+ * - `stopped`: polling was stopped after at least one poll.
+ */
+export type SubscriptionHealthStatus = 'idle' | 'healthy' | 'degraded' | 'stopped';
+
+/** A point-in-time snapshot of an event subscription's health. */
+export interface EventSubscriptionHealth {
+  /** Coarse status derived from the counters below. */
+  status: SubscriptionHealthStatus;
+  /** Whether `start()` is active. */
+  running: boolean;
+  /** Whether a checkpoint store is configured. */
+  persistent: boolean;
+  /** Ledger the next poll will start from. */
+  cursor: number;
+  /** Highest ledger fully consumed (`-1` when none). */
+  lastProcessedLedger: number;
+  /** RPC paging token carried between polls, if any. */
+  pagingCursor: string | null;
+  /** Wall-clock time of the most recent poll attempt (ms), if any. */
+  lastPollAt: number | null;
+  /** Wall-clock time of the most recent successful poll (ms), if any. */
+  lastSuccessAt: number | null;
+  /** Wall-clock time of the most recent failed poll (ms), if any. */
+  lastErrorAt: number | null;
+  /** Most recent poll error, or `null` when the last poll succeeded. */
+  lastError: { message: string; ledger: number } | null;
+  /** Failures since the last successful poll. */
+  consecutiveFailures: number;
+  /** Poll counters. */
+  polls: { attempted: number; succeeded: number; failed: number };
+  /** Event counters since the listener was constructed. */
+  events: {
+    /** Events that passed the address filter and were considered. */
+    processed: number;
+    /** Events that reached at least one typed handler. */
+    dispatched: number;
+    /** Events filtered as noise, oversized, unknown, or unhandled. */
+    skipped: number;
+    /** Events dropped for exceeding `maxEventPayloadBytes`. */
+    oversized: number;
+  };
+  /** Configured payload ceiling, in UTF-8 bytes. */
+  maxEventPayloadBytes: number;
+  /** Ledger restored from durable state, or `null` when none was restored. */
+  restoredFromLedger: number | null;
+}
+
 // ---------------------------------------------------------------------------
 // Topic prefix matching & validation
 // ---------------------------------------------------------------------------
@@ -1403,6 +1544,9 @@ export class ContractEventListener {
    * fetch, dispatch and persist.
    */
   private async runPoll(): Promise<PollResult> {
+    this.stats.pollsAttempted += 1;
+    this.lastPollAt = this.now();
+
     if (this._state === 'error') {
       this.transitionState('recovering', 'recovery_attempt');
     }
@@ -1413,13 +1557,27 @@ export class ContractEventListener {
       const response = await this.source.getEvents(request);
       const eventsProcessed = response.events.length;
       this.processResponse(response);
-      const persisted = await this.persistIfEnabled();
+      const checkpoint = this.getCheckpoint();
+      const persisted = await this.persistIfEnabled(checkpoint);
+      this.latestCheckpoint = this.cloneCheckpoint(checkpoint);
+      this.emitCheckpoint(checkpoint);
+
+      this.stats.pollsSucceeded += 1;
+      this.consecutiveFailures = 0;
+      this.lastSuccessAt = this.now();
+      this.lastErrorInfo = null;
+
       if (persisted && (this._state === 'recovering' || this._state === 'error')) {
         this._consecutiveErrors = 0;
         this._lastError = null;
         this.transitionState(this.isRunning ? 'running' : 'idle', 'recovered');
       }
-      return { status: 'ok', eventsProcessed, nextLedger: this.cursor };
+      return {
+        status: 'ok',
+        eventsProcessed,
+        nextLedger: this.cursor,
+        checkpoint: this.cloneCheckpoint(checkpoint),
+      };
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
       this.recordFailure(error);
@@ -1477,12 +1635,12 @@ export class ContractEventListener {
     }
   }
 
-  private async persistIfEnabled(): Promise<boolean> {
+  private async persistIfEnabled(checkpoint: KeeperCheckpoint): Promise<boolean> {
     if (!this.store) return true;
     if (this.config.persistOnPoll === false) return true;
 
     try {
-      await this.persist();
+      await this.store.save(checkpoint);
       return true;
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
@@ -1529,6 +1687,39 @@ export class ContractEventListener {
     });
   }
 
+  private buildCheckpointMetadata(
+    baseMetadata?: Record<string, string | number | boolean>,
+  ): Record<string, string | number | boolean> | undefined {
+    const merged: Record<string, string | number | boolean> = {
+      ...(baseMetadata ?? {}),
+      ...(this.config.checkpointMetadata ?? {}),
+    };
+    if (this.pagingCursor !== null) {
+      merged[EVENT_CURSOR_KEY] = this.pagingCursor;
+    } else {
+      delete merged[EVENT_CURSOR_KEY];
+    }
+    return Object.keys(merged).length > 0 ? merged : undefined;
+  }
+
+  private cloneCheckpoint(checkpoint: KeeperCheckpoint): KeeperCheckpoint {
+    return {
+      ...checkpoint,
+      ...(checkpoint.metadata ? { metadata: { ...checkpoint.metadata } } : {}),
+    };
+  }
+
+  private emitCheckpoint(checkpoint: KeeperCheckpoint): void {
+    this.checkpointHandlers.forEach((h) => {
+      try {
+        h(this.cloneCheckpoint(checkpoint));
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.emitError(error);
+      }
+    });
+  }
+
   private emitError(error: Error): void {
     const event: ListenerErrorEvent = { error, ledger: this.cursor };
     if (this.errorHandlers.size > 0) {
@@ -1555,6 +1746,10 @@ export class ContractEventListener {
     // Push address filtering down to the RPC layer when we have an allow-list.
     if (allowed.size > 0) {
       filter.contractIds = [...allowed];
+    }
+
+    if (this.topicPrefixes.length > 0 && filter.topics === undefined) {
+      filter.topics = this.topicPrefixes.map((prefix) => [...prefix, '**']);
     }
 
     return filter;

@@ -174,17 +174,12 @@ describe('AutoRebalancer gradual shift (Issue #274)', () => {
 
     const fakeOpportunity = {
       pool_id: 'pool-gradual',
-// Issue #277 – selection reason is attached to the chosen vault / opportunity
-// ---------------------------------------------------------------------------
-describe('AutoRebalancer vault selection reason (Issue #277)', () => {
-  it('attaches a selectionReason string to the best opportunity on a successful run', async () => {
-    const keeper = new AutoRebalancer(baseConfig({ cooldownHours: 0 }));
-
-    const fakeOpportunity = {
-      pool_id: 'pool-XYZ',
       current_apy: 1500,
       projected_apy: 2500,
       il_risk: 50,
+      gross_profit: BigInt(100_000_000),
+      round_trip_cost: BigInt(1_000_000),
+      investment_amount: BigInt(500_000_000),
       net_profit: BigInt(1_000),
       apy_delta: 1000,
       recommended: true,
@@ -208,10 +203,35 @@ describe('AutoRebalancer vault selection reason (Issue #277)', () => {
 
     // With maxShiftPercent=50, the effective position is 50% of 1_000_000_000.
     expect(capturedAmount).toBe(BigInt(500_000_000));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Issue #277 – selection reason is attached to the chosen vault / opportunity
+// ---------------------------------------------------------------------------
+describe('AutoRebalancer vault selection reason (Issue #277)', () => {
+  it('attaches a selectionReason string to the best opportunity on a successful run', async () => {
+    const keeper = new AutoRebalancer(baseConfig({ cooldownHours: 0 }));
+
+    const fakeOpportunity = {
+      pool_id: 'pool-XYZ',
+      current_apy: 1500,
+      projected_apy: 2500,
+      il_risk: 50,
+      gross_profit: BigInt(100_000_000),
+      round_trip_cost: BigInt(1_000_000),
+      investment_amount: BigInt(1_000_000_000),
+      net_profit: BigInt(1_000),
+      apy_delta: 1000,
+      recommended: true,
+    };
+
+    jest.spyOn((keeper as any).scanner, 'findOpportunities').mockResolvedValue([fakeOpportunity]);
     jest.spyOn((keeper as any).executor, 'simulateRebalance').mockResolvedValue({
       totalCost: BigInt(0),
       netProfit: BigInt(500),
       profitable: true,
+      costEstimateAvailable: true,
     });
     jest.spyOn((keeper as any).executor, 'executeArbitrage').mockResolvedValue({
       success: true,
@@ -235,6 +255,9 @@ describe('AutoRebalancer vault selection reason (Issue #277)', () => {
       current_apy: 1200,
       projected_apy: 3000,
       il_risk: 30,
+      gross_profit: BigInt(180_000_000),
+      round_trip_cost: BigInt(1_000_000),
+      investment_amount: BigInt(1_000_000_000),
       net_profit: BigInt(2_000),
       apy_delta: 1800,
       recommended: true,
@@ -245,6 +268,7 @@ describe('AutoRebalancer vault selection reason (Issue #277)', () => {
       totalCost: BigInt(0),
       netProfit: BigInt(1_000),
       profitable: true,
+      costEstimateAvailable: true,
     });
     jest.spyOn((keeper as any).executor, 'executeArbitrage').mockResolvedValue({
       success: true,
@@ -258,6 +282,9 @@ describe('AutoRebalancer vault selection reason (Issue #277)', () => {
     expect(reason).toContain('1200');  // current APY
     expect(reason).toContain('3000');  // projected APY
     expect(reason).toContain('1800 bps'); // APY delta
+  });
+});
+
 // Issue #275 – rejection reasons are recorded on every failed run
 // ---------------------------------------------------------------------------
 describe('AutoRebalancer rejection reasons (Issue #275)', () => {
@@ -292,6 +319,9 @@ describe('AutoRebalancer rejection reasons (Issue #275)', () => {
       current_apy: 1500,
       projected_apy: 2000,
       il_risk: 50,
+      gross_profit: BigInt(50_000_000),
+      round_trip_cost: BigInt(1_000_000),
+      investment_amount: BigInt(1_000_000_000),
       net_profit: BigInt(1_000),
       apy_delta: 500,
       recommended: true,
@@ -300,6 +330,18 @@ describe('AutoRebalancer rejection reasons (Issue #275)', () => {
       totalCost: BigInt(99_999_999),
       netProfit: BigInt(-1),
       profitable: false,
+      costEstimateAvailable: true,
+    });
+
+    const results = await keeper.run();
+
+    const failed = results.find((r) => !r.success && r.rejectionReason?.includes('Simulation'));
+    expect(failed).toBeDefined();
+    expect(failed!.rejectionReason).toMatch(/Simulation shows negative profit/);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Issue #273 – auto-compound skips harvests that would breach IL tolerance
 // ---------------------------------------------------------------------------
 describe('AutoRebalancer IL tolerance check (Issue #273)', () => {
@@ -358,6 +400,10 @@ describe('AutoRebalancer IL tolerance check (Issue #273)', () => {
 
     expect(results[0].success).toBe(false);
     expect(results[0].message).toMatch(/Harvest skipped/);
+    expect(results[0].message).toMatch(/500 bps/);
+  });
+});
+
 describe('AutoRebalancer cron scheduling', () => {
   it('isReadyForRebalance returns true when cooldown has passed (cooldown-only mode)', () => {
     const config = baseConfig({
@@ -530,9 +576,6 @@ describe('AutoRebalancer durable state', () => {
 
     const results = await keeper.run();
 
-    const failed = results.find((r) => !r.success && r.rejectionReason?.includes('Simulation'));
-    expect(failed).toBeDefined();
-    expect(failed!.rejectionReason).toMatch(/Simulation shows negative profit/);
     // The keeper remembered that it executed just before the restart, so it
     // must not execute again.
     expect(results).toHaveLength(1);
