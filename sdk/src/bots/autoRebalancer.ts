@@ -6,6 +6,7 @@ import {
   RoundTripCostEstimator,
 } from '../arbitrage';
 import { LedgerHeadSource, RpcLagMonitor, RpcLagOptions, RpcLagReport } from '../rpcSync';
+import { YieldCalculator } from '../yieldCalculator';
 import {
   createStateCheckpoint,
   type CheckpointStore,
@@ -44,6 +45,34 @@ export interface RebalancerConfig {
   /** Thresholds for the RPC lag warning. */
   lagOptions?: RpcLagOptions;
   /**
+   * Maximum fraction of the total position that may be moved in a single
+   * rebalance cycle, expressed as a percentage (0–100). When set, the
+   * rebalancer shifts liquidity gradually instead of moving the full position
+   * at once.
+   *
+   * Example: a value of 25 means at most 25 % of the position is rebalanced
+   * per cycle. If omitted or set to 100, the full position is moved (previous
+   * all-or-nothing behaviour).
+   *
+   * Issue #274.
+   */
+  maxShiftPercent?: number;
+   * Initial price ratio used for IL-tolerance checks.
+   * When set, each harvest cycle is vetted against `maxIlTolerance` before
+   * being executed; cycles that would breach the tolerance are skipped with
+   * a recorded reason.
+   *
+   * Issue #273.
+   */
+  initialPriceRatio?: number;
+  /**
+   * Current price ratio of the vault's pool, supplied externally (e.g. from
+   * an oracle or the last on-chain observation). Used together with
+   * `initialPriceRatio` for IL-tolerance checks.
+   *
+   * Issue #273.
+   */
+  currentPriceRatio?: number;
    * Durable store for the keeper's own state (last execution time and the
    * last consumed cron minute).
    *
@@ -70,6 +99,11 @@ export interface RebalanceResult {
   message: string;
   /** RPC lag observed for this run, when a head source is configured. */
   lag?: RpcLagReport;
+  /**
+   * When success is false, the reason the proposal was rejected or skipped.
+   * Issue #275: persisted alongside the execution record for auditability.
+   */
+  rejectionReason?: string;
 }
 
 export interface AutoRebalancerOptions {
@@ -123,6 +157,20 @@ export interface SkippedActionLog {
   timestamp: number;
 }
 
+/** Does `expression` allow the minute-of-hour derived from `epochMinute`? */
+function matchesCronMinute(expression: string, epochMinute: number): boolean {
+  const minute = ((epochMinute % 60) + 60) % 60;
+  const trimmed = expression.trim();
+  if (trimmed === '*' || trimmed === '') return true;
+
+  return trimmed.split(',').some((part) => {
+    const [start, end] = part.split('-').map((value) => Number(value));
+    if (!Number.isInteger(start)) return false;
+    if (end === undefined) return minute === start;
+    return Number.isInteger(end) && minute >= start && minute <= end;
+  });
+}
+
 export class AutoRebalancer {
   private config: RebalancerConfig;
   private scanner: ArbitrageScanner;
@@ -130,16 +178,19 @@ export class AutoRebalancer {
   private executionHistory: RebalanceResult[] = [];
   private lastExecutionTime: number = 0;
   private lastConsumedMinute: number = -1;
+  private stateRestored: boolean = false;
   private lagMonitor?: RpcLagMonitor;
   private lastLag?: RpcLagReport;
   private skippedActions: SkippedActionLog[] = [];
 
   constructor(config: RebalancerConfig, options: AutoRebalancerOptions = {}) {
     this.config = config;
-    this.scanner = new ArbitrageScanner('https://horizon.stellar.org', {
-      roundTripCostEstimator: config.roundTripCostEstimator,
-    });
-    this.executor = new ArbitrageExecutor();
+    this.scanner =
+      options.scanner ??
+      new ArbitrageScanner('https://horizon.stellar.org', {
+        roundTripCostEstimator: config.roundTripCostEstimator,
+      });
+    this.executor = options.executor ?? new ArbitrageExecutor();
     if (config.rpcHeadSource) {
       this.lagMonitor = new RpcLagMonitor(config.rpcHeadSource, config.lagOptions);
     }
@@ -284,7 +335,7 @@ export class AutoRebalancer {
       // Warn before acting if the RPC node's head has fallen noticeably behind
       // the last ledger this keeper processed.
       const lag = await this.checkRpcLag();
-      if (lag && lag.severity !== 'pk') {
+      if (lag && lag.severity !== 'ok') {
         this.logSkipped('rpc_lag', `RPC lag detected: ${lag.message}`, { lag });
         results.push({
           timestamp: Date.now(),
@@ -296,6 +347,7 @@ export class AutoRebalancer {
 
       // Check cooldown
       if (!this.isReadyForRebalance()) {
+        const reason = `Cooldown active. Last execution: ${new Date(this.lastExecutionTime).toISOString()}`;
         this.logSkipped(
           'cooldown',
           `Cooldown active. Last execution: ${new Date(this.lastExecutionTime).toISOString()}`,
@@ -304,12 +356,35 @@ export class AutoRebalancer {
         results.push({
           timestamp: Date.now(),
           success: false,
-          message: `Cooldown active. Last execution: ${new Date(this.lastExecutionTime).toISOString()}`,
+          message: reason,
+          rejectionReason: reason,
           lag,
         });
         return results;
       }
 
+      // Issue #273: skip the harvest cycle when the current IL already exceeds
+      // the configured tolerance. Re-investing rewards would deepen the loss in
+      // absolute terms, so we record the skip with a human-readable reason.
+      if (
+        this.config.initialPriceRatio !== undefined &&
+        this.config.currentPriceRatio !== undefined
+      ) {
+        const ilCheck = YieldCalculator.shouldSkipHarvestForIL(
+          this.config.initialPriceRatio,
+          this.config.currentPriceRatio,
+          this.config.maxIlTolerance
+        );
+        if (ilCheck.skip) {
+          results.push({
+            timestamp: Date.now(),
+            success: false,
+            message: ilCheck.reason!,
+            lag,
+          });
+          return results;
+        }
+      }
       // The scheduled slot has been consumed — record it before doing any
       // work, so a restart in the middle of this run does not open the same
       // slot a second time.
@@ -328,11 +403,13 @@ export class AutoRebalancer {
       );
 
       if (opportunities.length === 0) {
+        const reason = 'No profitable opportunities found';
         this.logSkipped('no_opportunities', 'No profitable opportunities found', { lag });
         results.push({
           timestamp: Date.now(),
           success: false,
-          message: 'No profitable opportunities found',
+          message: reason,
+          rejectionReason: reason,
           lag,
         });
         return results;
@@ -361,11 +438,30 @@ export class AutoRebalancer {
 
       // Execute best opportunity if profitable
       const bestOpportunity = rankedOpps[0];
+
+      // Issue #274: cap the position size to a gradual shift fraction when
+      // maxShiftPercent is configured, instead of moving the full position.
+      const shiftFraction = Math.min(
+        Math.max(this.config.maxShiftPercent ?? 100, 1),
+        100
+      );
+      const effectivePositionSize =
+        (this.config.maxPositionSize * BigInt(shiftFraction)) / 100n;
+      // Issue #277: attach a human-readable explanation of why this vault was
+      // chosen so callers can surface it in a UI without re-deriving it.
+      const selectionReason =
+        `Selected pool ${bestOpportunity.pool_id}: APY delta of ` +
+        `${bestOpportunity.apy_delta} bps (current ${bestOpportunity.current_apy} bps → ` +
+        `projected ${bestOpportunity.projected_apy} bps), IL risk ${bestOpportunity.il_risk} bps.`;
+      (bestOpportunity as any).selectionReason = selectionReason;
+
       const profitability = ArbitrageOptimizer.calculateProfitability(
         bestOpportunity,
-        this.config.maxPositionSize,
+        effectivePositionSize,
       );
 
+      if (profitability.netProfit <= BigInt(0)) {
+        const reason = `Best opportunity not profitable. Net profit: ${profitability.netProfit}`;
       if (!profitability.costEstimateAvailable || profitability.netProfit <= BigInt(0)) {
         const message = profitability.costEstimateAvailable
           ? `Best opportunity not profitable. Net profit: ${profitability.netProfit}`
@@ -387,6 +483,8 @@ export class AutoRebalancer {
           timestamp: Date.now(),
           success: false,
           opportunity: bestOpportunity,
+          message: reason,
+          rejectionReason: reason,
           message,
           lag,
         });
@@ -396,9 +494,11 @@ export class AutoRebalancer {
       // Simulate first
       const simulation = await this.executor.simulateRebalance(
         bestOpportunity,
-        this.config.maxPositionSize,
+        effectivePositionSize,
       );
 
+      if (!simulation.profitable) {
+        const reason = `Simulation shows negative profit: ${simulation.netProfit}`;
       if (!simulation.costEstimateAvailable || !simulation.profitable) {
         const message = simulation.costEstimateAvailable
           ? `Simulation shows negative profit: ${simulation.netProfit}`
@@ -422,6 +522,8 @@ export class AutoRebalancer {
           timestamp: Date.now(),
           success: false,
           opportunity: bestOpportunity,
+          message: reason,
+          rejectionReason: reason,
           message,
           lag,
         });
@@ -432,7 +534,7 @@ export class AutoRebalancer {
       const executionResult = await this.executor.executeArbitrage(
         bestOpportunity,
         this.config.currentPoolId,
-        this.config.maxPositionSize,
+        effectivePositionSize,
         process.env.STELLAR_PRIVATE_KEY || '',
       );
 
@@ -456,6 +558,7 @@ export class AutoRebalancer {
         // Send notifications
         await this.notifyExecution(result);
       } else {
+        const reason = `Execution failed: ${executionResult.error}`;
         const message = `Execution failed: ${executionResult.error}`;
         this.logSkipped('execution_failed', message, {
           lag,
@@ -468,6 +571,8 @@ export class AutoRebalancer {
           timestamp: Date.now(),
           success: false,
           opportunity: bestOpportunity,
+          message: reason,
+          rejectionReason: reason,
           message,
           lag,
         });
@@ -489,11 +594,29 @@ export class AutoRebalancer {
 
   /** Returns true when the cooldown window has elapsed. */
   isReadyForRebalance(): boolean {
-    if (this.lastExecutionTime === 0) {
-      return true;
-    }
     const cooldownMs = this.config.cooldownHours * 60 * 60 * 1000;
-    return Date.now() - this.lastExecutionTime >= cooldownMs;
+    const cooldownSatisfied =
+      this.lastExecutionTime === 0 ||
+      Date.now() - this.lastExecutionTime >= cooldownMs;
+    if (!cooldownSatisfied) {
+      return false;
+    }
+
+    // An optional cron expression restricts runs to matching wall-clock
+    // minutes, e.g. `*` (any minute) or `30` (minute 30 of every hour).
+    const cron = this.config.cronExpression;
+    const currentMinute = Math.floor(Date.now() / 60_000);
+    if (cron !== undefined && !matchesCronMinute(cron, currentMinute)) {
+      return false;
+    }
+
+    // Consume the current minute so a timer firing repeatedly within the same
+    // minute cannot open the slot twice.
+    if (this.lastConsumedMinute === currentMinute) {
+      return false;
+    }
+    this.lastConsumedMinute = currentMinute;
+    return true;
   }
 
   /** Send configured webhook notifications for a successful execution. */

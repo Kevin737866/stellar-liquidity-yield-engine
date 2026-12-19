@@ -39,6 +39,33 @@ export type ContractRole =
 export type ContractAddresses = Record<ContractRole, string>;
 
 /**
+ * Wallet providers the UI can sign with, and the permissions each one needs.
+ *
+ * This is documentation-as-code: the UI only ever signs through Freighter
+ * (see `src/lib/freighter.ts`), and this record makes that support matrix
+ * explicit so operators and contributors can check it without reading the
+ * wallet integration code.
+ */
+export type WalletPermission = 'read-public-key' | 'sign-transaction' | 'read-network';
+
+export interface WalletProviderSupport {
+  /** Human-readable provider name. */
+  name: string;
+  /** Whether the UI currently supports this provider. */
+  supported: boolean;
+  /** Permissions the provider must grant before the UI can operate. */
+  permissions: WalletPermission[];
+}
+
+export const SUPPORTED_WALLET_PROVIDERS: Record<string, WalletProviderSupport> = {
+  freighter: {
+    name: 'Freighter',
+    supported: true,
+    permissions: ['read-public-key', 'sign-transaction', 'read-network'],
+  },
+};
+
+/**
  * Public endpoints used when the matching environment variable is unset.
  * These are defaults, not hardcoding: every one is overridable below.
  */
@@ -155,6 +182,41 @@ export function getNetworkPassphrase(network: UiNetwork = getNetwork()): string 
     network === 'mainnet' ? 'NEXT_PUBLIC_MAINNET_NETWORK_PASSPHRASE' : 'NEXT_PUBLIC_TESTNET_NETWORK_PASSPHRASE'
   );
   return custom ?? PUBLIC_ENDPOINT_DEFAULTS[network].networkPassphrase;
+}
+
+/**
+ * Public transaction explorer bases used when the matching environment
+ * variable is unset. Override them in `ui/.env.local` for a custom explorer.
+ */
+const EXPLORER_TX_BASE_DEFAULTS: Record<UiNetwork, string> = {
+  testnet: 'https://stellar.expert/explorer/testnet',
+  mainnet: 'https://stellar.expert/explorer/public',
+};
+
+function readExplorerTxBaseUrl(network: UiNetwork): string {
+  const custom = readEnv(
+    network === 'mainnet' ? 'NEXT_PUBLIC_MAINNET_EXPLORER_URL' : 'NEXT_PUBLIC_TESTNET_EXPLORER_URL',
+  );
+  return (custom ?? EXPLORER_TX_BASE_DEFAULTS[network]).replace(/\/+$/, '');
+}
+
+const STELLAR_TX_HASH_PATTERN = /^[0-9a-fA-F]{64}$/;
+
+/** Validate a Stellar transaction hash (64 hex characters, no 0x prefix). */
+export function isValidTransactionHash(txHash: string | null | undefined): txHash is string {
+  return typeof txHash === 'string' && STELLAR_TX_HASH_PATTERN.test(txHash.trim());
+}
+
+/**
+ * Public explorer URL for a transaction hash, or null when the hash is missing
+ * or malformed. Returning null keeps callers from rendering a broken link.
+ */
+export function getExplorerTxUrl(
+  txHash: string | null | undefined,
+  network: UiNetwork = getNetwork(),
+): string | null {
+  if (!isValidTransactionHash(txHash)) return null;
+  return `${readExplorerTxBaseUrl(network)}/tx/${encodeURIComponent(txHash.trim())}`;
 }
 
 /**

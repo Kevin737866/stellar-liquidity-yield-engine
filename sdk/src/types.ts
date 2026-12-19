@@ -1,4 +1,5 @@
 import { Address, Transaction } from "stellar-sdk";
+import type { RpcHealthCheckOptions } from './utils/transaction';
 
 // Vault Types
 export interface VaultInfo {
@@ -69,6 +70,14 @@ export interface RebalanceProposal {
   expectedApyImprovement: number; // Basis points
   estimatedGasCost: bigint;
   timestamp: number;
+  /**
+   * Human-readable explanation of why this target vault was selected.
+   * Issue #277: set by the analyser when it builds the proposal so callers
+   * can surface the rationale in a UI without re-deriving it.
+   */
+  selectionReason?: string;
+  // Projected IL exposure of the strategy after the move, in basis points.
+  postRebalanceIlBps: number;
 }
 
 export interface RebalanceHistory {
@@ -79,6 +88,11 @@ export interface RebalanceHistory {
   apyBefore: number;
   apyAfter: number;
   success: boolean;
+  /**
+   * When success is false, the reason the proposal was rejected.
+   * Issue #275: recorded so operators can audit why a rebalance was skipped.
+   */
+  rejectionReason?: string;
 }
 
 export interface PoolApyRecord {
@@ -248,6 +262,11 @@ export interface ArbitrageOpportunity {
   netProfit: bigint; // In native token units
   apyDelta: number; // Difference in basis points
   recommended: boolean;
+  /**
+   * Human-readable explanation of why this vault was selected as the target.
+   * Issue #277.
+   */
+  selectionReason?: string;
 }
 
 export interface RebalanceResult {
@@ -256,14 +275,30 @@ export interface RebalanceResult {
   opportunity?: ArbitrageOpportunity;
   profit?: bigint;
   message: string;
+  /**
+   * When success is false, the reason the proposal was rejected or skipped.
+   * Issue #275: persisted alongside the execution record for auditability.
+   */
+  rejectionReason?: string;
 }
 
 // Transaction Types
 export interface TransactionOptions {
   gasLimit?: number;
   gasPrice?: number;
+  /** Transaction validity window in seconds (passed to `TransactionBuilder.setTimeout`). */
   timeout?: number;
   skipConfirmation?: boolean;
+  /**
+   * Opt in to checking the Soroban RPC endpoint before submitting. If the
+   * endpoint is unhealthy or does not respond before the timeout, submission
+   * is aborted. Omitting this option preserves the existing behavior.
+   */
+  rpcHealthCheck?: RpcHealthCheckOptions;
+  /** Maximum time in milliseconds to poll RPC for transaction confirmation. */
+  confirmationTimeoutMs?: number;
+  /** Delay in milliseconds between `getTransaction` confirmation polls. */
+  confirmationPollIntervalMs?: number;
 }
 
 // Vault Client Options
@@ -274,6 +309,10 @@ export interface VaultClientOptions {
    * Defaults to a freshly generated test account.
    */
   simulationSource?: string;
+  /** Default confirmation polling timeout in milliseconds for write calls (default: 30,000 ms). */
+  confirmationTimeoutMs?: number;
+  /** Default delay in milliseconds between confirmation polls (default: 1,000 ms). */
+  confirmationPollIntervalMs?: number;
 }
 
 export interface TransactionResult {
@@ -469,6 +508,10 @@ export interface HarvestEfficiencyMetrics {
  * Pause reason categories for vault and rebalance engine pause events.
  * These help monitors and dashboards understand why a system was paused.
  */
+/**
+ * Pause reason categories for vault and rebalance engine pause events.
+ * These help monitors and dashboards understand why a system was paused.
+ */
 export type PauseReason =
   | 'security' // Security concern detected (exploit, suspicious activity)
   | 'circuit_breaker' // Circuit breaker triggered (high volatility, large slippage)
@@ -494,7 +537,7 @@ export interface VaultEvent {
 }
 
 export interface RebalanceEvent {
-  type: "proposal" | "execution" | "failure";
+  type: "proposal" | "execution" | "failure" | "pause" | "unpause";
   strategy: number;
   fromPool?: Address;
   toPool?: Address;
