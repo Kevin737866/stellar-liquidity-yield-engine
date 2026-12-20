@@ -27,6 +27,14 @@ pub const MAX_HARVEST_FEE_BPS: u32 = 1_000;
 /// Maximum allowed withdrawal fee in basis points (5% = 500 bps).
 pub const MAX_WITHDRAWAL_FEE_BPS: u32 = 500;
 
+/// Maximum allowed deposit fee in basis points (5% = 500 bps).
+///
+/// The deposit fee is a front-end load taken from the deposit notional before
+/// shares are minted. Capping it at the same level as the withdrawal fee keeps
+/// the two entry/exit charges symmetric and prevents a configuration that would
+/// confiscate most of a deposit.
+pub const MAX_DEPOSIT_FEE_BPS: u32 = 500;
+
 /// Typed failures of the yield vault.
 ///
 /// Anticipated invalid inputs - a caller who is not the admin, a deposit below
@@ -90,6 +98,10 @@ pub enum VaultError {
     WithdrawalFeeTooHigh = 26,
     /// A harvest was attempted before the configured interval had elapsed.
     HarvestTooEarly = 27,
+    /// A configured deposit fee exceeds [`MAX_DEPOSIT_FEE_BPS`].
+    DepositFeeTooHigh = 28,
+    /// The requested operation class is paused.
+    OperationPaused = 29,
 }
 
 #[contracttype]
@@ -153,6 +165,7 @@ pub enum PendingAdminAction {
     MinWithdrawShares(i128),
     Treasury(Address),
     TimelockDelay(u64),
+    DepositFee(u32),
 }
 
 /// A queued change with the timestamp at which it becomes executable.
@@ -186,6 +199,19 @@ pub struct HarvestSnapshot {
     pub timestamp: u64,
     pub tvl: i128,
     pub apy: u32,
+}
+
+/// Operations that can be paused independently of one another.
+///
+/// The global `pause` flag still halts every operation; these flags narrow the
+/// blast radius of an emergency response (for example, pause withdrawals while
+/// deposits and harvests keep working).
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VaultOperation {
+    Deposit = 0,
+    Withdraw = 1,
+    Harvest = 2,
 }
 
 #[contract]
@@ -289,6 +315,13 @@ impl YieldVault {
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "paused"), &false);
+
+        // The deposit fee is a front-end load and starts disabled. It is an
+        // economic parameter, so later changes go through the timelock via
+        // `propose_set_deposit_fee`.
+        env.storage()
+            .instance()
+            .set(&Symbol::new(&env, "deposit_fee"), &0u32);
 
         // Time lock for economic-parameter changes, and the queue of changes
         // waiting out that delay.
@@ -416,7 +449,7 @@ impl YieldVault {
         amount_b: i128,
         min_shares: i128,
     ) -> i128 {
-        Self::require_not_paused(&env);
+        Self::require_operation_allowed(&env, VaultOperation::Deposit);
 
         // Reject sub-unit and zero deposits before any tokens move, so a dust
         // deposit can never be used to grief the vault or other depositors.
@@ -432,17 +465,27 @@ impl YieldVault {
         let vault_info = Self::get_vault_info(env.clone());
         let mut metrics = Self::get_metrics(env.clone());
 
+        // The deposit fee is taken off the transferred notional before shares
+        // are minted. Shares are priced on the net amount that actually enters
+        // the vault, so the fee cannot dilute existing holders, and it is routed
+        // to the treasury exactly like the harvest and withdrawal fees.
+        let deposit_fee = Self::get_deposit_fee(env.clone());
+        let fee_a = amount_a * deposit_fee as i128 / 10000;
+        let fee_b = amount_b * deposit_fee as i128 / 10000;
+        let net_a = amount_a - fee_a;
+        let net_b = amount_b - fee_b;
+
         // Calculate shares based on the combined value of both tokens before transferring tokens.
         let shares = if metrics.total_shares == 0 {
             // First deposit - 1:1 shares per unit of combined deposit value
-            amount_a + amount_b
+            net_a + net_b
         } else {
             // Proportional to the combined value of both tokens
             let total_value = metrics.total_amount_a + metrics.total_amount_b;
             if total_value <= 0 {
                 0
             } else {
-                (amount_a + amount_b) * metrics.total_shares / total_value
+                (net_a + net_b) * metrics.total_shares / total_value
             }
         };
 
@@ -461,19 +504,34 @@ impl YieldVault {
         token_a_client.transfer(&user, &env.current_contract_address(), &amount_a);
         token_b_client.transfer(&user, &env.current_contract_address(), &amount_b);
 
-        // Update user position
+        if fee_a > 0 || fee_b > 0 {
+            let treasury = Self::get_treasury(env.clone());
+            if fee_a > 0 {
+                token_a_client.transfer(&env.current_contract_address(), &treasury, &fee_a);
+            }
+            if fee_b > 0 {
+                token_b_client.transfer(&env.current_contract_address(), &treasury, &fee_b);
+            }
+            env.events().publish(
+                (Symbol::new(&env, "deposit_fee"),),
+                (user.clone(), fee_a, fee_b),
+            );
+        }
+
+        // Update user position. The cost basis is the net contribution, which is
+        // what the vault received and what the minted shares represent.
         let mut position = Self::get_user_position(env.clone(), user.clone());
         position.shares += shares;
-        position.deposited_amount_a += amount_a;
-        position.deposited_amount_b += amount_b;
+        position.deposited_amount_a += net_a;
+        position.deposited_amount_b += net_b;
         position.last_harvest = env.ledger().timestamp();
 
         env.storage().instance().set(&user, &position);
 
         // Update vault metrics and recompute TVL from the new balances.
         metrics.total_shares += shares;
-        metrics.total_amount_a += amount_a;
-        metrics.total_amount_b += amount_b;
+        metrics.total_amount_a += net_a;
+        metrics.total_amount_b += net_b;
         metrics.tvl = Self::value_in_usd(&env, metrics.total_amount_a, metrics.total_amount_b);
         env.storage()
             .instance()
@@ -495,21 +553,27 @@ impl YieldVault {
         min_amount_a: i128,
         min_amount_b: i128,
     ) -> (i128, i128) {
-        Self::require_not_paused(&env);
-
-        // Reject zero-share and sub-unit withdrawals before any arithmetic, which
-        // also removes the divide-by-zero path when no shares are outstanding.
-        let min_withdraw_shares = Self::get_min_withdraw_shares(env.clone());
-        require!(&env, shares > 0, VaultError::SharesMustBePositive);
-        require!(
-            &env,
-            shares >= min_withdraw_shares,
-            VaultError::WithdrawalBelowMinimum
-        );
+        Self::require_operation_allowed(&env, VaultOperation::Withdraw);
 
         let vault_info = Self::get_vault_info(env.clone());
         let mut metrics = Self::get_metrics(env.clone());
         let mut position = Self::get_user_position(env.clone(), user.clone());
+
+        // Reject zero-share and sub-unit withdrawals before any arithmetic, which
+        // also removes the divide-by-zero path when no shares are outstanding.
+        // The admin-configured floor stops dust exits, but a full exit is always
+        // allowed: otherwise a position smaller than the floor could never be
+        // closed and its tokens would be locked in the vault.
+        let min_withdraw_shares = Self::get_min_withdraw_shares(env.clone());
+        require!(&env, shares > 0, VaultError::SharesMustBePositive);
+        let is_full_exit = shares == position.shares;
+        if !is_full_exit {
+            require!(
+                &env,
+                shares >= min_withdraw_shares,
+                VaultError::WithdrawalBelowMinimum
+            );
+        }
 
         if position.shares < shares {
             panic_with_error!(&env, VaultError::InsufficientShares);
@@ -521,8 +585,10 @@ impl YieldVault {
             VaultError::NoSharesOutstanding
         );
 
-        // Calculate withdrawal amounts
-        let is_full_exit = shares == position.shares;
+        // Calculate withdrawal amounts. Like deposits, redemptions are
+        // denominated in token units rather than USD prices, so a partially
+        // configured price feed never blocks a withdrawal; it only affects the
+        // reported TVL (see `value_in_usd`).
         let mut withdraw_amount_a = shares * metrics.total_amount_a / metrics.total_shares;
         let mut withdraw_amount_b = shares * metrics.total_amount_b / metrics.total_shares;
 
@@ -647,7 +713,7 @@ impl YieldVault {
     /// too, so a user's pending-reward state is measured from the last harvest
     /// they participated in instead of a timestamp shared by the whole vault.
     pub fn harvest(env: Env, caller: Address) {
-        Self::require_not_paused(&env);
+        Self::require_operation_allowed(&env, VaultOperation::Harvest);
 
         let vault_info = Self::get_vault_info(env.clone());
         let mut metrics = Self::get_metrics(env.clone());
@@ -678,9 +744,12 @@ impl YieldVault {
 
             // Derive an annualized APY from this harvest's yield (net rewards vs the
             // vault's value before reinvestment) over the elapsed wall-clock time.
+            // APY is only meaningful when both legs are priced: with a partial
+            // price feed the missing leg would be valued at zero and understate
+            // the yield, so the previous APY is left untouched instead.
             let prev_value = metrics.tvl;
             let reward_value = Self::value_in_usd(&env, net_rewards_a, net_rewards_b);
-            if elapsed > 0 && prev_value > 0 && reward_value > 0 {
+            if Self::is_fully_priced(&env) && elapsed > 0 && prev_value > 0 && reward_value > 0 {
                 // yield_bp = reward_value / prev_value * seconds_per_year / elapsed * 10000
                 let apy_bp = reward_value as u128 * SECONDS_PER_YEAR * 10000u128
                     / (prev_value as u128 * elapsed as u128);
@@ -803,6 +872,35 @@ impl YieldVault {
             admin,
             PendingAdminAction::MinWithdrawShares(min_shares),
         )
+    }
+
+    /// Deposit fee currently charged on new deposits, in basis points.
+    ///
+    /// Zero means deposits are free; the fee starts disabled at initialization.
+    pub fn get_deposit_fee(env: Env) -> u32 {
+        env.storage()
+            .instance()
+            .get(&Symbol::new(&env, "deposit_fee"))
+            .unwrap_or(0u32)
+    }
+
+    /// Queue a change to the deposit fee in basis points (admin only).
+    ///
+    /// The fee is charged on the deposit notional and routed to the treasury, so
+    /// it follows the same accounting as the harvest and withdrawal fees. It is
+    /// an economic parameter and therefore subject to the timelock. The cap
+    /// keeps a deposit from being confiscated: see [`MAX_DEPOSIT_FEE_BPS`].
+    ///
+    /// Returns the id of the queued action.
+    pub fn propose_set_deposit_fee(env: Env, admin: Address, deposit_fee: u32) -> u64 {
+        Self::require_admin(&env, admin.clone());
+        require!(
+            &env,
+            deposit_fee <= MAX_DEPOSIT_FEE_BPS,
+            VaultError::DepositFeeTooHigh
+        );
+
+        Self::enqueue(env, admin, PendingAdminAction::DepositFee(deposit_fee))
     }
 
     /// Current withdrawal pacing limits (all zero when pacing is disabled).
@@ -1134,7 +1232,8 @@ impl YieldVault {
             .get(&Symbol::new(env, "harvest_snapshot"))
     }
 
-    /// Configured USD price of token_a, defaulting to 0 when unset
+    /// Configured USD price of token_a. Zero means "not configured"; see
+    /// `value_in_usd` for how a missing leg is valued.
     fn get_price_a(env: &Env) -> i128 {
         env.storage()
             .instance()
@@ -1142,7 +1241,8 @@ impl YieldVault {
             .unwrap_or(0i128)
     }
 
-    /// Configured USD price of token_b, defaulting to 0 when unset
+    /// Configured USD price of token_b. Zero means "not configured"; see
+    /// `value_in_usd` for how a missing leg is valued.
     fn get_price_b(env: &Env) -> i128 {
         env.storage()
             .instance()
@@ -1150,7 +1250,28 @@ impl YieldVault {
             .unwrap_or(0i128)
     }
 
-    /// Combined USD value of a token_a/token_b position at the configured prices
+    /// Whether a price is configured for each leg as `(has_price_a, has_price_b)`.
+    ///
+    /// Pricing is optional because a vault can be deployed before an oracle feed
+    /// is available. Operators can use this to detect a partial configuration
+    /// instead of inferring it from a zero TVL.
+    pub fn get_pricing_status(env: Env) -> (bool, bool) {
+        (Self::get_price_a(&env) > 0, Self::get_price_b(&env) > 0)
+    }
+
+    /// Whether both legs have a configured price
+    fn is_fully_priced(env: &Env) -> bool {
+        Self::get_price_a(env) > 0 && Self::get_price_b(env) > 0
+    }
+
+    /// Combined USD value of a token_a/token_b position at the configured prices.
+    ///
+    /// Partial pricing is deliberate: a leg with no configured price contributes
+    /// zero instead of reverting, so the vault stays usable while price
+    /// configuration is incomplete. Deposits and withdrawals never use this
+    /// function for share math - shares are token-denominated - so a missing
+    /// price cannot block a user's funds. It only makes `tvl`, and the APY that
+    /// `harvest` derives from it, conservative until both prices are set.
     fn value_in_usd(env: &Env, amount_a: i128, amount_b: i128) -> i128 {
         amount_a * Self::get_price_a(env) + amount_b * Self::get_price_b(env)
     }
@@ -1390,6 +1511,14 @@ impl YieldVault {
                 env.events()
                     .publish((Symbol::new(env, "timelock_delay_updated"),), (delay,));
             }
+            PendingAdminAction::DepositFee(deposit_fee) => {
+                env.storage()
+                    .instance()
+                    .set(&Symbol::new(env, "deposit_fee"), &deposit_fee);
+
+                env.events()
+                    .publish((Symbol::new(env, "deposit_fee_updated"),), (deposit_fee,));
+            }
         }
     }
 
@@ -1403,18 +1532,58 @@ impl YieldVault {
             .unwrap_or_else(|| env.panic_with_error(VaultError::NotInitialized))
     }
 
-    /// Check if vault is paused
-    fn is_paused(env: Env) -> bool {
+    /// Check if the whole vault is paused
+    pub fn is_paused(env: Env) -> bool {
         env.storage()
             .instance()
             .get(&Symbol::new(&env, "paused"))
             .unwrap_or(false)
     }
 
-    /// Require vault not paused
-    fn require_not_paused(env: &Env) {
+    /// Storage key for a single operation's pause flag
+    fn operation_pause_key(env: &Env, operation: VaultOperation) -> Symbol {
+        match operation {
+            VaultOperation::Deposit => Symbol::new(env, "paused_deposit"),
+            VaultOperation::Withdraw => Symbol::new(env, "paused_withdraw"),
+            VaultOperation::Harvest => Symbol::new(env, "paused_harvest"),
+        }
+    }
+
+    /// Whether a single operation class is paused. The global pause flag is not
+    /// consulted here; use `is_paused` for that.
+    pub fn is_operation_paused(env: Env, operation: VaultOperation) -> bool {
+        env.storage()
+            .instance()
+            .get(&Self::operation_pause_key(&env, operation))
+            .unwrap_or(false)
+    }
+
+    /// Pause or unpause a single operation class (admin only).
+    ///
+    /// This narrows an emergency response: for example, withdrawals can be
+    /// halted while deposits and harvests continue. `pause` still overrides every
+    /// operation, so a global emergency stop remains available.
+    pub fn set_operation_paused(env: Env, admin: Address, operation: VaultOperation, paused: bool) {
+        Self::require_admin(&env, admin.clone());
+
+        env.storage()
+            .instance()
+            .set(&Self::operation_pause_key(&env, operation), &paused);
+
+        env.events().publish(
+            (Symbol::new(&env, "operation_pause_updated"),),
+            (admin, operation, paused),
+        );
+    }
+
+    /// Require that an operation is currently allowed. The global pause flag
+    /// applies to every operation; the per-operation flag applies to one class.
+    fn require_operation_allowed(env: &Env, operation: VaultOperation) {
         if Self::is_paused(env.clone()) {
             env.panic_with_error(VaultError::Paused);
+        }
+        if Self::is_operation_paused(env.clone(), operation) {
+            env.panic_with_error(VaultError::OperationPaused);
         }
     }
 
@@ -2605,6 +2774,583 @@ mod tests {
         assert_eq!(vault.get_metrics().apy, 2_500);
     }
 
+    // ============ DEPOSIT FEE TESTS (Issue #225) ============
+
+    fn enable_deposit_fee(env: &Env, vault: &YieldVaultClient<'_>, admin: &Address, fee: u32) {
+        let action = vault.propose_set_deposit_fee(admin, &fee);
+        env.ledger().set_timestamp(DEFAULT_TIMELOCK_DELAY + 1);
+        vault.execute_pending_action(admin, &action);
+        assert_eq!(vault.get_deposit_fee(), fee);
+    }
+
+    #[test]
+    fn test_deposit_fee_defaults_to_zero() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (
+            vault,
+            token_a_client,
+            token_b_client,
+            token_a_admin,
+            token_b_admin,
+            user,
+            _,
+            treasury,
+        ) = setup(&env, 0, 0, 0);
+
+        assert_eq!(vault.get_deposit_fee(), 0);
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            1000,
+            1000,
+        );
+        let shares = vault.deposit(&user, &1000, &1000, &0);
+
+        assert_eq!(
+            shares, 2000,
+            "a zero deposit fee must not change share math"
+        );
+        assert_eq!(token_a_client.balance(&treasury), 0);
+        assert_eq!(token_b_client.balance(&treasury), 0);
+    }
+
+    #[test]
+    fn test_deposit_fee_is_charged_and_routed_to_treasury() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (
+            vault,
+            token_a_client,
+            token_b_client,
+            token_a_admin,
+            token_b_admin,
+            user,
+            admin,
+            treasury,
+        ) = setup(&env, 0, 0, 0);
+
+        enable_deposit_fee(&env, &vault, &admin, 100);
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            1000,
+            1000,
+        );
+        let shares = vault.deposit(&user, &1000, &1000, &0);
+
+        // 1% of each leg is taken before shares are priced: 990 + 990.
+        assert_eq!(shares, 1980);
+        assert_eq!(token_a_client.balance(&treasury), 10);
+        assert_eq!(token_b_client.balance(&treasury), 10);
+
+        let metrics = vault.get_metrics();
+        assert_eq!(metrics.total_shares, 1980);
+        assert_eq!(metrics.total_amount_a, 990);
+        assert_eq!(metrics.total_amount_b, 990);
+
+        // The cost basis is the net contribution, not the gross transfer.
+        let position = vault.get_user_position(&user);
+        assert_eq!(position.deposited_amount_a, 990);
+        assert_eq!(position.deposited_amount_b, 990);
+    }
+
+    #[test]
+    fn test_deposit_fee_accounting_on_subsequent_deposit() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (
+            vault,
+            token_a_client,
+            token_b_client,
+            token_a_admin,
+            token_b_admin,
+            user,
+            admin,
+            treasury,
+        ) = setup(&env, 0, 0, 0);
+
+        enable_deposit_fee(&env, &vault, &admin, 100);
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            1000,
+            1000,
+        );
+        let first_shares = vault.deposit(&user, &1000, &1000, &0);
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            500,
+            500,
+        );
+        let second_shares = vault.deposit(&user, &500, &500, &0);
+
+        assert_eq!(first_shares, 1980);
+        assert_eq!(second_shares, 990);
+        assert_eq!(token_a_client.balance(&treasury), 15);
+        assert_eq!(token_b_client.balance(&treasury), 15);
+
+        let metrics = vault.get_metrics();
+        assert_eq!(metrics.total_shares, 2970);
+        assert_eq!(metrics.total_amount_a, 1485);
+        assert_eq!(metrics.total_amount_b, 1485);
+    }
+
+    #[test]
+    fn test_set_deposit_fee_requires_admin_and_respects_the_cap() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, _, _, _, _, _, admin, _) = setup(&env, 0, 0, 0);
+        let stranger = Address::generate(&env);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vault.propose_set_deposit_fee(&stranger, &100);
+        }));
+        assert!(result.is_err(), "deposit fee rotation must be admin only");
+        assert_eq!(vault.get_deposit_fee(), 0);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vault.propose_set_deposit_fee(&admin, &(MAX_DEPOSIT_FEE_BPS + 1));
+        }));
+        assert!(
+            result.is_err(),
+            "a deposit fee above the cap must be rejected"
+        );
+        assert_eq!(vault.get_deposit_fee(), 0);
+
+        // The change is economic, so it only applies after the timelock.
+        let action = vault.propose_set_deposit_fee(&admin, &MAX_DEPOSIT_FEE_BPS);
+        let early = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vault.execute_pending_action(&admin, &action);
+        }));
+        assert!(early.is_err(), "the deposit fee change must be timelocked");
+        assert_eq!(vault.get_deposit_fee(), 0);
+
+        env.ledger().set_timestamp(DEFAULT_TIMELOCK_DELAY + 1);
+        vault.execute_pending_action(&admin, &action);
+        assert_eq!(vault.get_deposit_fee(), MAX_DEPOSIT_FEE_BPS);
+    }
+
+    // ============ MINIMUM WITHDRAW SHARES TESTS (Issue #223) ============
+
+    fn set_min_withdraw_shares(
+        env: &Env,
+        vault: &YieldVaultClient<'_>,
+        admin: &Address,
+        min_shares: i128,
+    ) {
+        let action = vault.propose_set_min_withdraw_shares(admin, &min_shares);
+        env.ledger().set_timestamp(DEFAULT_TIMELOCK_DELAY + 1);
+        vault.execute_pending_action(admin, &action);
+        assert_eq!(vault.get_min_withdraw_shares(), min_shares);
+    }
+
+    #[test]
+    fn test_min_withdraw_shares_floor_at_zero_and_one() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, token_a_client, token_b_client, token_a_admin, token_b_admin, user, admin, _) =
+            setup(&env, 0, 0, 0);
+
+        assert_eq!(vault.get_min_withdraw_shares(), DEFAULT_MIN_WITHDRAW_SHARES);
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            100,
+            100,
+        );
+        vault.deposit(&user, &100, &100, &0);
+        // Harvest first so one share redeems a non-zero amount.
+        vault.harvest(&user);
+
+        // Zero shares are always rejected, regardless of the floor.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vault.withdraw(&user, &0, &0, &0);
+        }));
+        assert!(result.is_err(), "zero-share withdrawal must be rejected");
+
+        // The default floor of one share allows a single-share exit.
+        let (amount_a, amount_b) = vault.withdraw(&user, &1, &0, &0);
+        assert!(amount_a > 0 || amount_b > 0);
+
+        // A zero floor would defeat the purpose, so it cannot be configured.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vault.propose_set_min_withdraw_shares(&admin, &0);
+        }));
+        assert!(result.is_err(), "a zero minimum must be rejected");
+        assert_eq!(vault.get_min_withdraw_shares(), DEFAULT_MIN_WITHDRAW_SHARES);
+    }
+
+    #[test]
+    fn test_higher_min_withdraw_shares_rejects_dust() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, token_a_client, token_b_client, token_a_admin, token_b_admin, user, admin, _) =
+            setup(&env, 0, 0, 0);
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            1000,
+            1000,
+        );
+        vault.deposit(&user, &1000, &1000, &0);
+
+        set_min_withdraw_shares(&env, &vault, &admin, 100);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vault.withdraw(&user, &99, &0, &0);
+        }));
+        assert!(
+            result.is_err(),
+            "a partial exit below the floor must be rejected"
+        );
+
+        let (amount_a, amount_b) = vault.withdraw(&user, &100, &0, &0);
+        assert_eq!(amount_a, 50);
+        assert_eq!(amount_b, 50);
+    }
+
+    #[test]
+    fn test_full_exit_below_configured_floor_is_allowed() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, token_a_client, token_b_client, token_a_admin, token_b_admin, user, admin, _) =
+            setup(&env, 0, 0, 0);
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            10,
+            10,
+        );
+        let shares = vault.deposit(&user, &10, &10, &0);
+        assert_eq!(shares, 20);
+
+        set_min_withdraw_shares(&env, &vault, &admin, 1000);
+
+        // A floor must never lock a smaller position in the vault.
+        let (amount_a, amount_b) = vault.withdraw(&user, &shares, &0, &0);
+        assert_eq!(amount_a, 10);
+        assert_eq!(amount_b, 10);
+        assert_eq!(vault.get_user_position(&user).shares, 0);
+    }
+
+    #[test]
+    fn test_set_min_withdraw_shares_requires_admin() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, _, _, _, _, _, _, _) = setup(&env, 0, 0, 0);
+        let stranger = Address::generate(&env);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vault.propose_set_min_withdraw_shares(&stranger, &10);
+        }));
+        assert!(result.is_err(), "the withdrawal floor must be admin only");
+        assert_eq!(vault.get_min_withdraw_shares(), DEFAULT_MIN_WITHDRAW_SHARES);
+    }
+
+    // ============ SELECTIVE PAUSE TESTS (Issue #224) ============
+
+    #[test]
+    fn test_pausing_deposits_keeps_withdrawals_and_harvests_available() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, token_a_client, token_b_client, token_a_admin, token_b_admin, user, admin, _) =
+            setup(&env, 0, 0, 0);
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            1000,
+            1000,
+        );
+        vault.deposit(&user, &1000, &1000, &0);
+
+        vault.set_operation_paused(&admin, &VaultOperation::Deposit, &true);
+        assert!(vault.is_operation_paused(&VaultOperation::Deposit));
+        assert!(!vault.is_operation_paused(&VaultOperation::Withdraw));
+        assert!(!vault.is_operation_paused(&VaultOperation::Harvest));
+        assert!(!vault.is_paused());
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vault.deposit(&user, &100, &100, &0);
+        }));
+        assert!(result.is_err(), "paused deposits must be rejected");
+
+        let (amount_a, amount_b) = vault.withdraw(&user, &100, &0, &0);
+        assert!(amount_a > 0 && amount_b > 0);
+        vault.harvest(&user);
+    }
+
+    #[test]
+    fn test_pausing_withdrawals_keeps_deposits_available() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, token_a_client, token_b_client, token_a_admin, token_b_admin, user, admin, _) =
+            setup(&env, 0, 0, 0);
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            1000,
+            1000,
+        );
+        vault.deposit(&user, &1000, &1000, &0);
+
+        vault.set_operation_paused(&admin, &VaultOperation::Withdraw, &true);
+        assert!(vault.is_operation_paused(&VaultOperation::Withdraw));
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vault.withdraw(&user, &100, &0, &0);
+        }));
+        assert!(result.is_err(), "paused withdrawals must be rejected");
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            100,
+            100,
+        );
+        let shares = vault.deposit(&user, &100, &100, &0);
+        assert!(
+            shares > 0,
+            "deposits must keep working while withdrawals are paused"
+        );
+    }
+
+    #[test]
+    fn test_pausing_harvests_keeps_user_operations_available() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, token_a_client, token_b_client, token_a_admin, token_b_admin, user, admin, _) =
+            setup(&env, 0, 0, 0);
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            1000,
+            1000,
+        );
+        vault.deposit(&user, &1000, &1000, &0);
+
+        vault.set_operation_paused(&admin, &VaultOperation::Harvest, &true);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vault.harvest(&user);
+        }));
+        assert!(result.is_err(), "paused harvests must be rejected");
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            100,
+            100,
+        );
+        let shares = vault.deposit(&user, &100, &100, &0);
+        assert!(shares > 0);
+        let (amount_a, amount_b) = vault.withdraw(&user, &100, &0, &0);
+        assert!(amount_a > 0 && amount_b > 0);
+    }
+
+    #[test]
+    fn test_global_pause_overrides_selective_pause_state() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, token_a_client, token_b_client, token_a_admin, token_b_admin, user, admin, _) =
+            setup(&env, 0, 0, 0);
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            1000,
+            1000,
+        );
+        vault.deposit(&user, &1000, &1000, &0);
+
+        vault.set_operation_paused(&admin, &VaultOperation::Deposit, &true);
+        vault.pause(&admin);
+        // Clearing the per-operation flag must not bypass the global pause.
+        vault.set_operation_paused(&admin, &VaultOperation::Deposit, &false);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vault.deposit(&user, &100, &100, &0);
+        }));
+        assert!(
+            result.is_err(),
+            "global pause must override the operation flag"
+        );
+
+        vault.unpause(&admin);
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            100,
+            100,
+        );
+        let shares = vault.deposit(&user, &100, &100, &0);
+        assert!(shares > 0);
+    }
+
+    #[test]
+    fn test_set_operation_paused_requires_admin() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, _, _, _, _, _, _, _) = setup(&env, 0, 0, 0);
+        let stranger = Address::generate(&env);
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vault.set_operation_paused(&stranger, &VaultOperation::Deposit, &true);
+        }));
+        assert!(result.is_err(), "operation pause must be admin only");
+        assert!(!vault.is_operation_paused(&VaultOperation::Deposit));
+    }
+
+    // ============ PARTIAL PRICE CONFIGURATION TESTS (Issue #222) ============
+
+    #[test]
+    fn test_partial_pricing_values_only_the_configured_leg() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, token_a_client, token_b_client, token_a_admin, token_b_admin, user, admin, _) =
+            setup(&env, 0, 0, 0);
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            100,
+            100,
+        );
+        vault.deposit(&user, &100, &100, &0);
+
+        vault.set_prices(&admin, &2, &0);
+
+        assert_eq!(vault.get_pricing_status(), (true, false));
+        // Only token A is priced: 100 A at 2, and the unpriced B leg is valued at 0.
+        assert_eq!(vault.get_tvl(), 200);
+
+        // Pricing the missing leg completes the valuation immediately.
+        vault.set_prices(&admin, &2, &3);
+        assert_eq!(vault.get_pricing_status(), (true, true));
+        assert_eq!(vault.get_tvl(), 500);
+    }
+
+    #[test]
+    fn test_deposit_and_withdraw_with_one_missing_price() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, token_a_client, token_b_client, token_a_admin, token_b_admin, user, admin, _) =
+            setup(&env, 0, 0, 0);
+
+        // Token B has no configured price for the whole round trip.
+        vault.set_prices(&admin, &1, &0);
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            100,
+            100,
+        );
+        let shares = vault.deposit(&user, &100, &100, &0);
+        assert_eq!(
+            shares, 200,
+            "share math is token-denominated, not price-dependent"
+        );
+        assert_eq!(vault.get_tvl(), 100);
+
+        let (amount_a, amount_b) = vault.withdraw(&user, &200, &0, &0);
+        assert_eq!(amount_a, 100);
+        assert_eq!(amount_b, 100);
+    }
+
+    #[test]
+    fn test_harvest_skips_apy_when_pricing_is_incomplete() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, token_a_client, token_b_client, token_a_admin, token_b_admin, user, admin, _) =
+            setup(&env, 0, 0, 0);
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            1000,
+            1000,
+        );
+        vault.deposit(&user, &1000, &1000, &0);
+
+        vault.set_prices(&admin, &1, &0);
+        env.ledger().set_timestamp(86_400);
+        vault.harvest(&user);
+        assert_eq!(
+            vault.get_apy(),
+            0,
+            "APY must stay unset while a leg is unpriced"
+        );
+
+        // Once both legs are priced, the next harvest can derive an APY.
+        vault.set_prices(&admin, &1, &1);
+        env.ledger().set_timestamp(2 * 86_400);
+        vault.harvest(&user);
+        assert!(vault.get_apy() > 0);
+    }
+
     // ─── Insurance Integration ────────────────────────────────────────────────
     //
     // These helpers were written as if they lived inside the contract's
@@ -2631,7 +3377,7 @@ mod tests {
             _insurance_contract: Address,
             reserve_token: Address,
         ) -> (i128, u64) {
-            Self::require_not_paused(&env);
+            Self::require_operation_allowed(&env, VaultOperation::Deposit);
 
             // Step 1: Standard deposit
             let shares = Self::deposit(env.clone(), user.clone(), amount_a, amount_b, min_shares);
