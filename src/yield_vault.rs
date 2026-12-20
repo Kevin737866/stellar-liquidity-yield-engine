@@ -90,6 +90,10 @@ pub enum VaultError {
     WithdrawalFeeTooHigh = 26,
     /// A harvest was attempted before the configured interval had elapsed.
     HarvestTooEarly = 27,
+    /// A deposit leg exceeds the configured per-leg maximum.
+    AmountAboveMaximum = 28,
+    /// A configured maximum deposit amount is negative.
+    NegativeMaximumDeposit = 29,
 }
 
 #[contracttype]
@@ -112,6 +116,43 @@ pub struct UserPosition {
     pub last_harvest: u64,
     pub deposited_amount_a: i128,
     pub deposited_amount_b: i128,
+}
+
+/// How the cost basis of the shares being redeemed is derived when the
+/// performance fee (`fee_rate`) is charged on a realized gain.
+///
+/// The vault applies one method to every user. Both methods are computed from
+/// data the vault already stores, so switching the method never requires a
+/// migration:
+/// - `AverageCost` prices shares from the position's running deposit totals
+///   (`UserPosition::deposited_amount_a/b`), which every vault has recorded
+///   since the first release.
+/// - `Fifo` prices shares from the per-user deposit lots
+///   (`DepositLot`), which this build records on every deposit. A position
+///   created before lots were recorded falls back to `AverageCost` for the
+///   shares the lots do not cover.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CostBasisMethod {
+    /// Prorate the user's remaining deposits across the redeemed shares. This
+    /// is the historical behaviour and the default.
+    AverageCost = 0,
+    /// Redeem the oldest deposit lots first, at their original cost.
+    Fifo = 1,
+}
+
+/// One deposit's contribution to a user's cost basis.
+///
+/// Lots are recorded on every deposit, whatever the active cost-basis method,
+/// so switching methods applies to existing positions. At most
+/// [`MAX_COST_BASIS_LOTS`] lots are kept per user; older lots are merged into
+/// their weighted average when the cap is reached.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DepositLot {
+    pub shares: i128,
+    pub amount_a: i128,
+    pub amount_b: i128,
 }
 
 /// Pacing limits applied to withdrawals, expressed in basis points of the
@@ -150,9 +191,11 @@ pub struct WithdrawWindow {
 pub enum PendingAdminAction {
     Prices(i128, i128),
     MinDepositAmounts(i128, i128),
+    MaxDepositAmounts(i128, i128),
     MinWithdrawShares(i128),
     Treasury(Address),
     TimelockDelay(u64),
+    CostBasis(CostBasisMethod),
 }
 
 /// A queued change with the timestamp at which it becomes executable.
@@ -198,6 +241,20 @@ const SECONDS_PER_YEAR: u128 = 31_536_000;
 /// operation. The combined deposit must still be positive, and an admin can
 /// raise either leg through the timelocked `propose_set_min_deposit_amounts`.
 pub const DEFAULT_MIN_DEPOSIT: i128 = 0;
+
+/// Default maximum deposit per leg: 0, meaning "no cap". This preserves the
+/// historical behaviour; an admin can set a per-leg ceiling through the
+/// timelocked `propose_set_max_deposit_amounts`.
+pub const DEFAULT_MAX_DEPOSIT: i128 = 0;
+
+/// Most deposit lots kept per user for FIFO cost basis.
+///
+/// A lot costs one storage slot inside the per-user vector, and a user can
+/// deposit an unbounded number of times, so the list is capped: when it is
+/// full the two oldest lots are merged into their weighted average. FIFO then
+/// stays exact for every lot except the merged pair, and per-user storage stays
+/// bounded.
+pub const MAX_COST_BASIS_LOTS: u32 = 8;
 
 /// Smallest accepted withdrawal, in shares, when the admin has not configured a
 /// minimum: one share.
@@ -398,6 +455,15 @@ impl YieldVault {
     ///   crediting zero shares and absorbing the user's tokens as an uncredited donation,
     ///   an explicit pre-transfer guard rejects the transaction before any tokens move
     ///   with the panic message: `"deposit too small: mints zero shares"`.
+    /// - **Truncation Direction**:
+    ///   Minting always rounds down, so the depositor can never receive more shares
+    ///   than their deposit is worth at the current share price. The value lost to
+    ///   truncation (less than one share's worth) stays in the vault and accrues to
+    ///   existing holders. Combined with the downward rounding on redemption, this
+    ///   means a deposit/withdraw cycle can only ever move value *towards* the vault,
+    ///   never away from it: repeated cycles cannot mint shares or value out of
+    ///   nothing. See [`Self::shares_for_deposit`] for the formula and
+    ///   `tests/vault_rounding_policy_tests.rs` for the bounded-drift proof.
     /// - **Slippage Protection**:
     ///   The depositor can specify `min_shares`. If `shares < min_shares`, the transaction
     ///   aborts with panic `"insufficient shares received"`.
@@ -406,6 +472,8 @@ impl YieldVault {
     /// - If the vault is paused (`"contract is paused"`).
     /// - If `amount_a` is below the configured minimum deposit (`"amount_a below minimum deposit"`).
     /// - If `amount_b` is below the configured minimum deposit (`"amount_b below minimum deposit"`).
+    /// - If `amount_a` or `amount_b` exceeds the configured per-leg maximum
+    ///   (`VaultError::AmountAboveMaximum`).
     /// - If the combined deposit amount is not positive (`"deposit must be positive"`).
     /// - If the deposit would mint zero shares (`"deposit too small: mints zero shares"`).
     /// - If the minted shares are less than `min_shares` (`"insufficient shares received"`).
@@ -423,6 +491,17 @@ impl YieldVault {
         let (min_a, min_b) = Self::get_min_deposit_amounts(env.clone());
         require!(&env, amount_a >= min_a, VaultError::AmountBelowMinimum);
         require!(&env, amount_b >= min_b, VaultError::AmountBelowMinimum);
+
+        // Concentration control: a configured ceiling caps each leg. Zero means
+        // "no cap", so vaults that never configure one keep the old behaviour.
+        let (max_a, max_b) = Self::get_max_deposit_amounts(env.clone());
+        if max_a != 0 && amount_a > max_a {
+            panic_with_error!(&env, VaultError::AmountAboveMaximum);
+        }
+        if max_b != 0 && amount_b > max_b {
+            panic_with_error!(&env, VaultError::AmountAboveMaximum);
+        }
+
         require!(
             &env,
             amount_a + amount_b > 0,
@@ -433,18 +512,11 @@ impl YieldVault {
         let mut metrics = Self::get_metrics(env.clone());
 
         // Calculate shares based on the combined value of both tokens before transferring tokens.
-        let shares = if metrics.total_shares == 0 {
-            // First deposit - 1:1 shares per unit of combined deposit value
-            amount_a + amount_b
-        } else {
-            // Proportional to the combined value of both tokens
-            let total_value = metrics.total_amount_a + metrics.total_amount_b;
-            if total_value <= 0 {
-                0
-            } else {
-                (amount_a + amount_b) * metrics.total_shares / total_value
-            }
-        };
+        let shares = Self::shares_for_deposit(
+            amount_a + amount_b,
+            metrics.total_shares,
+            metrics.total_amount_a + metrics.total_amount_b,
+        );
 
         // A deposit that rounds down to nothing would be a pure donation, so it
         // is rejected instead of silently credited to existing holders.
@@ -469,6 +541,10 @@ impl YieldVault {
         position.last_harvest = env.ledger().timestamp();
 
         env.storage().instance().set(&user, &position);
+
+        // Record the lot FIFO pricing needs, whatever the active method, so the
+        // method can be switched later without a migration.
+        Self::record_deposit_lot(&env, &user, shares, amount_a, amount_b);
 
         // Update vault metrics and recompute TVL from the new balances.
         metrics.total_shares += shares;
@@ -523,8 +599,12 @@ impl YieldVault {
 
         // Calculate withdrawal amounts
         let is_full_exit = shares == position.shares;
-        let mut withdraw_amount_a = shares * metrics.total_amount_a / metrics.total_shares;
-        let mut withdraw_amount_b = shares * metrics.total_amount_b / metrics.total_shares;
+        let (mut withdraw_amount_a, mut withdraw_amount_b) = Self::amounts_for_withdraw(
+            shares,
+            metrics.total_shares,
+            metrics.total_amount_a,
+            metrics.total_amount_b,
+        );
 
         if is_full_exit {
             // Sweep a dust remainder into the exit so a rounding leftover can
@@ -553,8 +633,12 @@ impl YieldVault {
 
         // Apply performance fee (fee_rate) on the realized gain, split
         // proportionally between the two tokens
+        let cost_basis_method = Self::get_cost_basis_method(env.clone());
         let perf_fee = Self::calculate_performance_fee(
+            &env,
             &vault_info,
+            &cost_basis_method,
+            &user,
             &position,
             withdraw_amount_a,
             withdraw_amount_b,
@@ -590,6 +674,11 @@ impl YieldVault {
         position.deposited_amount_b -= withdraw_amount_b;
         position.last_harvest = env.ledger().timestamp();
         env.storage().instance().set(&user, &position);
+
+        // Retire the redeemed lots so the FIFO bookkeeping keeps tracking the
+        // position (and so a later switch to `CostBasisMethod::Fifo` prices only
+        // the shares that are still held).
+        Self::consume_deposit_lots(&env, &user, shares);
 
         // Update vault metrics and recompute TVL from the remaining balances.
         metrics.total_shares -= shares;
@@ -782,6 +871,77 @@ impl YieldVault {
         )
     }
 
+    /// Maximum accepted deposit amounts as `(max_amount_a, max_amount_b)`.
+    ///
+    /// Zero means "no cap" on that leg, which is the default. The cap is a
+    /// concentration control: a deposit above it is rejected with
+    /// [`VaultError::AmountAboveMaximum`] before any tokens move.
+    pub fn get_max_deposit_amounts(env: Env) -> (i128, i128) {
+        (
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, "max_deposit_a"))
+                .unwrap_or(DEFAULT_MAX_DEPOSIT),
+            env.storage()
+                .instance()
+                .get(&Symbol::new(&env, "max_deposit_b"))
+                .unwrap_or(DEFAULT_MAX_DEPOSIT),
+        )
+    }
+
+    /// Queue a change to the maximum accepted deposit per leg (admin only).
+    ///
+    /// Like every other economic parameter the change waits out the timelock,
+    /// so depositors can see a limit before it binds. A value of 0 removes the
+    /// cap on that leg; a cap below the configured minimum blocks deposits on
+    /// that leg entirely, which is the admin's explicit choice.
+    ///
+    /// Returns the id of the queued action.
+    pub fn propose_set_max_deposit_amounts(
+        env: Env,
+        admin: Address,
+        max_a: i128,
+        max_b: i128,
+    ) -> u64 {
+        Self::require_admin(&env, admin.clone());
+        if max_a < 0 || max_b < 0 {
+            panic_with_error!(&env, VaultError::NegativeMaximumDeposit);
+        }
+
+        Self::enqueue(
+            env,
+            admin,
+            PendingAdminAction::MaxDepositAmounts(max_a, max_b),
+        )
+    }
+
+    /// Cost-basis method the performance fee uses for withdrawals.
+    ///
+    /// Defaults to [`CostBasisMethod::AverageCost`], which is the historical
+    /// behaviour, so a vault that never configures a method is unaffected.
+    pub fn get_cost_basis_method(env: Env) -> CostBasisMethod {
+        env.storage()
+            .instance()
+            .get(&Symbol::new(&env, "cost_basis_method"))
+            .unwrap_or(CostBasisMethod::AverageCost)
+    }
+
+    /// Queue a change to the cost-basis method used for the performance fee
+    /// (admin only).
+    ///
+    /// The method decides how much of a redemption is treated as realized gain,
+    /// so it is an economic parameter: the change waits out the timelock and
+    /// then applies to every withdrawal made after it executes. Existing
+    /// positions need no migration, because deposit lots are recorded for every
+    /// deposit whatever the active method (see [`DepositLot`]).
+    ///
+    /// Returns the id of the queued action.
+    pub fn propose_set_cost_basis_method(env: Env, admin: Address, method: CostBasisMethod) -> u64 {
+        Self::require_admin(&env, admin.clone());
+
+        Self::enqueue(env, admin, PendingAdminAction::CostBasis(method))
+    }
+
     /// Smallest accepted withdrawal, in shares
     pub fn get_min_withdraw_shares(env: Env) -> i128 {
         env.storage()
@@ -930,6 +1090,17 @@ impl YieldVault {
     /// and the configured token prices so it can never get stuck at 0 once
     /// prices are provided. APY is derived from the last stored harvest snapshot
     /// when no new harvest has run yet.
+    ///
+    /// # Cold start
+    ///
+    /// Before `initialize` has run there is no stored state at all, and before
+    /// the first deposit the vault has nothing backing any share. Both cases
+    /// return a fully zeroed [`VaultMetrics`] (`total_shares == 0`,
+    /// `total_amount_a/b == 0`, `apy == 0`, `tvl == 0`, `last_harvest == 0`)
+    /// instead of panicking, so read-only clients can poll a freshly deployed
+    /// vault and render an empty state. Use [`Self::is_initialized`] to tell the
+    /// two apart, and [`Self::get_vault_info`] when the configuration itself is
+    /// required.
     pub fn get_metrics(env: Env) -> VaultMetrics {
         let mut metrics = Self::stored_metrics(&env);
         metrics.tvl = Self::value_in_usd(&env, metrics.total_amount_a, metrics.total_amount_b);
@@ -944,6 +1115,14 @@ impl YieldVault {
     }
 
     /// Get user position
+    ///
+    /// # Cold start
+    ///
+    /// An address that has never deposited - or any address at all, before the
+    /// vault is initialized - reads back a zeroed [`UserPosition`] (`shares == 0`,
+    /// `deposited_amount_a/b == 0`, `last_harvest == 0`) rather than panicking.
+    /// That is the same shape a position has after a full exit, so callers can
+    /// treat "no position" and "cold start" identically.
     pub fn get_user_position(env: Env, user: Address) -> UserPosition {
         env.storage().instance().get(&user).unwrap_or(UserPosition {
             shares: 0,
@@ -1155,12 +1334,77 @@ impl YieldVault {
         amount_a * Self::get_price_a(env) + amount_b * Self::get_price_b(env)
     }
 
+    /// Shares minted for a deposit worth `amount` at the vault's current share
+    /// price.
+    ///
+    /// The first deposit (`total_shares == 0`) mints one share per unit of
+    /// combined value. Later deposits mint
+    /// `amount * total_shares / total_value`.
+    ///
+    /// # Rounding policy
+    ///
+    /// Integer division truncates towards zero, so the depositor can never be
+    /// minted more shares than the deposit is worth. The truncated remainder
+    /// (always less than one share's worth of value) stays in the vault and
+    /// accrues to existing holders. Minting never rounds up and never credits
+    /// shares that are not backed by transferred tokens, so no sequence of
+    /// deposits can create value. A deposit that truncates to zero shares is
+    /// rejected by the caller instead of being donated.
+    fn shares_for_deposit(amount: i128, total_shares: i128, total_value: i128) -> i128 {
+        if total_shares == 0 {
+            amount
+        } else if total_value <= 0 {
+            0
+        } else {
+            amount * total_shares / total_value
+        }
+    }
+
+    /// Token amounts redeemed by burning `shares` at the vault's current
+    /// balances: `shares * total_amount / total_shares` per leg.
+    ///
+    /// # Rounding policy
+    ///
+    /// Each leg truncates towards zero, so a redemption can never pay out more
+    /// than the proportional share of the vault's balance. The truncated dust
+    /// stays in the vault and accrues to the remaining holders; the caller
+    /// sweeps a `<= DUST_THRESHOLD` remainder into a full exit so it can never
+    /// be stranded.
+    ///
+    /// Because minting and redemption both round down, a deposit/withdraw cycle
+    /// can only move value towards the vault: the value a user recovers is at
+    /// most what they deposited at the same share price, and `total_shares` is
+    /// conserved exactly. Drift is therefore bounded by one share's worth of
+    /// value per cycle and never compounds into created shares or drained
+    /// vault balances.
+    fn amounts_for_withdraw(
+        shares: i128,
+        total_shares: i128,
+        total_amount_a: i128,
+        total_amount_b: i128,
+    ) -> (i128, i128) {
+        (
+            shares * total_amount_a / total_shares,
+            shares * total_amount_b / total_shares,
+        )
+    }
+
     /// Calculate the performance fee (`fee_rate`, in basis points) on the
     /// realized gain of a withdrawal. The gain is the redeemed value minus the
-    /// user's proportional cost basis (their historical deposits). Only gains
-    /// are charged; a withdrawal at or below cost pays no performance fee.
+    /// cost basis of the redeemed shares, as priced by `method`. Only gains are
+    /// charged; a withdrawal at or below cost pays no performance fee.
+    ///
+    /// - `AverageCost` prorates the user's remaining deposits across the
+    ///   redeemed shares (the historical formula).
+    /// - `Fifo` prices the oldest deposit lots first. Shares that no lot covers
+    ///   (a position created before lots were recorded) fall back to the
+    ///   average-cost formula, so an upgraded position is never treated as
+    ///   zero-cost.
     fn calculate_performance_fee(
+        env: &Env,
         vault_info: &VaultInfo,
+        method: &CostBasisMethod,
+        user: &Address,
         position: &UserPosition,
         withdraw_amount_a: i128,
         withdraw_amount_b: i128,
@@ -1169,13 +1413,150 @@ impl YieldVault {
         if vault_info.fee_rate == 0 || position.shares <= 0 {
             return 0;
         }
-        let cost_a = position.deposited_amount_a * shares / position.shares;
-        let cost_b = position.deposited_amount_b * shares / position.shares;
+
+        let (cost_a, cost_b) = match method {
+            CostBasisMethod::AverageCost => (
+                position.deposited_amount_a * shares / position.shares,
+                position.deposited_amount_b * shares / position.shares,
+            ),
+            CostBasisMethod::Fifo => {
+                let (mut cost_a, mut cost_b, covered) = Self::fifo_cost_basis(env, user, shares);
+                let uncovered = shares - covered;
+                if uncovered > 0 {
+                    cost_a += position.deposited_amount_a * uncovered / position.shares;
+                    cost_b += position.deposited_amount_b * uncovered / position.shares;
+                }
+                (cost_a, cost_b)
+            }
+        };
+
         let gain = (withdraw_amount_a + withdraw_amount_b) - (cost_a + cost_b);
         if gain > 0 {
             gain * vault_info.fee_rate as i128 / 10000
         } else {
             0
+        }
+    }
+
+    /// Cost basis of redeeming `shares` from the user's deposit lots, oldest
+    /// first, plus the number of shares the lots covered. Read-only:
+    /// [`Self::consume_deposit_lots`] performs the same walk and retires the
+    /// lots.
+    ///
+    /// A partially consumed lot contributes its cost proportionally, truncated
+    /// towards zero, so the cost charged over the life of the position never
+    /// exceeds what was deposited.
+    fn fifo_cost_basis(env: &Env, user: &Address, shares: i128) -> (i128, i128, i128) {
+        let mut remaining = shares;
+        let mut cost_a = 0i128;
+        let mut cost_b = 0i128;
+        let mut covered = 0i128;
+
+        for lot in Self::get_deposit_lots(env, user).iter() {
+            if remaining <= 0 {
+                break;
+            }
+            if lot.shares <= 0 {
+                continue;
+            }
+            let taken = remaining.min(lot.shares);
+            cost_a += lot.amount_a * taken / lot.shares;
+            cost_b += lot.amount_b * taken / lot.shares;
+            covered += taken;
+            remaining -= taken;
+        }
+
+        (cost_a, cost_b, covered)
+    }
+
+    /// Retire `shares` from the user's deposit lots, oldest first, so the lots
+    /// keep tracking the position that FIFO prices. Returns the retired cost as
+    /// `(amount_a, amount_b)`.
+    ///
+    /// A partly consumed lot keeps its remaining shares and the cost that was
+    /// not retired; fully consumed lots are dropped.
+    fn consume_deposit_lots(env: &Env, user: &Address, shares: i128) -> (i128, i128) {
+        let mut remaining = shares;
+        let mut cost_a = 0i128;
+        let mut cost_b = 0i128;
+        let mut kept = Vec::new(env);
+
+        for lot in Self::get_deposit_lots(env, user).iter() {
+            if remaining <= 0 {
+                kept.push_back(lot);
+                continue;
+            }
+            if lot.shares <= 0 {
+                continue;
+            }
+            let taken = remaining.min(lot.shares);
+            let take_a = lot.amount_a * taken / lot.shares;
+            let take_b = lot.amount_b * taken / lot.shares;
+            cost_a += take_a;
+            cost_b += take_b;
+            remaining -= taken;
+
+            if taken < lot.shares {
+                kept.push_back(DepositLot {
+                    shares: lot.shares - taken,
+                    amount_a: lot.amount_a - take_a,
+                    amount_b: lot.amount_b - take_b,
+                });
+            }
+        }
+
+        Self::set_deposit_lots(env, user, &kept);
+        (cost_a, cost_b)
+    }
+
+    /// Record a deposit as a cost-basis lot, keeping at most
+    /// [`MAX_COST_BASIS_LOTS`] lots per user. When the cap is reached the two
+    /// oldest lots are merged into their weighted average, which bounds
+    /// per-user storage while keeping FIFO exact for the remaining lots.
+    fn record_deposit_lot(env: &Env, user: &Address, shares: i128, amount_a: i128, amount_b: i128) {
+        if shares <= 0 {
+            return;
+        }
+
+        let mut lots = Self::get_deposit_lots(env, user);
+        if lots.len() >= MAX_COST_BASIS_LOTS {
+            let oldest = lots.get_unchecked(0);
+            let next = lots.get_unchecked(1);
+            let mut rebuilt = Vec::new(env);
+            rebuilt.push_back(DepositLot {
+                shares: oldest.shares + next.shares,
+                amount_a: oldest.amount_a + next.amount_a,
+                amount_b: oldest.amount_b + next.amount_b,
+            });
+            for lot in lots.iter().skip(2) {
+                rebuilt.push_back(lot);
+            }
+            lots = rebuilt;
+        }
+
+        lots.push_back(DepositLot {
+            shares,
+            amount_a,
+            amount_b,
+        });
+        Self::set_deposit_lots(env, user, &lots);
+    }
+
+    /// Per-user deposit lots, empty when none have been recorded.
+    fn get_deposit_lots(env: &Env, user: &Address) -> Vec<DepositLot> {
+        env.storage()
+            .instance()
+            .get(&(Symbol::new(env, "cost_basis_lots"), user.clone()))
+            .unwrap_or_else(|| Vec::new(env))
+    }
+
+    /// Store the per-user deposit lots, removing the entry when it is empty.
+    fn set_deposit_lots(env: &Env, user: &Address, lots: &Vec<DepositLot>) {
+        let key = (Symbol::new(env, "cost_basis_lots"), user.clone());
+        if lots.is_empty() {
+            env.storage().instance().remove(&key);
+        } else {
+            env.storage().instance().set(&key, lots);
         }
     }
 
@@ -1360,6 +1741,28 @@ impl YieldVault {
 
                 env.events()
                     .publish((Symbol::new(env, "min_deposit_updated"),), (min_a, min_b));
+            }
+            PendingAdminAction::MaxDepositAmounts(max_a, max_b) => {
+                env.storage()
+                    .instance()
+                    .set(&Symbol::new(env, "max_deposit_a"), &max_a);
+                env.storage()
+                    .instance()
+                    .set(&Symbol::new(env, "max_deposit_b"), &max_b);
+
+                env.events()
+                    .publish((Symbol::new(env, "max_deposit_updated"),), (max_a, max_b));
+            }
+            PendingAdminAction::CostBasis(method) => {
+                let previous = Self::get_cost_basis_method(env.clone());
+                env.storage()
+                    .instance()
+                    .set(&Symbol::new(env, "cost_basis_method"), &method);
+
+                env.events().publish(
+                    (Symbol::new(env, "cost_basis_method_updated"),),
+                    (previous, method),
+                );
             }
             PendingAdminAction::MinWithdrawShares(min_shares) => {
                 env.storage()
