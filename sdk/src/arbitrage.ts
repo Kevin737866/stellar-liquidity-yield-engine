@@ -1,5 +1,6 @@
 import { Address, Horizon } from 'stellar-sdk';
 import axios from 'axios';
+import { safeLogText } from './logRedaction';
 import { WriteRateLimiter } from './utils/rateLimiter';
 import { BoundedCache, type BoundedCacheStats } from './utils/boundedCache';
 
@@ -213,7 +214,10 @@ export class HorizonVolatilitySource implements VolatilitySource {
         sampleSize_7d: windowPrices.length,
       };
     } catch (error) {
-      console.error(`Failed to fetch price history for pool ${poolId}:`, error);
+      // Pool IDs are hashes; the error text may include account IDs. Redacted when opted in (#416).
+      console.error(
+        safeLogText(`Failed to fetch price history for pool ${poolId}: ${error instanceof Error ? error.message : String(error)}`),
+      );
       return null;
     }
   }

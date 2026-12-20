@@ -313,6 +313,8 @@ export interface VaultClientOptions {
   confirmationTimeoutMs?: number;
   /** Default delay in milliseconds between confirmation polls (default: 1,000 ms). */
   confirmationPollIntervalMs?: number;
+  /** Called once per Soroban RPC call with its timing and outcome (#415). */
+  telemetry?: import('./rpcTelemetry').RpcTelemetryHook;
 }
 
 export interface TransactionResult {
