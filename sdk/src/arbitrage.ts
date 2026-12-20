@@ -165,23 +165,59 @@ export function realizedVolatilityBp(
  * returned so the pool is skipped instead of being risk-assessed on
  * fabricated numbers.
  */
+/** Minimal fetch-compatible response shape used by the SDK (#414). */
+export interface SdkHttpResponse {
+  ok: boolean;
+  status: number;
+  json(): Promise<any>;
+}
+
+/** Caller-supplied HTTP function, for example `globalThis.fetch`, a proxy, or a test double (#414). */
+export type SdkFetch = (url: string, init?: { headers?: Record<string, string> }) => Promise<SdkHttpResponse>;
+
 export class HorizonVolatilitySource implements VolatilitySource {
   private horizonServer: Horizon.Server;
+  private horizonUrl: string;
+  private fetchImpl?: SdkFetch;
   private now: () => number;
 
-  constructor(horizonUrl: string = 'https://horizon.stellar.org', options?: { now?: () => number }) {
+  /**
+   * With `options.fetch`, trades are requested through that function, so callers
+   * control transport, timeouts and proxies. Without it, the stellar-sdk Horizon client is used.
+   */
+  constructor(
+    horizonUrl: string = 'https://horizon.stellar.org',
+    options?: { now?: () => number; fetch?: SdkFetch },
+  ) {
+    this.horizonUrl = horizonUrl.replace(/\/+$/, '');
     this.horizonServer = new Horizon.Server(horizonUrl);
+    this.fetchImpl = options?.fetch;
     this.now = options?.now ?? (() => Date.now());
   }
 
-  async getVolatility(poolId: string): Promise<VolatilityMetrics | null> {
-    try {
-      const trades = await this.horizonServer
+  private async fetchTrades(poolId: string): Promise<any[]> {
+    if (!this.fetchImpl) {
+      const page = await this.horizonServer
         .trades()
         .forLiquidityPool(poolId)
         .order('desc')
         .limit(200)
         .call();
+      return page.records;
+    }
+    const url = `${this.horizonUrl}/liquidity_pools/${encodeURIComponent(poolId)}/trades?order=desc&limit=200`;
+    const response = await this.fetchImpl(url, { headers: { accept: 'application/json' } });
+    if (!response.ok) {
+      throw new Error(`Horizon trades request failed with HTTP ${response.status}`);
+    }
+    const body = await response.json();
+    return Array.isArray(body?._embedded?.records) ? body._embedded.records : [];
+  }
+
+  async getVolatility(poolId: string): Promise<VolatilityMetrics | null> {
+    try {
+      const records = await this.fetchTrades(poolId);
+      const trades = { records };
 
       const nowSec = Math.floor(this.now() / 1000);
       const cutoff24h = nowSec - 24 * 60 * 60;
