@@ -11,8 +11,8 @@ towards zero. Both directions round in favour of the vault, never the user:
 
 | Operation | Formula | Rounding | Beneficiary of the remainder |
 | --- | --- | --- | --- |
-| First deposit | `shares = amount_a + amount_b` | exact | - |
-| Later deposit | `shares = amount * total_shares / total_value` | down | existing holders |
+| First deposit | `shares = net_a + net_b` (after the deposit fee) | exact | - |
+| Later deposit | `shares = net_amount * total_shares / total_value` | down | existing holders |
 | Redemption | `amount = shares * total_amount / total_shares` per leg | down | remaining holders |
 
 Consequences:
@@ -47,9 +47,10 @@ with `propose_set_cost_basis_method`.
 Implementation notes:
 
 - A `DepositLot { shares, amount_a, amount_b }` is recorded on **every** deposit,
-  whatever the active method, so switching methods needs no migration. Lots live
-  in instance storage under a per-user key and are retired oldest-first on every
-  withdrawal.
+  whatever the active method, so switching methods needs no migration. The lot
+  carries the net contribution (after any deposit fee), which is the same cost
+  basis the position stores. Lots live in instance storage under a per-user key
+  and are retired oldest-first on every withdrawal.
 - The lot list is capped at `MAX_COST_BASIS_LOTS`. When it is full, the two
   oldest lots are merged into their weighted average, so per-user storage stays
   bounded and FIFO remains exact for every lot except the merged pair.
