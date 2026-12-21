@@ -42,3 +42,36 @@ export function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void>
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
+
+/** RPC server methods that start network work. Calls to these are refused once the signal aborts. */
+const RPC_METHODS = new Set([
+  'simulateTransaction',
+  'sendTransaction',
+  'getTransaction',
+  'getAccount',
+  'getLedgerEntries',
+  'getEvents',
+  'getLatestLedger',
+  'getHealth',
+  'getNetwork',
+]);
+
+/**
+ * Wrap an RPC server so that each network method throws an AbortError once `signal` has aborted.
+ * Calls already in flight are not cancelled: the RPC client does not accept a signal.
+ */
+export function guardRpcServer<T extends object>(server: T, signal?: AbortSignal): T {
+  if (!signal) return server;
+  return new Proxy(server, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (typeof value !== 'function' || typeof prop !== 'string' || !RPC_METHODS.has(prop)) {
+        return value;
+      }
+      return (...args: unknown[]) => {
+        if (signal.aborted) return Promise.reject(abortError(signal.reason));
+        return (value as (...a: unknown[]) => unknown).apply(target, args);
+      };
+    },
+  });
+}

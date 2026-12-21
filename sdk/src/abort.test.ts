@@ -1,4 +1,4 @@
-import { abortError, sleepWithSignal, throwIfAborted } from './abort';
+import { abortError, guardRpcServer, sleepWithSignal, throwIfAborted } from './abort';
 import { waitForTransaction } from './utils/transaction';
 
 describe('abort helpers (#398)', () => {
@@ -51,5 +51,30 @@ describe('waitForTransaction cancellation (#398)', () => {
   it('is unchanged without a signal: returns when the transaction is found', async () => {
     const server = { getTransaction: async () => ({ status: 'SUCCESS' }) } as any;
     await expect(waitForTransaction(server, 'hash', { timeoutMs: 1000, intervalMs: 5 })).resolves.toEqual({ status: 'SUCCESS' });
+  });
+});
+
+describe('guardRpcServer (#398)', () => {
+  it('returns the server unchanged when there is no signal', () => {
+    const server = { getHealth: async () => 'ok' };
+    expect(guardRpcServer(server)).toBe(server);
+  });
+
+  it('refuses RPC calls started after abort and does not call the server', async () => {
+    let calls = 0;
+    const server = { getHealth: async () => { calls += 1; return 'ok'; }, other: () => 'x' };
+    const c = new AbortController();
+    const guarded = guardRpcServer(server, c.signal);
+    await expect(guarded.getHealth()).resolves.toBe('ok');
+    c.abort();
+    await expect(guarded.getHealth()).rejects.toMatchObject({ name: 'AbortError' });
+    expect(calls).toBe(1);
+  });
+
+  it('leaves non-network members alone', () => {
+    const c = new AbortController();
+    c.abort();
+    const guarded = guardRpcServer({ other: () => 'x' }, c.signal);
+    expect(guarded.other()).toBe('x');
   });
 });

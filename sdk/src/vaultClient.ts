@@ -12,6 +12,7 @@ import {
   scValToNative
 } from 'stellar-sdk';
 import { checkNetworkPassphrase } from './networkPassphrase';
+import { guardRpcServer } from './abort';
 import { EventEmitter } from 'events';
 import {
   VaultInfo,
@@ -72,9 +73,12 @@ export class VaultClient extends EventEmitter {
     validateConfirmationTiming(confirmationTimeoutMs, confirmationPollIntervalMs);
 
     this.contract = new Contract(vaultAddress.toString());
-    this.server = instrumentRpcServer(
-      new SorobanRpc.Server(networkConfig.sorobanRpcUrl),
-      options.telemetry,
+    this.server = guardRpcServer(
+      instrumentRpcServer(
+        new SorobanRpc.Server(networkConfig.sorobanRpcUrl),
+        options.telemetry,
+      ),
+      options.signal,
     );
     this.networkConfig = networkConfig;
     this.simulationSource = options.simulationSource;
