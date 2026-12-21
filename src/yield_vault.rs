@@ -220,6 +220,29 @@ pub struct YieldVault;
 /// Seconds in a common (non-leap) year, used to annualize APY.
 const SECONDS_PER_YEAR: u128 = 31_536_000;
 
+/// Minimum elapsed time (1 hour) between harvests required before updating APY.
+///
+/// Annualizing a very short harvest interval amplifies small reward fluctuations
+/// by up to millions of times. Harvests with `elapsed < MIN_APY_ELAPSED_SECS`
+/// still compound rewards and update TVL, but leave the reported APY unchanged.
+pub const MIN_APY_ELAPSED_SECS: u64 = 3_600;
+
+/// Maximum annualized APY (in basis points) accepted for a single harvest
+/// observation: 100,000 bps = 1,000% APY.
+///
+/// Clamping individual observations prevents a single anomalous reward spike or
+/// temporary TVL dip from producing a runaway APY.
+pub const MAX_VAULT_APY_BPS: u32 = 100_000;
+
+/// Weight (in basis points, out of 10,000) given to each new clamped harvest
+/// observation in the exponentially weighted moving average (EWMA): 25%.
+///
+/// Blending the new observation with the prior APY (`75% previous + 25% new`)
+/// dampens single-harvest outliers while still converging to genuine yield
+/// changes over subsequent harvests. The very first valid observation seeds the
+/// APY directly without attenuation.
+pub const APY_SMOOTHING_WEIGHT_BPS: u128 = 2_500;
+
 /// Default minimum deposit per leg: 0, because a single-leg deposit is a valid
 /// operation. The combined deposit must still be positive, and an admin can
 /// raise either leg through the timelocked `propose_set_min_deposit_amounts`.
@@ -742,19 +765,16 @@ impl YieldVault {
             let net_rewards_a = rewards_a - fee_a;
             let net_rewards_b = rewards_b - fee_b;
 
-            // Derive an annualized APY from this harvest's yield (net rewards vs the
-            // vault's value before reinvestment) over the elapsed wall-clock time.
+            // Derive a clamped, EWMA-smoothed annualized APY from this harvest's
+            // yield (net rewards vs pre-reinvestment TVL) over the elapsed time.
             // APY is only meaningful when both legs are priced: with a partial
             // price feed the missing leg would be valued at zero and understate
             // the yield, so the previous APY is left untouched instead.
             let prev_value = metrics.tvl;
             let reward_value = Self::value_in_usd(&env, net_rewards_a, net_rewards_b);
-            if Self::is_fully_priced(&env) && elapsed > 0 && prev_value > 0 && reward_value > 0 {
-                // yield_bp = reward_value / prev_value * seconds_per_year / elapsed * 10000
-                let apy_bp = reward_value as u128 * SECONDS_PER_YEAR * 10000u128
-                    / (prev_value as u128 * elapsed as u128);
-                // Cap at 100,000% APY to keep the value sane.
-                metrics.apy = apy_bp.min(1000_0000) as u32;
+            if Self::is_fully_priced(&env) {
+                metrics.apy =
+                    Self::compute_clamped_apy(metrics.apy, reward_value, prev_value, elapsed);
             }
 
             // Reinvest rewards
@@ -1297,6 +1317,47 @@ impl YieldVault {
             gain * vault_info.fee_rate as i128 / 10000
         } else {
             0
+        }
+    }
+
+    /// Derive a clamped and EWMA-smoothed annualized APY (in basis points) from
+    /// a single harvest's net reward value, pre-harvest TVL, and elapsed seconds.
+    ///
+    /// Mitigation against single-harvest distortion:
+    /// 1. **Minimum-elapsed guard**: intervals shorter than [`MIN_APY_ELAPSED_SECS`]
+    ///    (1 hour) are skipped so tiny windows cannot amplify noise when annualized;
+    ///    `prev_apy` is returned unchanged.
+    /// 2. **Upper-bound clamp**: the raw annualized observation is capped at
+    ///    [`MAX_VAULT_APY_BPS`] (100,000 bps = 1,000% APY).
+    /// 3. **EWMA smoothing**: when `prev_apy > 0`, the clamped observation is
+    ///    blended with `prev_apy` using [`APY_SMOOTHING_WEIGHT_BPS`] (25% new,
+    ///    75% prior), limiting how far any single atypical harvest can shift the
+    ///    reported metric. The first valid observation (`prev_apy == 0`) seeds
+    ///    the APY directly.
+    fn compute_clamped_apy(
+        prev_apy: u32,
+        reward_value: i128,
+        prev_value: i128,
+        elapsed: u64,
+    ) -> u32 {
+        if elapsed < MIN_APY_ELAPSED_SECS || prev_value <= 0 || reward_value <= 0 {
+            return prev_apy;
+        }
+
+        // raw_apy_bp = reward_value / prev_value * SECONDS_PER_YEAR / elapsed * 10_000
+        let raw_apy_bp = (reward_value as u128)
+            .saturating_mul(SECONDS_PER_YEAR)
+            .saturating_mul(10_000u128)
+            / (prev_value as u128 * elapsed as u128);
+        let clamped_apy = raw_apy_bp.min(MAX_VAULT_APY_BPS as u128);
+
+        if prev_apy == 0 {
+            clamped_apy as u32
+        } else {
+            let smoothed = (prev_apy as u128 * (10_000u128 - APY_SMOOTHING_WEIGHT_BPS)
+                + clamped_apy * APY_SMOOTHING_WEIGHT_BPS)
+                / 10_000u128;
+            smoothed.min(MAX_VAULT_APY_BPS as u128) as u32
         }
     }
 
@@ -2193,7 +2254,7 @@ mod tests {
 
         env.ledger().set_timestamp(4_700);
         assert_eq!(vault.get_seconds_until_next_harvest(), 3_500);
-        vault.set_harvest_interval(&admin, 0);
+        vault.set_harvest_interval(&admin, &0);
 
         assert!(vault.can_harvest());
         vault.harvest(&user);
@@ -3349,6 +3410,137 @@ mod tests {
         env.ledger().set_timestamp(2 * 86_400);
         vault.harvest(&user);
         assert!(vault.get_apy() > 0);
+    }
+
+    #[test]
+    fn test_harvest_skips_apy_when_elapsed_below_minimum() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, token_a_client, token_b_client, token_a_admin, token_b_admin, user, admin, _) =
+            setup(&env, 0, 0, 0);
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            10_000_000,
+            10_000_000,
+        );
+        vault.deposit(&user, &10_000_000, &10_000_000, &0);
+        vault.set_prices(&admin, &1, &1);
+
+        // Baseline 30-day harvest establishes a normal APY.
+        let thirty_days: u64 = 30 * 86_400;
+        env.ledger().set_timestamp(thirty_days);
+        vault.harvest(&user);
+        let baseline_apy = vault.get_apy();
+        assert!(baseline_apy > 0);
+        assert!(baseline_apy < MAX_VAULT_APY_BPS);
+
+        // A very short outlier harvest (below MIN_APY_ELAPSED_SECS) must not
+        // distort the reported APY.
+        env.ledger()
+            .set_timestamp(thirty_days + MIN_APY_ELAPSED_SECS - 1);
+        vault.harvest(&user);
+        assert_eq!(
+            vault.get_apy(),
+            baseline_apy,
+            "APY must remain unchanged when elapsed < MIN_APY_ELAPSED_SECS"
+        );
+    }
+
+    #[test]
+    fn test_harvest_clamps_extreme_apy_observation() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, token_a_client, token_b_client, token_a_admin, token_b_admin, user, admin, _) =
+            setup(&env, 0, 0, 0);
+
+        // Small TVL relative to fixed placeholder rewards produces an extreme
+        // raw annualized APY over a 1-hour interval.
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            1_000,
+            1_000,
+        );
+        vault.deposit(&user, &1_000, &1_000, &0);
+        vault.set_prices(&admin, &1, &1);
+
+        env.ledger().set_timestamp(MIN_APY_ELAPSED_SECS);
+        vault.harvest(&user);
+        assert_eq!(
+            vault.get_apy(),
+            MAX_VAULT_APY_BPS,
+            "Extreme single-harvest APY must be clamped to MAX_VAULT_APY_BPS"
+        );
+    }
+
+    #[test]
+    fn test_harvest_smooths_single_atypical_interval_with_ewma() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, token_a_client, token_b_client, token_a_admin, token_b_admin, user, admin, _) =
+            setup(&env, 0, 0, 0);
+
+        mint_pair(
+            &token_a_client,
+            &token_b_client,
+            &token_a_admin,
+            &token_b_admin,
+            &user,
+            10_000_000,
+            10_000_000,
+        );
+        vault.deposit(&user, &10_000_000, &10_000_000, &0);
+        vault.set_prices(&admin, &1, &1);
+
+        // 1. Normal 30-day harvest seeds the baseline APY (~121 bps).
+        let thirty_days: u64 = 30 * 86_400;
+        env.ledger().set_timestamp(thirty_days);
+        vault.harvest(&user);
+        let baseline_apy = vault.get_apy();
+        assert!(baseline_apy > 0 && baseline_apy < 500);
+
+        // 2. Single atypical short harvest (exactly MIN_APY_ELAPSED_SECS = 1h):
+        //    raw annualized APY would spike ~720x (~87,591 bps), but EWMA
+        //    smoothing limits the jump to 25% of the delta.
+        let prev_tvl = vault.get_tvl() as u128;
+        let expected_raw = (2_000u128 * SECONDS_PER_YEAR * 10_000u128)
+            / (prev_tvl * MIN_APY_ELAPSED_SECS as u128);
+        let expected_clamped = expected_raw.min(MAX_VAULT_APY_BPS as u128);
+        let expected_smoothed = ((baseline_apy as u128 * (10_000u128 - APY_SMOOTHING_WEIGHT_BPS)
+            + expected_clamped * APY_SMOOTHING_WEIGHT_BPS)
+            / 10_000u128) as u32;
+
+        env.ledger()
+            .set_timestamp(thirty_days + MIN_APY_ELAPSED_SECS);
+        vault.harvest(&user);
+        let after_spike_apy = vault.get_apy();
+        assert_eq!(after_spike_apy, expected_smoothed);
+        assert!(
+            (after_spike_apy as u128) < expected_clamped / 2,
+            "EWMA smoothing must dampen a single outlier harvest spike"
+        );
+
+        // 3. Single atypical very long harvest (10 years): raw annualized APY is
+        //    ~0 bps, but EWMA retains 75% of the prior APY instead of collapsing.
+        let ten_years: u64 = 10 * 365 * 86_400;
+        env.ledger()
+            .set_timestamp(thirty_days + MIN_APY_ELAPSED_SECS + ten_years);
+        vault.harvest(&user);
+        let after_lull_apy = vault.get_apy();
+        let min_retained = ((after_spike_apy as u128 * (10_000u128 - APY_SMOOTHING_WEIGHT_BPS))
+            / 10_000u128) as u32;
+        assert!(
+            after_lull_apy >= min_retained,
+            "EWMA smoothing must prevent a single long lull from collapsing APY"
+        );
     }
 
     // ─── Insurance Integration ────────────────────────────────────────────────
