@@ -806,7 +806,7 @@ export class VaultClient extends EventEmitter {
     }
     const timeoutMs = options?.confirmationTimeoutMs ?? this.confirmationTimeoutMs;
     const intervalMs = options?.confirmationPollIntervalMs ?? this.confirmationPollIntervalMs;
-    return waitForTransaction(this.server, hash, { timeoutMs, intervalMs });
+    return waitForTransaction(this.server, hash, { timeoutMs, intervalMs, signal: options?.signal });
   }
 
   /**

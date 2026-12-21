@@ -1,3 +1,4 @@
+import { sleepWithSignal, throwIfAborted } from '../abort';
 import { SorobanRpc } from 'stellar-sdk';
 
 export const DEFAULT_CONFIRMATION_TIMEOUT_MS = 30_000;
@@ -89,6 +90,8 @@ export interface WaitForTransactionOptions {
   timeoutMs?: number;
   /** Delay (ms) between `getTransaction` polls. Defaults to 1,000 ms. */
   intervalMs?: number;
+  /** Stops polling when aborted; the wait rejects with an AbortError. Does not cancel the transaction. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -160,6 +163,7 @@ export async function waitForTransaction(
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
+    throwIfAborted(options.signal);
     try {
       const result = await server.getTransaction(hash);
       if (result && (result as any).status !== 'NOT_FOUND') {
@@ -168,7 +172,7 @@ export async function waitForTransaction(
     } catch {
       // Transaction not yet found; keep polling until deadline.
     }
-    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    await sleepWithSignal(intervalMs, options.signal);
   }
 
   logSkippedContractCall({
