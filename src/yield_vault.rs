@@ -712,8 +712,23 @@ impl YieldVault {
     /// the last time that happened; the caller's own `last_harvest` is recorded
     /// too, so a user's pending-reward state is measured from the last harvest
     /// they participated in instead of a timestamp shared by the whole vault.
+    ///
+    /// Harvesting is idempotent within a ledger (Issue #269): keepers commonly
+    /// retry a submission, and several keepers may race for the same slot. Only
+    /// the first harvest of a ledger compounds rewards; any further call in the
+    /// same ledger returns without error and without touching vault accounting,
+    /// fees or the APY snapshot, and emits `harvest_skipped` so the retry is
+    /// still visible to monitoring.
     pub fn harvest(env: Env, caller: Address) {
         Self::require_operation_allowed(&env, VaultOperation::Harvest);
+
+        if Self::harvested_this_ledger(env.clone()) {
+            env.events().publish(
+                (Symbol::new(&env, "harvest_skipped"),),
+                (caller, env.ledger().sequence(), env.ledger().timestamp()),
+            );
+            return;
+        }
 
         let vault_info = Self::get_vault_info(env.clone());
         let mut metrics = Self::get_metrics(env.clone());
@@ -776,6 +791,7 @@ impl YieldVault {
             env.storage()
                 .instance()
                 .set(&Symbol::new(&env, "metrics"), &metrics);
+            Self::record_harvest_ledger(&env);
 
             // Transfer fees to treasury
             if fee_a > 0 || fee_b > 0 {
@@ -994,9 +1010,32 @@ impl YieldVault {
         interval.saturating_sub(env.ledger().timestamp().saturating_sub(last))
     }
 
-    /// Whether a harvest is currently allowed by this vault's cadence.
+    /// Whether a harvest would compound right now: the vault's cadence allows
+    /// it and no harvest has already compounded in the current ledger.
     pub fn can_harvest(env: Env) -> bool {
-        Self::get_seconds_until_next_harvest(env) == 0
+        !Self::harvested_this_ledger(env.clone()) && Self::get_seconds_until_next_harvest(env) == 0
+    }
+
+    /// Whether a harvest already compounded rewards in the current ledger, in
+    /// which case another `harvest` call is a no-op (Issue #269).
+    ///
+    /// A ledger is identified by its sequence number and close time together,
+    /// so a ledger can never be mistaken for another one that only shares one
+    /// of the two values.
+    pub fn harvested_this_ledger(env: Env) -> bool {
+        let last: Option<(u32, u64)> = env
+            .storage()
+            .instance()
+            .get(&Symbol::new(&env, "harvest_ledger"));
+        last == Some((env.ledger().sequence(), env.ledger().timestamp()))
+    }
+
+    /// Remember the ledger in which rewards were last compounded.
+    fn record_harvest_ledger(env: &Env) {
+        env.storage().instance().set(
+            &Symbol::new(env, "harvest_ledger"),
+            &(env.ledger().sequence(), env.ledger().timestamp()),
+        );
     }
 
     /// One user's withdrawal consumption in the current window.
@@ -2099,6 +2138,115 @@ mod tests {
         assert_eq!(token_b_client.balance(&treasury), 10);
         assert_eq!(token_a_client.balance(&admin), 0);
         assert_eq!(token_b_client.balance(&admin), 0);
+    }
+
+    // ============ HARVEST IDEMPOTENCY TESTS (Issue #269) ============
+
+    #[test]
+    fn test_duplicate_harvest_in_same_ledger_is_a_no_op() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        env.ledger().set_timestamp(1_000);
+        let (
+            vault,
+            token_a_client,
+            token_b_client,
+            token_a_admin,
+            token_b_admin,
+            user,
+            admin,
+            treasury,
+        ) = setup(&env, 0, 100, 0);
+        vault.set_prices(&admin, &1, &1);
+
+        token_a_admin.mint(&user, &1000);
+        token_b_admin.mint(&user, &1000);
+        vault.deposit(&user, &1000, &1000, &0);
+
+        env.ledger().set_timestamp(1_000 + 86_400);
+        assert!(!vault.harvested_this_ledger());
+        vault.harvest(&user);
+        assert!(vault.harvested_this_ledger());
+        assert!(!vault.can_harvest(), "a keeper should see nothing left to do");
+
+        let metrics_after_first = vault.get_metrics();
+        let apy_after_first = vault.get_apy();
+
+        // A keeper retry and a racing second keeper in the same ledger.
+        vault.try_harvest(&user).unwrap().unwrap();
+        vault.harvest(&admin);
+
+        assert_eq!(
+            vault.get_metrics(),
+            metrics_after_first,
+            "duplicate harvests must not compound rewards again"
+        );
+        assert_eq!(vault.get_apy(), apy_after_first);
+        // The 1% fee on 1,000 rewards is charged exactly once.
+        assert_eq!(token_a_client.balance(&treasury), 10);
+        assert_eq!(token_b_client.balance(&treasury), 10);
+    }
+
+    #[test]
+    fn test_duplicate_harvest_emits_skip_event() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, _, _, token_a_admin, token_b_admin, user, _, _) = setup(&env, 0, 0, 0);
+
+        token_a_admin.mint(&user, &1000);
+        token_b_admin.mint(&user, &1000);
+        vault.deposit(&user, &1000, &1000, &0);
+
+        vault.harvest(&user);
+        vault.harvest(&user);
+
+        let (_, topics, _) = env.events().all().last().unwrap();
+        let topic = Symbol::try_from_val(&env, &topics.get(0).unwrap()).unwrap();
+        assert_eq!(topic, Symbol::new(&env, "harvest_skipped"));
+    }
+
+    #[test]
+    fn test_harvest_in_a_later_ledger_compounds_again() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        env.ledger().set_timestamp(1_000);
+        env.ledger().set_sequence_number(10);
+        let (vault, _, _, token_a_admin, token_b_admin, user, _, _) = setup(&env, 0, 0, 0);
+
+        token_a_admin.mint(&user, &1000);
+        token_b_admin.mint(&user, &1000);
+        vault.deposit(&user, &1000, &1000, &0);
+
+        vault.harvest(&user);
+        let first = vault.get_metrics();
+
+        // Next ledger: a legitimate harvest must still compound.
+        env.ledger().set_sequence_number(11);
+        env.ledger().set_timestamp(1_005);
+        assert!(!vault.harvested_this_ledger());
+        assert!(vault.can_harvest());
+        vault.harvest(&user);
+
+        let second = vault.get_metrics();
+        assert_eq!(second.total_amount_a, first.total_amount_a + 1000);
+        assert_eq!(second.total_amount_b, first.total_amount_b + 1000);
+        assert_eq!(second.last_harvest, 1_005);
+    }
+
+    #[test]
+    fn test_duplicate_harvest_respects_pause() {
+        // The idempotency short-circuit must not bypass the pause check.
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, _, _, token_a_admin, token_b_admin, user, admin, _) = setup(&env, 0, 0, 0);
+
+        token_a_admin.mint(&user, &1000);
+        token_b_admin.mint(&user, &1000);
+        vault.deposit(&user, &1000, &1000, &0);
+
+        vault.harvest(&user);
+        vault.set_operation_paused(&admin, &VaultOperation::Harvest, &true);
+        assert!(vault.try_harvest(&user).is_err());
     }
 
     // ============ HARVEST CADENCE TESTS (Issue #261) ============
