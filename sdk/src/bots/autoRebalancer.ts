@@ -73,6 +73,21 @@ export interface RebalancerConfig {
    * Issue #273.
    */
   currentPriceRatio?: number;
+  /**
+   * Expected reward from harvesting/compounding, in the same unit as
+   * `estimatedHarvestCost`. When both are set, the keeper skips the harvest
+   * if the expected gain does not justify the cost.
+   */
+  expectedHarvestReward?: number;
+  /**
+   * Estimated execution cost (e.g. gas + swap fees) for harvesting/compounding.
+   */
+  estimatedHarvestCost?: number;
+  /**
+   * Minimum net gain (`expectedHarvestReward - estimatedHarvestCost`) required
+   * to proceed with a harvest. Defaults to 0 (strictly positive net gain).
+   */
+  minHarvestNetGain?: number;
    * Durable store for the keeper's own state (last execution time and the
    * last consumed cron minute).
    *
@@ -380,6 +395,30 @@ export class AutoRebalancer {
             timestamp: Date.now(),
             success: false,
             message: ilCheck.reason!,
+            lag,
+          });
+          return results;
+        }
+      }
+
+      // Skip the harvest cycle when the expected reward does not justify the
+      // estimated execution cost.
+      if (
+        this.config.expectedHarvestReward !== undefined &&
+        this.config.estimatedHarvestCost !== undefined
+      ) {
+        const costCheck = YieldCalculator.shouldSkipHarvestForCost(
+          this.config.expectedHarvestReward,
+          this.config.estimatedHarvestCost,
+          this.config.minHarvestNetGain ?? 0
+        );
+        if (costCheck.skip) {
+          this.logSkipped('uneconomical_harvest', costCheck.reason!, { lag });
+          results.push({
+            timestamp: Date.now(),
+            success: false,
+            message: costCheck.reason!,
+            rejectionReason: costCheck.reason!,
             lag,
           });
           return results;
