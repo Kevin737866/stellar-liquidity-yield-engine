@@ -201,6 +201,86 @@ pub struct HarvestSnapshot {
     pub apy: u32,
 }
 
+/// Discriminator for vault fee events so off-chain consumers can attribute
+/// every fee transfer to its exact source operation.
+#[contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FeeKind {
+    Deposit = 0,
+    Withdraw = 1,
+    Performance = 2,
+    Harvest = 3,
+}
+
+/// Structured analytics event emitted on every successful deposit.
+///
+/// Topic: `("vault_deposit",)`
+/// Payload: `DepositAnalyticsEvent` (fixed-size, bounded fields).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DepositAnalyticsEvent {
+    pub user: Address,
+    pub gross_a: i128,
+    pub gross_b: i128,
+    pub net_a: i128,
+    pub net_b: i128,
+    pub shares: i128,
+    pub total_shares: i128,
+    pub tvl: i128,
+    pub timestamp: u64,
+}
+
+/// Structured analytics event emitted on every successful withdrawal.
+///
+/// Topic: `("vault_withdraw",)`
+/// Payload: `WithdrawAnalyticsEvent` (fixed-size, bounded fields).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WithdrawAnalyticsEvent {
+    pub user: Address,
+    pub shares: i128,
+    pub gross_a: i128,
+    pub gross_b: i128,
+    pub net_a: i128,
+    pub net_b: i128,
+    pub total_shares: i128,
+    pub tvl: i128,
+    pub timestamp: u64,
+}
+
+/// Structured analytics event emitted on every harvest that compounds rewards.
+///
+/// Topic: `("vault_harvest",)`
+/// Payload: `HarvestAnalyticsEvent` (fixed-size, bounded fields).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HarvestAnalyticsEvent {
+    pub caller: Address,
+    pub net_rewards_a: i128,
+    pub net_rewards_b: i128,
+    pub fee_a: i128,
+    pub fee_b: i128,
+    pub total_shares: i128,
+    pub tvl: i128,
+    pub apy: u32,
+    pub timestamp: u64,
+}
+
+/// Structured fee event emitted whenever a non-zero fee is transferred to the treasury.
+///
+/// Topic: `("vault_fee", fee_kind)`
+/// Payload: `FeeCollectedEvent` (fixed-size, bounded fields).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FeeCollectedEvent {
+    pub fee_kind: FeeKind,
+    pub payer: Address,
+    pub treasury: Address,
+    pub fee_a: i128,
+    pub fee_b: i128,
+    pub timestamp: u64,
+}
+
 /// Operations that can be paused independently of one another.
 ///
 /// The global `pause` flag still halts every operation; these flags narrow the
@@ -516,6 +596,7 @@ impl YieldVault {
                 (Symbol::new(&env, "deposit_fee"),),
                 (user.clone(), fee_a, fee_b),
             );
+            Self::publish_fee_event(&env, FeeKind::Deposit, &user, &treasury, fee_a, fee_b);
         }
 
         // Update user position. The cost basis is the net contribution, which is
@@ -539,7 +620,21 @@ impl YieldVault {
 
         env.events().publish(
             (Symbol::new(&env, "deposit"),),
-            (user, amount_a, amount_b, shares),
+            (user.clone(), amount_a, amount_b, shares),
+        );
+        env.events().publish(
+            (Symbol::new(&env, "vault_deposit"),),
+            DepositAnalyticsEvent {
+                user,
+                gross_a: amount_a,
+                gross_b: amount_b,
+                net_a,
+                net_b,
+                shares,
+                total_shares: metrics.total_shares,
+                tvl: metrics.tvl,
+                timestamp: env.ledger().timestamp(),
+            },
         );
 
         shares
@@ -682,6 +777,14 @@ impl YieldVault {
             if perf_fee_b > 0 {
                 token_b_client.transfer(&env.current_contract_address(), &treasury, &perf_fee_b);
             }
+            Self::publish_fee_event(
+                &env,
+                FeeKind::Performance,
+                &user,
+                &treasury,
+                perf_fee_a,
+                perf_fee_b,
+            );
         }
 
         // Route the withdrawal fee to the treasury as well, so every fee the
@@ -695,11 +798,33 @@ impl YieldVault {
             if fee_amount_b > 0 {
                 token_b_client.transfer(&env.current_contract_address(), &treasury, &fee_amount_b);
             }
+            Self::publish_fee_event(
+                &env,
+                FeeKind::Withdraw,
+                &user,
+                &treasury,
+                fee_amount_a,
+                fee_amount_b,
+            );
         }
 
         env.events().publish(
             (Symbol::new(&env, "withdraw"),),
-            (user, shares, final_amount_a, final_amount_b),
+            (user.clone(), shares, final_amount_a, final_amount_b),
+        );
+        env.events().publish(
+            (Symbol::new(&env, "vault_withdraw"),),
+            WithdrawAnalyticsEvent {
+                user,
+                shares,
+                gross_a: withdraw_amount_a,
+                gross_b: withdraw_amount_b,
+                net_a: final_amount_a,
+                net_b: final_amount_b,
+                total_shares: metrics.total_shares,
+                tvl: metrics.tvl,
+                timestamp: env.ledger().timestamp(),
+            },
         );
 
         (final_amount_a, final_amount_b)
@@ -789,11 +914,26 @@ impl YieldVault {
                 if fee_b > 0 {
                     token_b_client.transfer(&env.current_contract_address(), &treasury, &fee_b);
                 }
+                Self::publish_fee_event(&env, FeeKind::Harvest, &caller, &treasury, fee_a, fee_b);
             }
 
             env.events().publish(
                 (Symbol::new(&env, "harvest"),),
                 (caller.clone(), net_rewards_a, net_rewards_b, fee_a, fee_b),
+            );
+            env.events().publish(
+                (Symbol::new(&env, "vault_harvest"),),
+                HarvestAnalyticsEvent {
+                    caller: caller.clone(),
+                    net_rewards_a,
+                    net_rewards_b,
+                    fee_a,
+                    fee_b,
+                    total_shares: metrics.total_shares,
+                    tvl: metrics.tvl,
+                    apy: metrics.apy,
+                    timestamp: metrics.last_harvest,
+                },
             );
         }
 
@@ -1611,6 +1751,28 @@ impl YieldVault {
             .set(&Symbol::new(&env, "paused"), &false);
         env.events()
             .publish((Symbol::new(&env, "vault_unpaused"),), (admin,));
+    }
+
+    /// Publish a typed [`FeeCollectedEvent`] for off-chain analytics and keeper attribution.
+    fn publish_fee_event(
+        env: &Env,
+        fee_kind: FeeKind,
+        payer: &Address,
+        treasury: &Address,
+        fee_a: i128,
+        fee_b: i128,
+    ) {
+        env.events().publish(
+            (Symbol::new(env, "vault_fee"), fee_kind),
+            FeeCollectedEvent {
+                fee_kind,
+                payer: payer.clone(),
+                treasury: treasury.clone(),
+                fee_a,
+                fee_b,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
     }
 
     /// Require the caller to be the vault admin
