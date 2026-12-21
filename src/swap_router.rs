@@ -369,7 +369,11 @@ impl SwapRouter {
             SwapError::InvalidPath
         );
 
-        let slippage = max_slippage_bps.unwrap_or_else(|| Self::get_default_slippage(env.clone()));
+        // An explicit caller tolerance wins, then the pair's override, then
+        // the global default (Issue #248).
+        let slippage = max_slippage_bps.unwrap_or_else(|| {
+            Self::get_effective_slippage(env.clone(), input_token.clone(), output_token.clone())
+        });
         Self::require_valid_slippage(slippage);
 
         // Find best path
@@ -446,7 +450,7 @@ impl SwapRouter {
             Self::calculate_direct_swap(&pool, &input_token, input_amount);
         let minimum_output = Self::calculate_minimum_output(
             expected_output,
-            Self::get_default_slippage(env.clone()),
+            Self::get_effective_slippage(env.clone(), input_token.clone(), output_token.clone()),
         );
         let pool_fee_bps = pool.fee_bps;
         Some(SwapQuote {
@@ -668,6 +672,61 @@ impl SwapRouter {
         slippage
     }
 
+    /// Set a default slippage tolerance for one token pair (admin only).
+    ///
+    /// The override applies to quotes in both directions (`a -> b` and
+    /// `b -> a`) and takes precedence over the global default, but not over a
+    /// tolerance passed explicitly to [`SwapRouter::get_quote`]. It is bounded
+    /// by the same `MAX_SLIPPAGE_BPS` ceiling as the global default.
+    pub fn set_pair_slippage(
+        env: Env,
+        admin: Address,
+        token_a: Address,
+        token_b: Address,
+        slippage_bps: u32,
+    ) {
+        Self::require_admin(&env, admin);
+        require!(token_a != token_b, SwapError::InvalidToken);
+        Self::require_valid_slippage(slippage_bps);
+
+        let key = Self::pair_slippage_key(&env, &token_a, &token_b);
+        env.storage().instance().set(&key, &slippage_bps);
+
+        env.events().publish(
+            (Symbol::new(&env, "pair_slippage_set"),),
+            (key.1, key.2, slippage_bps),
+        );
+    }
+
+    /// Remove a pair's slippage override so it falls back to the global
+    /// default (admin only). Removing a pair with no override is a no-op.
+    pub fn remove_pair_slippage(env: Env, admin: Address, token_a: Address, token_b: Address) {
+        Self::require_admin(&env, admin);
+
+        let key = Self::pair_slippage_key(&env, &token_a, &token_b);
+        if env.storage().instance().has(&key) {
+            env.storage().instance().remove(&key);
+            env.events().publish((Symbol::new(&env, "pair_slippage_removed"),), (key.1, key.2));
+        }
+    }
+
+    /// The slippage override configured for a pair, if any. Order-insensitive.
+    pub fn get_pair_slippage(env: Env, token_a: Address, token_b: Address) -> Option<u32> {
+        let key = Self::pair_slippage_key(&env, &token_a, &token_b);
+        let slippage: Option<u32> = env.storage().instance().get(&key);
+        if let Some(value) = slippage {
+            Self::require_valid_slippage(value);
+        }
+        slippage
+    }
+
+    /// Slippage tolerance a quote for this pair uses when the caller does not
+    /// pass one: the pair override if set, otherwise the global default.
+    pub fn get_effective_slippage(env: Env, token_a: Address, token_b: Address) -> u32 {
+        Self::get_pair_slippage(env.clone(), token_a, token_b)
+            .unwrap_or_else(|| Self::get_default_slippage(env))
+    }
+
     /// Update treasury address (admin only)
     pub fn update_treasury(env: Env, admin: Address, new_treasury: Address) {
         Self::require_admin(&env, admin);
@@ -770,6 +829,21 @@ impl SwapRouter {
 
     fn require_valid_slippage(slippage_bps: u32) {
         require!(slippage_bps <= MAX_SLIPPAGE_BPS, SwapError::InvalidSlippage);
+    }
+
+    /// Storage key for a pair's slippage override. The two tokens are ordered
+    /// so that `(a, b)` and `(b, a)` share one entry.
+    fn pair_slippage_key(
+        env: &Env,
+        token_a: &Address,
+        token_b: &Address,
+    ) -> (Symbol, Address, Address) {
+        let (first, second) = if token_a <= token_b {
+            (token_a.clone(), token_b.clone())
+        } else {
+            (token_b.clone(), token_a.clone())
+        };
+        (Symbol::new(env, "pair_slip"), first, second)
     }
 
     fn require_not_paused(env: &Env) {
@@ -1901,6 +1975,167 @@ mod tests {
             let result =
                 SwapRouter::get_route_fees(env.clone(), token_a.clone(), token_a.clone(), 1_000);
             assert_eq!(result, Err(SwapError::InvalidPath));
+        });
+    }
+
+    // ==================== Per-pair default slippage (#248) ====================
+
+    /// Router with deep `a/b` and `a/c` pools. Returns `(router, admin, a, b, c)`.
+    fn setup_pair_slippage(env: &Env) -> (Address, Address, Address, Address, Address) {
+        let router = env.register(SwapRouter, ());
+        let admin = Address::generate(env);
+        let (a, b, c) = (Address::generate(env), Address::generate(env), Address::generate(env));
+
+        env.as_contract(&router, || {
+            let (treasury, xlm) = (Address::generate(env), Address::generate(env));
+            SwapRouter::initialize(env.clone(), admin.clone(), treasury, xlm);
+            add_deep_pool(env, &admin, &a, &b);
+            add_deep_pool(env, &admin, &a, &c);
+        });
+
+        (router, admin, a, b, c)
+    }
+
+    fn add_deep_pool(e: &Env, admin: &Address, x: &Address, y: &Address) {
+        let pool = Address::generate(e);
+        let (x, y) = (x.clone(), y.clone());
+        SwapRouter::add_pool(e.clone(), admin.clone(), pool.clone(), x, y, 30, false);
+        SwapRouter::update_pool_reserves(e.clone(), pool, 1_000_000, 1_000_000).unwrap();
+    }
+
+    fn set_pair(e: &Env, admin: &Address, x: &Address, y: &Address, bps: u32) {
+        SwapRouter::set_pair_slippage(e.clone(), admin.clone(), x.clone(), y.clone(), bps);
+    }
+
+    fn remove_pair(e: &Env, admin: &Address, x: &Address, y: &Address) {
+        SwapRouter::remove_pair_slippage(e.clone(), admin.clone(), x.clone(), y.clone());
+    }
+
+    fn pair_slip(e: &Env, x: &Address, y: &Address) -> Option<u32> {
+        SwapRouter::get_pair_slippage(e.clone(), x.clone(), y.clone())
+    }
+
+    fn effective(e: &Env, x: &Address, y: &Address) -> u32 {
+        SwapRouter::get_effective_slippage(e.clone(), x.clone(), y.clone())
+    }
+
+    fn quote(e: &Env, x: &Address, y: &Address, slippage: Option<u32>) -> SwapQuote {
+        SwapRouter::get_quote(e.clone(), x.clone(), y.clone(), 100_000, slippage)
+    }
+
+    fn min_out(quote: &SwapQuote, bps: u32) -> i128 {
+        SwapRouter::calculate_minimum_output(quote.expected_output, bps)
+    }
+
+    #[test]
+    fn test_pair_without_override_uses_global_default() {
+        let env = Env::default();
+        let (router, _admin, a, b, _c) = setup_pair_slippage(&env);
+
+        env.as_contract(&router, || {
+            assert_eq!(pair_slip(&env, &a, &b), None);
+            assert_eq!(effective(&env, &a, &b), DEFAULT_MAX_SLIPPAGE_BPS);
+
+            let q = quote(&env, &a, &b, None);
+            assert_eq!(q.minimum_output, min_out(&q, DEFAULT_MAX_SLIPPAGE_BPS));
+        });
+    }
+
+    #[test]
+    fn test_pair_override_takes_precedence_over_default_in_both_directions() {
+        let env = Env::default();
+        let (router, admin, a, b, c) = setup_pair_slippage(&env);
+
+        env.as_contract(&router, || {
+            set_pair(&env, &admin, &a, &b, 10);
+
+            // The lookup does not depend on token order.
+            assert_eq!(pair_slip(&env, &b, &a), Some(10));
+            assert_eq!(effective(&env, &b, &a), 10);
+
+            let forward = quote(&env, &a, &b, None);
+            assert_eq!(forward.minimum_output, min_out(&forward, 10));
+            let reverse = quote(&env, &b, &a, None);
+            assert_eq!(reverse.minimum_output, min_out(&reverse, 10));
+            assert_ne!(
+                forward.minimum_output,
+                min_out(&forward, DEFAULT_MAX_SLIPPAGE_BPS),
+                "the override must change the quoted bound"
+            );
+
+            let direct = SwapRouter::get_direct_quote(env.clone(), a.clone(), b.clone(), 100_000);
+            let direct = direct.unwrap();
+            assert_eq!(direct.minimum_output, min_out(&direct, 10));
+
+            // Other pairs keep the global default.
+            assert_eq!(pair_slip(&env, &a, &c), None);
+            assert_eq!(effective(&env, &a, &c), DEFAULT_MAX_SLIPPAGE_BPS);
+        });
+    }
+
+    #[test]
+    fn test_explicit_quote_slippage_beats_pair_override() {
+        let env = Env::default();
+        let (router, admin, a, b, _c) = setup_pair_slippage(&env);
+
+        env.as_contract(&router, || {
+            set_pair(&env, &admin, &a, &b, 10);
+
+            let q = quote(&env, &a, &b, Some(50));
+            assert_eq!(q.minimum_output, min_out(&q, 50));
+        });
+    }
+
+    #[test]
+    fn test_pair_override_survives_default_change_and_can_be_removed() {
+        let env = Env::default();
+        let (router, admin, a, b, c) = setup_pair_slippage(&env);
+
+        env.as_contract(&router, || {
+            set_pair(&env, &admin, &a, &b, 10);
+            SwapRouter::update_default_slippage(env.clone(), admin.clone(), 40);
+
+            assert_eq!(effective(&env, &a, &b), 10);
+            assert_eq!(effective(&env, &a, &c), 40);
+
+            remove_pair(&env, &admin, &b, &a);
+            assert_eq!(pair_slip(&env, &a, &b), None);
+            assert_eq!(effective(&env, &a, &b), 40, "falls back to the current default");
+
+            // Removing a pair with no override is a harmless no-op.
+            remove_pair(&env, &admin, &a, &b);
+            assert_eq!(pair_slip(&env, &a, &b), None);
+        });
+    }
+
+    #[test]
+    fn test_pair_override_of_zero_is_allowed() {
+        let env = Env::default();
+        let (router, admin, a, b, _c) = setup_pair_slippage(&env);
+
+        env.as_contract(&router, || {
+            set_pair(&env, &admin, &a, &b, 0);
+
+            let q = quote(&env, &a, &b, None);
+            assert_eq!(q.minimum_output, q.expected_output);
+        });
+    }
+
+    #[test]
+    fn test_set_pair_slippage_validates_input() {
+        let env = Env::default();
+        let (router, admin, a, b, _c) = setup_pair_slippage(&env);
+        let stranger = Address::generate(&env);
+        let too_high = MAX_SLIPPAGE_BPS + 1;
+
+        env.as_contract(&router, || {
+            assert_panic_contains(|| set_pair(&env, &admin, &a, &b, too_high), "InvalidSlippage");
+            assert_panic_contains(|| set_pair(&env, &admin, &a, &a, 10), "InvalidToken");
+            assert_panic_contains(|| set_pair(&env, &stranger, &a, &b, 10), "Unauthorized");
+            assert_panic_contains(|| remove_pair(&env, &stranger, &a, &b), "Unauthorized");
+
+            // Nothing was stored by the rejected calls.
+            assert_eq!(pair_slip(&env, &a, &b), None);
         });
     }
 }
