@@ -25,6 +25,8 @@ import {
     FaInfoCircle
 } from 'react-icons/fa';
 import { isTimestampInDateRange } from '../lib/dateRange';
+import { buildTokenShareView } from '../lib/chartSummary';
+import { ChartSummary } from './ui/chart-summary';
 
 // Types
 interface RewardStream {
@@ -131,6 +133,7 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
     const [historyStartDate, setHistoryStartDate] = useState('');
     const [historyEndDate, setHistoryEndDate] = useState('');
     const historyId = useId();
+    const pieSummaryId = useId();
     const [error, setError] = useState<string | null>(null);
     const [success, setSuccess] = useState<string | null>(null);
     const [swapQuote, setSwapQuote] = useState<SwapQuote | null>(null);
@@ -167,6 +170,17 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                 fill: TOKEN_COLORS[reward.tokenSymbol] || TOKEN_COLORS.default
             }));
     }, [pendingRewards]);
+
+    // Text summary and percent per token, from the same values the pie draws
+    const pieView = useMemo(
+        () => buildTokenShareView('Reward distribution', pieChartData),
+        [pieChartData]
+    );
+    // `sharePercent` is per entry; recharts reserves the name `percent`
+    const pieData = useMemo(
+        () => pieChartData.map((entry, index) => ({ ...entry, sharePercent: pieView.percents[index] })),
+        [pieChartData, pieView]
+    );
 
     // Handle stream selection
     const handleStreamToggle = useCallback((index: number) => {
@@ -431,18 +445,27 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                         </div>
                         <div className="chart-container">
                             {pieChartData.length > 0 ? (
+                                <>
+                                <div
+                                    role="img"
+                                    aria-label="Donut chart of pending rewards by token."
+                                    aria-describedby={pieSummaryId}
+                                >
                                 <ResponsiveContainer width="100%" height={250}>
                                     <PieChart>
                                         <Pie
-                                            data={pieChartData}
+                                            data={pieData}
                                             cx="50%"
                                             cy="50%"
                                             innerRadius={CHART_CONFIG.innerRadius}
                                             outerRadius={CHART_CONFIG.outerRadius}
                                             paddingAngle={CHART_CONFIG.paddingAngle}
                                             dataKey="value"
+                                            label={({ payload }: { payload: { name: string; sharePercent: number } }) =>
+                                                `${payload.name} ${payload.sharePercent}%`
+                                            }
                                         >
-                                            {pieChartData.map((entry, index) => (
+                                            {pieData.map((entry, index) => (
                                                 <Cell
                                                     key={`cell-${index}`}
                                                     fill={entry.fill}
@@ -467,12 +490,31 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                                             height={36}
                                             formatter={(value, entry: any) => (
                                                 <span style={{ color: '#fff' }}>
-                                                    {value} ({formatUsd(entry.payload.usdValue)})
+                                                    {value} {entry.payload.sharePercent}% ({formatUsd(entry.payload.usdValue)})
                                                 </span>
                                             )}
                                         />
                                     </PieChart>
                                 </ResponsiveContainer>
+                                </div>
+                                <ChartSummary
+                                    id={pieSummaryId}
+                                    summary={pieView.summary}
+                                    style={{ color: 'inherit' }}
+                                    table={{
+                                        caption: 'Pending rewards by token',
+                                        headers: ['Token', 'Share', 'Amount', 'Value'],
+                                        rows: pieView.rows.map(row => ({
+                                            header: row.name,
+                                            cells: [
+                                                `${row.percent}%`,
+                                                `${formatAmount(row.value)} ${row.name}`,
+                                                formatUsd(row.usdValue)
+                                            ]
+                                        }))
+                                    }}
+                                />
+                                </>
                             ) : (
                                 <div className="no-rewards">
                                     <FaCoins />
