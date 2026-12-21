@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -20,6 +20,8 @@ import {
 import { useYieldVault } from '../hooks/useYieldVault';
 import { useTxStatus } from '../hooks/useTxStatus';
 import { shortenAddress } from '../lib/freighter';
+import { buildDepositReview, estimateShares, type DepositReview as DepositReviewData } from '../lib/depositReview';
+import { DepositReview } from './DepositReview';
 
 interface YieldVaultCardProps {
   vaultAddress: string;
@@ -91,6 +93,11 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
     null,
   );
   const [error, setError] = useState<string | null>(null);
+  const [depositErrors, setDepositErrors] = useState<string[]>([]);
+  const [review, setReview] = useState<DepositReviewData | null>(null);
+  const submittingDeposit = useRef(false);
+  const reviewButtonRef = useRef<HTMLButtonElement>(null);
+  const returnFocusToReview = useRef(false);
 
   const { txStatus, txHash, txError, runTx, resetTx } = useTxStatus();
 
@@ -130,18 +137,90 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
     }
   }, [hookError]);
 
-  const handleDeposit = async () => {
-    if (!depositAmountA || !depositAmountB) return;
+  // Back to edit: once the review has unmounted, return focus to its opener.
+  useEffect(() => {
+    if (review === null && returnFocusToReview.current) {
+      returnFocusToReview.current = false;
+      reviewButtonRef.current?.focus();
+    }
+  }, [review]);
+
+  const handleReviewDeposit = () => {
+    const result = buildDepositReview({
+      amountA: depositAmountA,
+      amountB: depositAmountB,
+      isPaused,
+      hasSigner: walletConnected || Boolean(keypair),
+      signerAddress: walletAddress,
+      vaultLabel: vaultInfo?.name || 'Yield Vault',
+      vaultAddress,
+      network,
+      tokenA: vaultInfo?.tokenA ?? null,
+      tokenB: vaultInfo?.tokenB ?? null,
+      metrics: vaultMetrics,
+    });
+    if (!result.ok) {
+      setDepositErrors(result.errors);
+      return;
+    }
+    setDepositErrors([]);
+    setReview(result.review);
+  };
+
+  // Reason Confirm must not go ahead, or null when it may. Reads the latest render.
+  function getConfirmBlockReason(): string | null {
+    if (!review) return null;
+    if (isPaused) return 'The vault is paused. Deposits are not accepted right now.';
+    if (!walletConnected && !keypair) {
+      return 'The signer is no longer available. Connect a wallet or configure a keypair.';
+    }
+    if (txStatus === 'submitting' || txStatus === 'pending') {
+      return 'A transaction is already in progress.';
+    }
+    if (
+      review.vaultAddress !== vaultAddress ||
+      review.network !== network ||
+      review.signerAddress !== walletAddress
+    ) {
+      return 'The vault, network or signer changed after you reviewed this deposit. Go back and review it again.';
+    }
+    if (vaultMetrics && estimateShares(review.amountA, review.amountB, vaultMetrics) === 0n) {
+      return 'This deposit is too small, or the vault cannot price shares right now. It would receive 0 shares and the vault would reject it.';
+    }
+    return null;
+  }
+
+  const handleBackToEdit = () => {
+    if (submittingDeposit.current) return;
+    returnFocusToReview.current = true;
+    setReview(null);
+  };
+
+  // Submits the reviewed snapshot, never the live input values.
+  const handleConfirmDeposit = async () => {
+    // Re-check right before signing: the live state must still match the review.
+    if (!review || submittingDeposit.current || getConfirmBlockReason() !== null) return;
+    submittingDeposit.current = true;
+    const reviewed = review;
     setLastTxAction('deposit');
     resetTx();
     setError(null);
 
-    await runTx(async () => {
-      const result = await deposit(BigInt(depositAmountA), BigInt(depositAmountB), 0n);
-      setDepositAmountA('');
-      setDepositAmountB('');
-      return result;
-    });
+    try {
+      await runTx(async () => {
+        const result = await deposit(reviewed.amountA, reviewed.amountB, 0n);
+        if (result?.success) {
+          setDepositAmountA('');
+          setDepositAmountB('');
+        }
+        return result;
+      });
+    } finally {
+      submittingDeposit.current = false;
+      // The review unmounts with focus on Confirm; hand focus back to its opener.
+      returnFocusToReview.current = true;
+      setReview(null);
+    }
   };
 
   const handleWithdraw = async () => {
@@ -169,7 +248,10 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
   };
 
   const retryLastTransaction = () => {
-    if (lastTxAction === 'deposit') void handleDeposit();
+    if (lastTxAction === 'deposit') {
+      resetTx();
+      handleReviewDeposit();
+    }
     if (lastTxAction === 'withdraw') void handleWithdraw();
     if (lastTxAction === 'harvest') void handleHarvest();
   };
@@ -222,6 +304,12 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
 
   const isTxInFlight = txStatus === 'submitting' || txStatus === 'pending';
   const hasKeypair = Boolean(keypair);
+  // Estimate from the live vault data, so the 30 s auto-refresh is reflected.
+  const liveEstimate =
+    review && vaultMetrics
+      ? estimateShares(review.amountA, review.amountB, vaultMetrics)
+      : null;
+  const confirmDisabledReason = getConfirmBlockReason();
 
   return (
     <Card className="w-full max-w-2xl mx-auto">
@@ -426,8 +514,11 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
                   type="number"
                   placeholder="0"
                   value={depositAmountA}
-                  onChange={(e) => setDepositAmountA(e.target.value)}
-                  disabled={isPaused || isTxInFlight}
+                  onChange={(e) => {
+                    setDepositAmountA(e.target.value);
+                    setDepositErrors([]);
+                  }}
+                  disabled={isPaused || isTxInFlight || review !== null}
                 />
               </div>
               <div>
@@ -436,20 +527,46 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
                   type="number"
                   placeholder="0"
                   value={depositAmountB}
-                  onChange={(e) => setDepositAmountB(e.target.value)}
-                  disabled={isPaused || isTxInFlight}
+                  onChange={(e) => {
+                    setDepositAmountB(e.target.value);
+                    setDepositErrors([]);
+                  }}
+                  disabled={isPaused || isTxInFlight || review !== null}
                 />
               </div>
             </div>
+            {depositErrors.length > 0 && (
+              <div
+                className="rounded-md border border-red-200 bg-red-50 p-3 text-xs text-red-800"
+                role="alert"
+              >
+                <ul className="list-disc space-y-1 pl-4">
+                  {depositErrors.map((message) => (
+                    <li key={message}>{message}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {review && (
+              <DepositReview
+                review={{ ...review, estimatedShares: liveEstimate }}
+                confirmDisabled={confirmDisabledReason !== null}
+                confirmDisabledReason={confirmDisabledReason}
+                backDisabled={isTxInFlight}
+                onConfirm={() => void handleConfirmDeposit()}
+                onBack={handleBackToEdit}
+              />
+            )}
             <Button
-              onClick={handleDeposit}
-              disabled={!depositAmountA || !depositAmountB || isPaused || (!walletConnected && !hasKeypair) || isTxInFlight}
+              ref={reviewButtonRef}
+              onClick={handleReviewDeposit}
+              disabled={isPaused || (!walletConnected && !hasKeypair) || isTxInFlight || review !== null}
               className="w-full"
             >
               {isTxInFlight ? (
                 <><Loader2 className="h-4 w-4 mr-2 animate-spin" />Processing…</>
               ) : (
-                'Deposit'
+                'Review deposit'
               )}
             </Button>
             {!walletConnected && !hasKeypair && (
