@@ -102,6 +102,8 @@ pub enum VaultError {
     DepositFeeTooHigh = 28,
     /// The requested operation class is paused.
     OperationPaused = 29,
+    /// Claiming rewards from the underlying pool failed.
+    HarvestClaimFailed = 30,
 }
 
 #[contracttype]
@@ -731,8 +733,14 @@ impl YieldVault {
 
         // Claim rewards from AMM pool (simplified - would call AMM contract)
         // This is a placeholder for actual reward claiming logic
-        let rewards_a = Self::calculate_pending_rewards(&env, &vault_info.pool_id);
-        let rewards_b = Self::calculate_pending_rewards(&env, &vault_info.pool_id);
+        let rewards_a = Self::calculate_pending_rewards(&env, &vault_info.pool_id)
+            .unwrap_or_else(|e| panic_with_error!(&env, e));
+        let rewards_b = Self::calculate_pending_rewards(&env, &vault_info.pool_id)
+            .unwrap_or_else(|e| panic_with_error!(&env, e));
+
+        if rewards_a < 0 || rewards_b < 0 {
+            panic_with_error!(&env, VaultError::HarvestClaimFailed);
+        }
 
         if rewards_a > 0 || rewards_b > 0 {
             // Apply harvest fee
@@ -794,6 +802,11 @@ impl YieldVault {
             env.events().publish(
                 (Symbol::new(&env, "harvest"),),
                 (caller.clone(), net_rewards_a, net_rewards_b, fee_a, fee_b),
+            );
+        } else {
+            env.events().publish(
+                (Symbol::new(&env, "harvest_empty"),),
+                (caller.clone(),),
             );
         }
 
@@ -1301,10 +1314,23 @@ impl YieldVault {
     }
 
     /// Calculate pending rewards (placeholder)
-    fn calculate_pending_rewards(_env: &Env, _pool_id: &Address) -> i128 {
+    fn calculate_pending_rewards(env: &Env, _pool_id: &Address) -> Result<i128, VaultError> {
+        #[cfg(test)]
+        if let Some(override_val) = env
+            .storage()
+            .instance()
+            .get::<Symbol, i128>(&Symbol::new(env, "test_reward_override"))
+        {
+            if override_val < 0 {
+                return Err(VaultError::HarvestClaimFailed);
+            }
+            return Ok(override_val);
+        }
+
         // This would integrate with Stellar AMM to calculate actual rewards
         // For now, return a simulated value
-        1000i128
+        let _ = env;
+        Ok(1000i128)
     }
 
     /// A zeroed withdrawal window, used when none has been recorded yet.
@@ -2099,6 +2125,55 @@ mod tests {
         assert_eq!(token_b_client.balance(&treasury), 10);
         assert_eq!(token_a_client.balance(&admin), 0);
         assert_eq!(token_b_client.balance(&admin), 0);
+    }
+
+    #[test]
+    fn test_harvest_empty_rewards_emits_harvest_empty_event() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, _, _, _, _, _, admin, _) = setup(&env, 0, 100, 0);
+
+        env.as_contract(&vault.address, || {
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "test_reward_override"), &0i128);
+        });
+
+        vault.harvest(&admin);
+
+        let events = env.events().all();
+        let mut saw_harvest_empty = false;
+        let mut saw_harvest = false;
+        for (_, topics, _) in events.iter() {
+            if let Some(topic) = topics.first() {
+                if let Ok(sym) = soroban_sdk::TryIntoVal::try_into_val(&topic, &env) {
+                    let sym: Symbol = sym;
+                    if sym == Symbol::new(&env, "harvest_empty") {
+                        saw_harvest_empty = true;
+                    } else if sym == Symbol::new(&env, "harvest") {
+                        saw_harvest = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_harvest_empty, "expected harvest_empty event");
+        assert!(!saw_harvest, "did not expect harvest event when rewards are 0");
+    }
+
+    #[test]
+    fn test_harvest_failed_claim_returns_harvest_claim_failed_error() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let (vault, _, _, _, _, _, admin, _) = setup(&env, 0, 100, 0);
+
+        env.as_contract(&vault.address, || {
+            env.storage()
+                .instance()
+                .set(&Symbol::new(&env, "test_reward_override"), &-1i128);
+        });
+
+        let res = vault.try_harvest(&admin);
+        assert_eq!(res, Err(Ok(VaultError::HarvestClaimFailed)));
     }
 
     // ============ HARVEST CADENCE TESTS (Issue #261) ============
