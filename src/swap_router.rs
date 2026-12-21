@@ -276,7 +276,18 @@ impl SwapRouter {
 
     // ==================== Pool Management ====================
 
-    /// Add a new pool (admin only)
+    /// Add a new pool (admin only).
+    ///
+    /// # Duplicate-pair policy
+    /// Multiple distinct `pool_address` entries for the same `(token_a, token_b)` pair
+    /// (in either token order) are **explicitly allowed**. The router performs depth-aware
+    /// routing across competing pools for the same pair—such as pools with different fee
+    /// tiers, liquidity depths, or curve types (constant-product vs. stable-swap)—so
+    /// restricting a pair to a single pool would break multi-pool routing and quote
+    /// optimization.
+    ///
+    /// Re-registering an already-registered `pool_address` is rejected with
+    /// [`SwapError::PoolExists`].
     pub fn add_pool(
         env: Env,
         admin: Address,

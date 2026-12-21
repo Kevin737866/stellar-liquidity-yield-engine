@@ -358,6 +358,67 @@ describe('AutoRebalancer IL tolerance check (Issue #273)', () => {
 
     expect(results[0].success).toBe(false);
     expect(results[0].message).toMatch(/Harvest skipped/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cost-versus-reward check in compounding decision
+// ---------------------------------------------------------------------------
+describe('AutoRebalancer harvest cost-versus-reward check', () => {
+  it('declines a harvest when expected reward does not justify the cost', async () => {
+    const keeper = new AutoRebalancer(
+      baseConfig({
+        expectedHarvestReward: 5,
+        estimatedHarvestCost: 10,
+        cooldownHours: 0,
+      }),
+    );
+
+    const results = await keeper.run();
+
+    expect(results).toHaveLength(1);
+    expect(results[0].success).toBe(false);
+    expect(results[0].message).toMatch(/Harvest skipped/);
+    expect(results[0].rejectionReason).toMatch(/Harvest skipped/);
+  });
+
+  it('declines a harvest when net gain does not exceed minHarvestNetGain', async () => {
+    const keeper = new AutoRebalancer(
+      baseConfig({
+        expectedHarvestReward: 15,
+        estimatedHarvestCost: 10,
+        minHarvestNetGain: 5,
+        cooldownHours: 0,
+      }),
+    );
+
+    const results = await keeper.run();
+
+    expect(results).toHaveLength(1);
+    expect(results[0].success).toBe(false);
+    expect(results[0].message).toMatch(/Harvest skipped/);
+  });
+
+  it('does not skip when expected reward exceeds estimated cost and minHarvestNetGain', async () => {
+    const keeper = new AutoRebalancer(
+      baseConfig({
+        expectedHarvestReward: 25,
+        estimatedHarvestCost: 10,
+        minHarvestNetGain: 5,
+        cooldownHours: 0,
+      }),
+    );
+
+    const results = await keeper.run();
+
+    for (const r of results) {
+      if (!r.success) {
+        expect(r.message).not.toMatch(/Harvest skipped/);
+      }
+    }
+  });
+});
+
 describe('AutoRebalancer cron scheduling', () => {
   it('isReadyForRebalance returns true when cooldown has passed (cooldown-only mode)', () => {
     const config = baseConfig({
