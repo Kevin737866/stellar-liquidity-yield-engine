@@ -20,6 +20,7 @@ import {
   DEFAULT_CONFIRMATION_POLL_INTERVAL_MS,
   validateConfirmationTiming,
 } from './utils/transaction';
+import { sdkLogger } from './logRedaction';
 
 // ===== Configuration =====
 
@@ -640,7 +641,7 @@ export class GovernanceSDK {
       );
       return BigInt(result);
     } catch (error) {
-      console.error('Error getting token balance:', error);
+      sdkLogger.error('Error getting token balance:', error);
       throw error;
     }
   }
@@ -657,7 +658,7 @@ export class GovernanceSDK {
       );
       return BigInt(result);
     } catch (error) {
-      console.error('Error getting total supply:', error);
+      sdkLogger.error('Error getting total supply:', error);
       throw error;
     }
   }
@@ -812,7 +813,7 @@ export class GovernanceSDK {
       );
       return BigInt(result);
     } catch (error) {
-      console.error('Error getting voting power:', error);
+      sdkLogger.error('Error getting voting power:', error);
       throw error;
     }
   }
@@ -834,7 +835,7 @@ export class GovernanceSDK {
       );
       return BigInt(result);
     } catch (error) {
-      console.error('Error getting boosted balance:', error);
+      sdkLogger.error('Error getting boosted balance:', error);
       throw error;
     }
   }
@@ -856,7 +857,7 @@ export class GovernanceSDK {
       );
       return Number(result);
     } catch (error) {
-      console.error('Error getting boost multiplier:', error);
+      sdkLogger.error('Error getting boost multiplier:', error);
       throw error;
     }
   }
@@ -891,7 +892,7 @@ export class GovernanceSDK {
         boostMultiplier
       };
     } catch (error) {
-      console.error('Error getting lock info:', error);
+      sdkLogger.error('Error getting lock info:', error);
       throw error;
     }
   }
@@ -995,7 +996,7 @@ export class GovernanceSDK {
       );
       return BigInt(result);
     } catch (error) {
-      console.error('Error getting pending rewards:', error);
+      sdkLogger.error('Error getting pending rewards:', error);
       throw error;
     }
   }
@@ -1017,7 +1018,7 @@ export class GovernanceSDK {
       );
       return BigInt(result);
     } catch (error) {
-      console.error('Error getting stake balance:', error);
+      sdkLogger.error('Error getting stake balance:', error);
       throw error;
     }
   }
@@ -1062,7 +1063,7 @@ export class GovernanceSDK {
         transactions.push(tx);
       } catch (error) {
         // Week may have already been claimed
-        console.log(`Week ${week} already claimed or not available`);
+        sdkLogger.log(`Week ${week} already claimed or not available`);
       }
     }
 
@@ -1086,7 +1087,7 @@ export class GovernanceSDK {
       );
       return BigInt(result);
     } catch (error) {
-      console.error('Error getting claimable fees:', error);
+      sdkLogger.error('Error getting claimable fees:', error);
       throw error;
     }
   }
@@ -1103,7 +1104,7 @@ export class GovernanceSDK {
       );
       return BigInt(result);
     } catch (error) {
-      console.error('Error getting total fees:', error);
+      sdkLogger.error('Error getting total fees:', error);
       throw error;
     }
   }
@@ -1287,7 +1288,7 @@ export class GovernanceSDK {
         passed: hasPassed
       };
     } catch (error) {
-      console.error('Error getting proposal:', error);
+      sdkLogger.error('Error getting proposal:', error);
       throw error;
     }
   }
@@ -1423,7 +1424,7 @@ export class GovernanceSDK {
         insuranceReserveTarget: Number(insuranceReserve)
       };
     } catch (error) {
-      console.error('Error getting protocol parameters:', error);
+      sdkLogger.error('Error getting protocol parameters:', error);
       throw error;
     }
   }
