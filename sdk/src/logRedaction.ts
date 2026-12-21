@@ -29,3 +29,24 @@ export function isLogRedactionEnabled(env: NodeJS.ProcessEnv = process.env): boo
 export function safeLogText(text: string, enabled: boolean = isLogRedactionEnabled()): string {
   return enabled ? redactIdentifiers(text) : text;
 }
+
+/**
+ * Redact the arguments of an SDK log call when redaction is enabled (#416).
+ * String arguments and error messages are masked. Other values pass through unchanged,
+ * so the default output (redaction off) is identical to plain `console`.
+ */
+export function redactLogArgs(args: unknown[], enabled: boolean = isLogRedactionEnabled()): unknown[] {
+  if (!enabled) return args;
+  return args.map((arg) => {
+    if (typeof arg === 'string') return redactIdentifiers(arg);
+    if (arg instanceof Error) return `${arg.name}: ${redactIdentifiers(arg.message)}`;
+    return arg;
+  });
+}
+
+/** `console` wrapper for SDK log output. Use it instead of `console` so opt-in redaction applies (#416). */
+export const sdkLogger = {
+  log: (...args: unknown[]) => console.log(...redactLogArgs(args)),
+  warn: (...args: unknown[]) => console.warn(...redactLogArgs(args)),
+  error: (...args: unknown[]) => console.error(...redactLogArgs(args)),
+};

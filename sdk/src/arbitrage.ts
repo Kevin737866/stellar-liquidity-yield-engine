@@ -3,6 +3,7 @@ import axios from 'axios';
 import { safeLogText } from './logRedaction';
 import { WriteRateLimiter } from './utils/rateLimiter';
 import { BoundedCache, type BoundedCacheStats } from './utils/boundedCache';
+import { sdkLogger } from './logRedaction';
 
 /**
  * Default number of scanned pools retained in `ArbitrageScanner`'s cache.
@@ -251,7 +252,7 @@ export class HorizonVolatilitySource implements VolatilitySource {
       };
     } catch (error) {
       // Pool IDs are hashes; the error text may include account IDs. Redacted when opted in (#416).
-      console.error(
+      sdkLogger.error(
         safeLogText(`Failed to fetch price history for pool ${poolId}: ${error instanceof Error ? error.message : String(error)}`),
       );
       return null;
@@ -322,7 +323,7 @@ export class ArbitrageScanner {
       this.lastScanTime = now;
       return poolMetrics;
     } catch (error) {
-      console.error('Error scanning pools:', error);
+      sdkLogger.error('Error scanning pools:', error);
       return [];
     }
   }
@@ -406,7 +407,7 @@ export class ArbitrageScanner {
       !scanOptions.investmentAsset ||
       !scanOptions.sourcePoolId
     ) {
-      console.warn(
+      sdkLogger.warn(
         'Skipping arbitrage opportunities because a valid investment and round-trip cost estimator are required',
       );
       return opportunities;
@@ -419,13 +420,13 @@ export class ArbitrageScanner {
         !Number.isSafeInteger(pool.volatility_24h) ||
         pool.volatility_24h < 0
       ) {
-        console.warn(`Skipping pool ${pool.pool_id}: invalid APY or risk metrics`);
+        sdkLogger.warn(`Skipping pool ${pool.pool_id}: invalid APY or risk metrics`);
         continue;
       }
 
       const apy_delta = Math.max(0, pool.current_apy - currentVaultApy);
       if (!Number.isSafeInteger(apy_delta)) {
-        console.warn(`Skipping pool ${pool.pool_id}: APY difference exceeds safe precision`);
+        sdkLogger.warn(`Skipping pool ${pool.pool_id}: APY difference exceeds safe precision`);
         continue;
       }
 
@@ -440,7 +441,7 @@ export class ArbitrageScanner {
             destinationPoolId: pool.pool_id,
           });
         } catch (error) {
-          console.error(`Failed to estimate round-trip costs for pool ${pool.pool_id}:`, error);
+          sdkLogger.error(`Failed to estimate round-trip costs for pool ${pool.pool_id}:`, error);
           continue;
         }
 
@@ -454,7 +455,7 @@ export class ArbitrageScanner {
           estimate.executionCost < BigInt(0) ||
           estimate.protocolCost < BigInt(0)
         ) {
-          console.warn(
+          sdkLogger.warn(
             `Skipping pool ${pool.pool_id}: round-trip cost estimate is unavailable, invalid, or in incompatible units`,
           );
           continue;
@@ -623,8 +624,8 @@ export class ArbitrageExecutor {
         // 3. Submit to network
         // 4. Wait for confirmation
 
-        console.log(`Executing arbitrage: ${currentPoolId} -> ${opportunity.pool_id}`);
-        console.log(`Amount: ${amount}, Projected APY gain: ${opportunity.apy_delta} bp`);
+        sdkLogger.log(`Executing arbitrage: ${currentPoolId} -> ${opportunity.pool_id}`);
+        sdkLogger.log(`Amount: ${amount}, Projected APY gain: ${opportunity.apy_delta} bp`);
 
         // Simulated successful execution
         const txHash = `tx_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
