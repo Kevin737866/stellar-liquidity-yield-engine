@@ -276,7 +276,18 @@ impl SwapRouter {
 
     // ==================== Pool Management ====================
 
-    /// Add a new pool (admin only)
+    /// Add a new pool (admin only).
+    ///
+    /// # Duplicate-pair policy
+    /// Multiple distinct `pool_address` entries for the same `(token_a, token_b)` pair
+    /// (in either token order) are **explicitly allowed**. The router performs depth-aware
+    /// routing across competing pools for the same pair—such as pools with different fee
+    /// tiers, liquidity depths, or curve types (constant-product vs. stable-swap)—so
+    /// restricting a pair to a single pool would break multi-pool routing and quote
+    /// optimization.
+    ///
+    /// Re-registering an already-registered `pool_address` is rejected with
+    /// [`SwapError::PoolExists`].
     pub fn add_pool(
         env: Env,
         admin: Address,
@@ -1901,6 +1912,139 @@ mod tests {
             let result =
                 SwapRouter::get_route_fees(env.clone(), token_a.clone(), token_a.clone(), 1_000);
             assert_eq!(result, Err(SwapError::InvalidPath));
+        });
+    }
+
+    // ==================== Pool Registry Duplicate-Pair Policy ====================
+
+    #[test]
+    fn test_add_pool_allows_multiple_distinct_pools_for_same_token_pair() {
+        let env = Env::default();
+        let contract = env.register(SwapRouter, ());
+        env.as_contract(&contract, || {
+            let admin = Address::generate(&env);
+            let treasury = Address::generate(&env);
+            let xlm_token = Address::generate(&env);
+            SwapRouter::initialize(env.clone(), admin.clone(), treasury, xlm_token);
+
+            let token_a = Address::generate(&env);
+            let token_b = Address::generate(&env);
+            let pool_standard = Address::generate(&env);
+            let pool_stable = Address::generate(&env);
+
+            // First pool for (token_a, token_b)
+            SwapRouter::add_pool(
+                env.clone(),
+                admin.clone(),
+                pool_standard.clone(),
+                token_a.clone(),
+                token_b.clone(),
+                30,
+                false,
+            );
+
+            // Second distinct pool for the same (token_a, token_b) pair is explicitly allowed
+            // to support depth-aware routing across fee tiers and curve types.
+            SwapRouter::add_pool(
+                env.clone(),
+                admin.clone(),
+                pool_stable.clone(),
+                token_a.clone(),
+                token_b.clone(),
+                5,
+                true,
+            );
+
+            let pools = SwapRouter::get_pools(&env);
+            assert_eq!(pools.len(), 2);
+            assert!(pools.contains_key(pool_standard));
+            assert!(pools.contains_key(pool_stable));
+        });
+    }
+
+    #[test]
+    fn test_add_pool_allows_reversed_token_pair_for_distinct_pool() {
+        let env = Env::default();
+        let contract = env.register(SwapRouter, ());
+        env.as_contract(&contract, || {
+            let admin = Address::generate(&env);
+            let treasury = Address::generate(&env);
+            let xlm_token = Address::generate(&env);
+            SwapRouter::initialize(env.clone(), admin.clone(), treasury, xlm_token);
+
+            let token_a = Address::generate(&env);
+            let token_b = Address::generate(&env);
+            let pool_ab = Address::generate(&env);
+            let pool_ba = Address::generate(&env);
+
+            SwapRouter::add_pool(
+                env.clone(),
+                admin.clone(),
+                pool_ab.clone(),
+                token_a.clone(),
+                token_b.clone(),
+                30,
+                false,
+            );
+
+            // Reversed token order (token_b, token_a) with a distinct pool address is also allowed.
+            SwapRouter::add_pool(
+                env.clone(),
+                admin.clone(),
+                pool_ba.clone(),
+                token_b.clone(),
+                token_a.clone(),
+                10,
+                false,
+            );
+
+            let pools = SwapRouter::get_pools(&env);
+            assert_eq!(pools.len(), 2);
+            assert!(pools.contains_key(pool_ab));
+            assert!(pools.contains_key(pool_ba));
+        });
+    }
+
+    #[test]
+    fn test_add_pool_rejects_duplicate_pool_address() {
+        let env = Env::default();
+        let contract = env.register(SwapRouter, ());
+        env.as_contract(&contract, || {
+            let admin = Address::generate(&env);
+            let treasury = Address::generate(&env);
+            let xlm_token = Address::generate(&env);
+            SwapRouter::initialize(env.clone(), admin.clone(), treasury, xlm_token);
+
+            let token_a = Address::generate(&env);
+            let token_b = Address::generate(&env);
+            let pool_address = Address::generate(&env);
+
+            SwapRouter::add_pool(
+                env.clone(),
+                admin.clone(),
+                pool_address.clone(),
+                token_a.clone(),
+                token_b.clone(),
+                30,
+                false,
+            );
+
+            // Attempting to re-register the same pool_address must fail with SwapError::PoolExists.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                SwapRouter::add_pool(
+                    env.clone(),
+                    admin.clone(),
+                    pool_address.clone(),
+                    token_a.clone(),
+                    token_b.clone(),
+                    5,
+                    true,
+                );
+            }));
+            assert!(
+                result.is_err(),
+                "expected duplicate pool_address registration to fail"
+            );
         });
     }
 }
