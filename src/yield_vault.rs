@@ -2167,7 +2167,10 @@ mod tests {
         assert!(!vault.harvested_this_ledger());
         vault.harvest(&user);
         assert!(vault.harvested_this_ledger());
-        assert!(!vault.can_harvest(), "a keeper should see nothing left to do");
+        assert!(
+            !vault.can_harvest(),
+            "a keeper should see nothing left to do"
+        );
 
         let metrics_after_first = vault.get_metrics();
         let apy_after_first = vault.get_apy();
@@ -2341,7 +2344,7 @@ mod tests {
 
         env.ledger().set_timestamp(4_700);
         assert_eq!(vault.get_seconds_until_next_harvest(), 3_500);
-        vault.set_harvest_interval(&admin, 0);
+        vault.set_harvest_interval(&admin, &0);
 
         assert!(vault.can_harvest());
         vault.harvest(&user);

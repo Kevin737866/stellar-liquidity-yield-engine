@@ -706,7 +706,10 @@ impl SwapRouter {
         let key = Self::pair_slippage_key(&env, &token_a, &token_b);
         if env.storage().instance().has(&key) {
             env.storage().instance().remove(&key);
-            env.events().publish((Symbol::new(&env, "pair_slippage_removed"),), (key.1, key.2));
+            env.events().publish(
+                (Symbol::new(&env, "pair_slippage_removed"),),
+                (key.1, key.2),
+            );
         }
     }
 
@@ -1984,7 +1987,11 @@ mod tests {
     fn setup_pair_slippage(env: &Env) -> (Address, Address, Address, Address, Address) {
         let router = env.register(SwapRouter, ());
         let admin = Address::generate(env);
-        let (a, b, c) = (Address::generate(env), Address::generate(env), Address::generate(env));
+        let (a, b, c) = (
+            Address::generate(env),
+            Address::generate(env),
+            Address::generate(env),
+        );
 
         env.as_contract(&router, || {
             let (treasury, xlm) = (Address::generate(env), Address::generate(env));
@@ -2100,7 +2107,11 @@ mod tests {
 
             remove_pair(&env, &admin, &b, &a);
             assert_eq!(pair_slip(&env, &a, &b), None);
-            assert_eq!(effective(&env, &a, &b), 40, "falls back to the current default");
+            assert_eq!(
+                effective(&env, &a, &b),
+                40,
+                "falls back to the current default"
+            );
 
             // Removing a pair with no override is a harmless no-op.
             remove_pair(&env, &admin, &a, &b);
@@ -2129,7 +2140,10 @@ mod tests {
         let too_high = MAX_SLIPPAGE_BPS + 1;
 
         env.as_contract(&router, || {
-            assert_panic_contains(|| set_pair(&env, &admin, &a, &b, too_high), "InvalidSlippage");
+            assert_panic_contains(
+                || set_pair(&env, &admin, &a, &b, too_high),
+                "InvalidSlippage",
+            );
             assert_panic_contains(|| set_pair(&env, &admin, &a, &a, 10), "InvalidToken");
             assert_panic_contains(|| set_pair(&env, &stranger, &a, &b, 10), "Unauthorized");
             assert_panic_contains(|| remove_pair(&env, &stranger, &a, &b), "Unauthorized");
