@@ -336,3 +336,4 @@ export type {
   StagedUpgradeStageId,
   StagedUpgradeStageStatus,
 } from './stagedUpgrade';
+export * from './networkPassphrase';

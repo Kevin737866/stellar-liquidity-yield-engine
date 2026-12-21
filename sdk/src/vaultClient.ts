@@ -11,6 +11,7 @@ import {
   xdr,
   scValToNative
 } from 'stellar-sdk';
+import { checkNetworkPassphrase } from './networkPassphrase';
 import { EventEmitter } from 'events';
 import {
   VaultInfo,
@@ -658,6 +659,16 @@ export class VaultClient extends EventEmitter {
     // A locally-constructed account is sufficient for read-only simulations;
     // no network lookup or funded account is required.
     return new Account(Keypair.random().publicKey(), '0');
+  }
+
+  /**
+   * Check that this client's configured network passphrase matches the connected RPC (#400).
+   * Submit paths do not call this automatically, to avoid an extra RPC call per transaction.
+   * Call it once at startup, or before signing for a new network. Throws NetworkPassphraseError
+   * on a mismatch or when the RPC cannot confirm the network.
+   */
+  async validateNetworkPassphrase(): Promise<string> {
+    return checkNetworkPassphrase(this.server, this.getNetworkPassphrase());
   }
 
   private getNetworkPassphrase(): string {
