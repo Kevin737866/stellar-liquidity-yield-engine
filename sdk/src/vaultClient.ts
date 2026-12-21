@@ -29,6 +29,8 @@ import {
   VaultEvent
 } from './types';
 import { waitForTransaction } from './utils/transaction';
+import { evaluateStorageCompatibility, type CompatibilityReport } from './compatibility';
+import { instrumentRpcServer } from './rpcTelemetry';
 import {
   WalletMismatchError,
   assertWalletMatches,
@@ -70,7 +72,10 @@ export class VaultClient extends EventEmitter {
     validateConfirmationTiming(confirmationTimeoutMs, confirmationPollIntervalMs);
 
     this.contract = new Contract(vaultAddress.toString());
-    this.server = new SorobanRpc.Server(networkConfig.sorobanRpcUrl);
+    this.server = instrumentRpcServer(
+      new SorobanRpc.Server(networkConfig.sorobanRpcUrl),
+      options.telemetry,
+    );
     this.networkConfig = networkConfig;
     this.simulationSource = options.simulationSource;
     this.confirmationTimeoutMs = confirmationTimeoutMs;
@@ -123,8 +128,6 @@ export class VaultClient extends EventEmitter {
       };
     } catch (error) {
       throw wrapVaultFailure(error, 'Deposit failed', 'DEPOSIT_ERROR');
-    } catch (error: any) {
-      throw new VaultError(`Deposit failed: ${error.message}`, 'DEPOSIT_ERROR');
     }
   }
 
@@ -194,8 +197,6 @@ export class VaultClient extends EventEmitter {
       };
     } catch (error) {
       throw wrapVaultFailure(error, 'Withdraw failed', 'WITHDRAW_ERROR');
-    } catch (error: any) {
-      throw new VaultError(`Withdraw failed: ${error.message}`, 'WITHDRAW_ERROR');
     }
   }
 
@@ -239,8 +240,35 @@ export class VaultClient extends EventEmitter {
       };
     } catch (error) {
       throw wrapVaultFailure(error, 'Harvest failed', 'HARVEST_ERROR');
-    } catch (error: any) {
-      throw new VaultError(`Harvest failed: ${error.message}`, 'HARVEST_ERROR');
+    }
+  }
+
+  /**
+   * Compare the deployed vault's storage version with this SDK build (#413).
+   * Never throws: if the read fails, the status is `unknown` and the message says why.
+   */
+  async checkCompatibility(): Promise<CompatibilityReport> {
+    try {
+      const result = await this.server.simulateTransaction(
+        new TransactionBuilder(
+          await this.getSimulationAccount(),
+          {
+            fee: BASE_FEE,
+            networkPassphrase: this.getNetworkPassphrase()
+          }
+        )
+          .addOperation(this.contract.call('get_storage_version'))
+          .build()
+      );
+
+      if (SorobanRpc.Api.isSimulationError(result)) {
+        return evaluateStorageCompatibility(null);
+      }
+
+      const version = scValToNative(simulationReturnValue(result));
+      return evaluateStorageCompatibility(typeof version === 'number' ? version : null);
+    } catch {
+      return evaluateStorageCompatibility(null);
     }
   }
 
