@@ -281,6 +281,18 @@ pub struct FeeCollectedEvent {
     pub timestamp: u64,
 }
 
+/// Structured event emitted when a queued treasury rotation is committed.
+///
+/// Topic: `("treasury_rotated",)`
+/// Payload: `TreasuryRotatedEvent` (fixed-size, bounded fields).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TreasuryRotatedEvent {
+    pub prior_treasury: Address,
+    pub new_treasury: Address,
+    pub timestamp: u64,
+}
+
 /// Operations that can be paused independently of one another.
 ///
 /// The global `pause` flag still halts every operation; these flags narrow the
@@ -1732,15 +1744,19 @@ impl YieldVault {
                     (min_shares,),
                 );
             }
-            PendingAdminAction::Treasury(treasury) => {
-                let previous = Self::get_treasury(env.clone());
+            PendingAdminAction::Treasury(new_treasury) => {
+                let prior_treasury = Self::get_treasury(env.clone());
                 env.storage()
                     .instance()
-                    .set(&Symbol::new(env, "treasury"), &treasury);
+                    .set(&Symbol::new(env, "treasury"), &new_treasury);
 
                 env.events().publish(
-                    (Symbol::new(env, "treasury_updated"),),
-                    (previous, treasury),
+                    (Symbol::new(env, "treasury_rotated"),),
+                    TreasuryRotatedEvent {
+                        prior_treasury,
+                        new_treasury,
+                        timestamp: env.ledger().timestamp(),
+                    },
                 );
             }
             PendingAdminAction::TimelockDelay(delay) => {
