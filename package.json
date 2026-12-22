@@ -16,7 +16,7 @@
     "validate:docs": "node scripts/validate-docs.js",
     "validate:snippets": "node scripts/validate-docs.js --snippets-only",
     "validate:links": "node scripts/validate-docs.js --links-only",
-    "validate": "npm run validate:docs && npm run validate:snippets"
+    "validate": "npm run validate:docs && npm run validate:snippets",
     "lint": "eslint \"sdk/src/**/*.ts\"",
     "clean": "rm -rf dist",
     "check:release-notes": "node scripts/check-release-notes.js",

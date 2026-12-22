@@ -113,3 +113,9 @@ The snapshot also includes:
 A rejected cursor (`CursorExpiredError`, `pollWithResult()` status
 `cursor_expired`) counts as a failed poll; the listener drops the paging token
 and resumes from its ledger position.
+
+## Event ordering
+
+See [EVENT_ORDERING_GUARANTEES.md](EVENT_ORDERING_GUARANTEES.md) for the
+delivery order guarantees, handler invocation order, and the at-least-once
+delivery model.

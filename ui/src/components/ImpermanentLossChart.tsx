@@ -1,12 +1,56 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useId } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { ChartSummary } from '@/components/ui/chart-summary';
+import { summarizeTrend } from '@/lib/chartSummary';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, AreaChart, Area } from 'recharts';
 import { TrendingDown, TrendingUp, Calculator, Activity } from 'lucide-react';
 import { YieldCalculator } from 'stellar-liquidity-yield-engine-sdk';
+
+type DotShape = 'circle' | 'square' | 'triangle';
+
+interface DotProps {
+  cx?: number;
+  cy?: number;
+  stroke?: string;
+}
+
+/**
+ * Build a dot renderer for a recharts line or area. Each series uses its own
+ * shape, so series can be told apart without relying on color.
+ */
+function shapedDot(shape: DotShape) {
+  const ShapedDot = ({ cx, cy, stroke }: DotProps) => {
+    if (typeof cx !== 'number' || typeof cy !== 'number') return <g />;
+    const r = 3;
+    if (shape === 'square') {
+      return <rect x={cx - r} y={cy - r} width={r * 2} height={r * 2} fill={stroke} />;
+    }
+    if (shape === 'triangle') {
+      return <polygon points={`${cx},${cy - r - 1} ${cx - r - 1},${cy + r} ${cx + r + 1},${cy + r}`} fill={stroke} />;
+    }
+    return <circle cx={cx} cy={cy} r={r} fill={stroke} />;
+  };
+  return ShapedDot;
+}
+
+/**
+ * Line and area styles. Each series has its own dash pattern (the legend shows
+ * it through legendType="plainline") and lines also have their own dot shape.
+ */
+export const IL_SERIES = {
+  impermanentLoss: { name: 'Impermanent Loss', dash: '8 3 2 3', dot: shapedDot('circle') },
+  lpValue: { name: 'LP Position Value', dash: '12 4', dot: shapedDot('square') },
+  holdValue: { name: 'Hold Strategy', dash: '5 5', dot: shapedDot('triangle') },
+} as const;
+
+export const IL_AREA_SERIES = {
+  impermanentLoss: { name: 'Impermanent Loss', dash: '8 3 2 3' },
+  cumulativeLoss: { name: 'Cumulative Effect', dash: '2 3' },
+} as const;
 
 interface ImpermanentLossChartProps {
   initialPriceRatio?: number;
@@ -130,6 +174,46 @@ export const ImpermanentLossChart: React.FC<ImpermanentLossChartProps> = ({
   const formatPercent = (value: number) => `${value.toFixed(2)}%`;
   const formatRatio = (value: number) => value.toFixed(2);
 
+  const ratioChartId = useId();
+  const timelineChartId = useId();
+
+  const ratioSummary = useMemo(
+    () =>
+      ([
+        ['Impermanent loss', 'impermanentLoss'],
+        ['LP position value', 'lpValue'],
+        ['Hold strategy value', 'holdValue'],
+      ] as const)
+        .map(([label, key]) =>
+          summarizeTrend({
+            label,
+            points: chartData.map((row) => ({ x: `price ratio ${row.priceRatio.toFixed(2)}`, y: row[key] })),
+            format: (value) => `${value.toFixed(2)}%`,
+            neutral: true,
+          }),
+        )
+        .join(' '),
+    [chartData],
+  );
+
+  const timelineSummary = useMemo(
+    () =>
+      ([
+        ['Impermanent loss', 'impermanentLoss'],
+        ['Cumulative effect', 'cumulativeLoss'],
+      ] as const)
+        .map(([label, key]) =>
+          summarizeTrend({
+            label,
+            points: timeSeriesData.map((row) => ({ x: `day ${row.day}`, y: row[key] })),
+            format: (value) => `${value.toFixed(2)}%`,
+            neutral: true,
+          }),
+        )
+        .join(' '),
+    [timeSeriesData],
+  );
+
   return (
     <Card className="w-full max-w-6xl mx-auto">
       <CardHeader>
@@ -213,7 +297,12 @@ export const ImpermanentLossChart: React.FC<ImpermanentLossChartProps> = ({
           </TabsContent>
 
           <TabsContent value="chart" className="space-y-4">
-            <div className="h-96">
+            <div
+              className="h-96"
+              role="img"
+              aria-label="Line chart of impermanent loss, LP position value and hold strategy value across price ratios."
+              aria-describedby={ratioChartId}
+            >
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={chartData}>
                   <CartesianGrid strokeDasharray="3 3" />
@@ -234,30 +323,51 @@ export const ImpermanentLossChart: React.FC<ImpermanentLossChartProps> = ({
                     dataKey="impermanentLoss" 
                     stroke="#ef4444" 
                     strokeWidth={2}
-                    name="Impermanent Loss"
+                    strokeDasharray={IL_SERIES.impermanentLoss.dash}
+                    legendType="plainline"
+                    dot={IL_SERIES.impermanentLoss.dot}
+                    name={IL_SERIES.impermanentLoss.name}
                   />
                   <Line 
                     type="monotone" 
                     dataKey="lpValue" 
                     stroke="#3b82f6" 
                     strokeWidth={2}
-                    name="LP Position Value"
+                    strokeDasharray={IL_SERIES.lpValue.dash}
+                    legendType="plainline"
+                    dot={IL_SERIES.lpValue.dot}
+                    name={IL_SERIES.lpValue.name}
                   />
                   <Line 
                     type="monotone" 
                     dataKey="holdValue" 
                     stroke="#10b981" 
                     strokeWidth={2}
-                    strokeDasharray="5 5"
-                    name="Hold Strategy"
+                    strokeDasharray={IL_SERIES.holdValue.dash}
+                    legendType="plainline"
+                    dot={IL_SERIES.holdValue.dot}
+                    name={IL_SERIES.holdValue.name}
                   />
                 </LineChart>
               </ResponsiveContainer>
             </div>
             
+            <ChartSummary
+              id={ratioChartId}
+              summary={ratioSummary}
+              table={{
+                caption: 'Impermanent loss, LP position value and hold strategy value by price ratio',
+                headers: ['Price ratio', 'Impermanent loss', 'LP position value', 'Hold strategy value'],
+                rows: chartData.map((row) => ({
+                  header: formatRatio(row.priceRatio),
+                  cells: [row.impermanentLoss, row.lpValue, row.holdValue].map(formatPercent),
+                })),
+              }}
+            />
+
             <div className="text-sm text-gray-600">
               <p>This chart shows impermanent loss across different price ratios.</p>
-              <p>The red line represents the loss percentage, while the blue line shows the LP position value relative to holding.</p>
+              <p>The dash-dot line with circles shows the loss percentage, while the long-dash line with squares shows the LP position value relative to holding. The short-dash line with triangles is the hold strategy.</p>
             </div>
           </TabsContent>
 
@@ -284,7 +394,12 @@ export const ImpermanentLossChart: React.FC<ImpermanentLossChartProps> = ({
                 </Button>
               </div>
             </div>
-            <div className="h-96">
+            <div
+              className="h-96"
+              role="img"
+              aria-label="Area chart of impermanent loss and cumulative effect over time."
+              aria-describedby={timelineChartId}
+            >
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={timeSeriesData}>
                   <CartesianGrid strokeDasharray="3 3" />
@@ -306,7 +421,9 @@ export const ImpermanentLossChart: React.FC<ImpermanentLossChartProps> = ({
                     stroke="#ef4444" 
                     fill="#ef4444"
                     fillOpacity={0.3}
-                    name="Impermanent Loss"
+                    strokeDasharray={IL_AREA_SERIES.impermanentLoss.dash}
+                    legendType="plainline"
+                    name={IL_AREA_SERIES.impermanentLoss.name}
                   />
                   <Area 
                     type="monotone" 
@@ -314,12 +431,27 @@ export const ImpermanentLossChart: React.FC<ImpermanentLossChartProps> = ({
                     stroke="#f59e0b" 
                     fill="#f59e0b"
                     fillOpacity={0.3}
-                    name="Cumulative Effect"
+                    strokeDasharray={IL_AREA_SERIES.cumulativeLoss.dash}
+                    legendType="plainline"
+                    name={IL_AREA_SERIES.cumulativeLoss.name}
                   />
                 </AreaChart>
               </ResponsiveContainer>
             </div>
             
+            <ChartSummary
+              id={timelineChartId}
+              summary={timelineSummary}
+              table={{
+                caption: 'Impermanent loss and cumulative effect by day',
+                headers: ['Day', 'Impermanent loss', 'Cumulative effect'],
+                rows: timeSeriesData.map((row) => ({
+                  header: String(row.day),
+                  cells: [row.impermanentLoss, row.cumulativeLoss].map(formatPercent),
+                })),
+              }}
+            />
+
             <div className="text-sm text-gray-600">
               <p>This chart shows how impermanent loss evolves over time based on the current price trajectory.</p>
             </div>
