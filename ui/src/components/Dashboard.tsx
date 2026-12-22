@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useState, type KeyboardEvent } from 'react';
+import { useId, useRef, useState, type KeyboardEvent } from 'react';
 import {
   Activity,
   ArrowDownToLine,
@@ -11,7 +11,9 @@ import {
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { ChartSummary } from '@/components/ui/chart-summary';
 import { Progress } from '@/components/ui/progress';
+import { summarizeTrend } from '@/lib/chartSummary';
 
 const yieldTrend = [
   { day: 'Mon', apy: 6.8 },
@@ -59,7 +61,39 @@ const riskMetrics = [
   { label: 'Liquidity depth', value: 78, detail: 'Strong' },
 ];
 
+const fullDayNames: Record<string, string> = {
+  Mon: 'Monday',
+  Tue: 'Tuesday',
+  Wed: 'Wednesday',
+  Thu: 'Thursday',
+  Fri: 'Friday',
+  Sat: 'Saturday',
+  Sun: 'Sunday',
+};
+const fullDay = (day: string) => fullDayNames[day] ?? day;
+
+const formatApy = (value: number) => `${value}%`;
+
+/** Short accessible name for the yield chart, built from the data it draws. */
+function yieldChartName(points: Array<{ day: string; apy: number }>): string {
+  const valid = points.filter((point) => Number.isFinite(point.apy));
+  if (valid.length === 0) return 'Bar chart of net APY. No data available.';
+  const first = valid[0];
+  const last = valid[valid.length - 1];
+  if (valid.length === 1) {
+    return `Bar chart of net APY: ${formatApy(first.apy)} on ${fullDay(first.day)}.`;
+  }
+  return `Bar chart of net APY from ${formatApy(first.apy)} on ${fullDay(first.day)} to ${formatApy(last.apy)} on ${fullDay(last.day)}.`;
+}
+
 export function Dashboard() {
+  const yieldSummaryId = useId();
+  const yieldSummary = summarizeTrend({
+    label: 'Net APY',
+    points: yieldTrend.map((point) => ({ x: fullDay(point.day), y: point.apy })),
+    format: formatApy,
+    at: 'on',
+  });
   const [selectedVault, setSelectedVault] = useState(positions[0].pool);
   const vaultRows = useRef<Array<HTMLTableRowElement | null>>([]);
 
@@ -343,7 +377,8 @@ export function Dashboard() {
               <div
                 className="flex h-64 items-end gap-3"
                 role="img"
-                aria-label="Bar chart of net APY from 6.8% on Monday to 8.4% on Sunday."
+                aria-label={yieldChartName(yieldTrend)}
+                aria-describedby={yieldSummaryId}
               >
                 {yieldTrend.map((point) => {
                   const height = ((point.apy - 6) / 3) * 100;
@@ -362,23 +397,18 @@ export function Dashboard() {
                   );
                 })}
               </div>
-              <table className="sr-only">
-                <caption>Net APY by day</caption>
-                <thead>
-                  <tr>
-                    <th scope="col">Day</th>
-                    <th scope="col">Net APY</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {yieldTrend.map((point) => (
-                    <tr key={point.day}>
-                      <th scope="row">{point.day}</th>
-                      <td>{point.apy}%</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <ChartSummary
+                id={yieldSummaryId}
+                summary={yieldSummary}
+                table={{
+                  caption: 'Net APY by day',
+                  headers: ['Day', 'Net APY'],
+                  rows: yieldTrend.map((point) => ({
+                    header: point.day,
+                    cells: [formatApy(point.apy)],
+                  })),
+                }}
+              />
             </CardContent>
           </Card>
         </section>

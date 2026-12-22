@@ -59,6 +59,7 @@ import {
   parseEventSchemaVersion,
   type EventSchemaMetadata,
 } from './eventSchema';
+import { sdkLogger } from './logRedaction';
 
 /**
  * Default number of events requested per poll.
@@ -821,7 +822,7 @@ export class ContractEventListener {
     detail?: Record<string, unknown>,
   ): void {
     // eslint-disable-next-line no-console
-    console.debug(JSON.stringify({
+    sdkLogger.debug(JSON.stringify({
       component: 'ContractEventListener',
       event: 'action_skipped',
       reason,
@@ -1541,7 +1542,7 @@ export class ContractEventListener {
       });
     } else {
       // eslint-disable-next-line no-console
-      console.error(`[ContractEventListener] poll error at ledger ${this.cursor}:`, error.message);
+      sdkLogger.error(`[ContractEventListener] poll error at ledger ${this.cursor}:`, error.message);
     }
   }
 

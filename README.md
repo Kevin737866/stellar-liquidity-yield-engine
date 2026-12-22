@@ -392,7 +392,9 @@ console.log(health.status, health.events.processed, health.lastError);
 ```
 
 See [docs/EVENT_LISTENER_OPERATIONS.md](docs/EVENT_LISTENER_OPERATIONS.md) for
-the full behaviour and boundary rules.
+the full behaviour and boundary rules, and
+[docs/EVENT_ORDERING_GUARANTEES.md](docs/EVENT_ORDERING_GUARANTEES.md) for the
+event delivery order and at-least-once model.
 
 ## 🎛️ React Components
 

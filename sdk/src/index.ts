@@ -21,6 +21,9 @@ import {
   type SupportedNetwork,
 } from './networkConfig';
 export * from './keeperBackoff';
+export * from './compatibility';
+export * from './rpcTelemetry';
+export * from './logRedaction';
 export * from './types';
 export { VaultClient } from './vaultClient';
 export { RebalancerClient } from './rebalancer';
@@ -336,3 +339,5 @@ export type {
   StagedUpgradeStageId,
   StagedUpgradeStageStatus,
 } from './stagedUpgrade';
+export * from './networkPassphrase';
+export * from './abort';

@@ -11,6 +11,9 @@ import {
   xdr,
   scValToNative
 } from 'stellar-sdk';
+import { checkNetworkPassphrase } from './networkPassphrase';
+import { guardRpcServer } from './abort';
+import { toSimulationDiagnostics, type SimulationDiagnostics } from './simulation';
 import { EventEmitter } from 'events';
 import {
   VaultInfo,
@@ -28,6 +31,8 @@ import {
   VaultEvent
 } from './types';
 import { waitForTransaction } from './utils/transaction';
+import { evaluateStorageCompatibility, type CompatibilityReport } from './compatibility';
+import { instrumentRpcServer } from './rpcTelemetry';
 import {
   WalletMismatchError,
   assertWalletMatches,
@@ -69,7 +74,13 @@ export class VaultClient extends EventEmitter {
     validateConfirmationTiming(confirmationTimeoutMs, confirmationPollIntervalMs);
 
     this.contract = new Contract(vaultAddress.toString());
-    this.server = new SorobanRpc.Server(networkConfig.sorobanRpcUrl);
+    this.server = guardRpcServer(
+      instrumentRpcServer(
+        new SorobanRpc.Server(networkConfig.sorobanRpcUrl),
+        options.telemetry,
+      ),
+      options.signal,
+    );
     this.networkConfig = networkConfig;
     this.simulationSource = options.simulationSource;
     this.confirmationTimeoutMs = confirmationTimeoutMs;
@@ -122,8 +133,6 @@ export class VaultClient extends EventEmitter {
       };
     } catch (error) {
       throw wrapVaultFailure(error, 'Deposit failed', 'DEPOSIT_ERROR');
-    } catch (error: any) {
-      throw new VaultError(`Deposit failed: ${error.message}`, 'DEPOSIT_ERROR');
     }
   }
 
@@ -193,8 +202,6 @@ export class VaultClient extends EventEmitter {
       };
     } catch (error) {
       throw wrapVaultFailure(error, 'Withdraw failed', 'WITHDRAW_ERROR');
-    } catch (error: any) {
-      throw new VaultError(`Withdraw failed: ${error.message}`, 'WITHDRAW_ERROR');
     }
   }
 
@@ -238,8 +245,68 @@ export class VaultClient extends EventEmitter {
       };
     } catch (error) {
       throw wrapVaultFailure(error, 'Harvest failed', 'HARVEST_ERROR');
-    } catch (error: any) {
-      throw new VaultError(`Harvest failed: ${error.message}`, 'HARVEST_ERROR');
+    }
+  }
+
+  /**
+   * Simulate a contract invocation and return typed diagnostics (#395, #396).
+   * Nothing is submitted. A failed simulation is returned as `ok: false`, not thrown.
+   * Network failures are thrown as a `VaultError` with code `SIMULATION_ERROR`.
+   */
+  async simulateInvocation(method: string, args: xdr.ScVal[] = []): Promise<SimulationDiagnostics> {
+    let raw: unknown;
+    try {
+      const response = await this.server.simulateTransaction(
+        new TransactionBuilder(await this.getSimulationAccount(), {
+          fee: BASE_FEE,
+          networkPassphrase: this.getNetworkPassphrase()
+        })
+          .addOperation(this.contract.call(method, ...args))
+          .setTimeout(30)
+          .build()
+      );
+
+      if (SorobanRpc.Api.isSimulationError(response)) {
+        raw = { error: response.error, minResourceFee: response.minResourceFee };
+      } else {
+        raw = {
+          result: { retval: simulationReturnValue(response) },
+          minResourceFee: response.minResourceFee,
+          events: ((response as { events?: unknown[] }).events ?? []).map((event) => String(event))
+        };
+      }
+    } catch (error) {
+      throw wrapVaultFailure(error, 'Simulation failed', 'SIMULATION_ERROR');
+    }
+    return toSimulationDiagnostics(raw);
+  }
+
+  /**
+   * Compare the deployed vault's storage version with this SDK build (#413).
+   * Never throws: if the read fails, the status is `unknown` and the message says why.
+   */
+  async checkCompatibility(): Promise<CompatibilityReport> {
+    try {
+      const result = await this.server.simulateTransaction(
+        new TransactionBuilder(
+          await this.getSimulationAccount(),
+          {
+            fee: BASE_FEE,
+            networkPassphrase: this.getNetworkPassphrase()
+          }
+        )
+          .addOperation(this.contract.call('get_storage_version'))
+          .build()
+      );
+
+      if (SorobanRpc.Api.isSimulationError(result)) {
+        return evaluateStorageCompatibility(null);
+      }
+
+      const version = scValToNative(simulationReturnValue(result));
+      return evaluateStorageCompatibility(typeof version === 'number' ? version : null);
+    } catch {
+      return evaluateStorageCompatibility(null);
     }
   }
 
@@ -660,6 +727,16 @@ export class VaultClient extends EventEmitter {
     return new Account(Keypair.random().publicKey(), '0');
   }
 
+  /**
+   * Check that this client's configured network passphrase matches the connected RPC (#400).
+   * Submit paths do not call this automatically, to avoid an extra RPC call per transaction.
+   * Call it once at startup, or before signing for a new network. Throws NetworkPassphraseError
+   * on a mismatch or when the RPC cannot confirm the network.
+   */
+  async validateNetworkPassphrase(): Promise<string> {
+    return checkNetworkPassphrase(this.server, this.getNetworkPassphrase());
+  }
+
   private getNetworkPassphrase(): string {
     switch (this.networkConfig.network) {
       case 'mainnet':
@@ -767,7 +844,7 @@ export class VaultClient extends EventEmitter {
     }
     const timeoutMs = options?.confirmationTimeoutMs ?? this.confirmationTimeoutMs;
     const intervalMs = options?.confirmationPollIntervalMs ?? this.confirmationPollIntervalMs;
-    return waitForTransaction(this.server, hash, { timeoutMs, intervalMs });
+    return waitForTransaction(this.server, hash, { timeoutMs, intervalMs, signal: options?.signal });
   }
 
   /**
