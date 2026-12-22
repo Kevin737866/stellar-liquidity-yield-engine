@@ -1,4 +1,4 @@
-import { abortError, guardRpcServer, sleepWithSignal, throwIfAborted } from './abort';
+import { abortError, guardRpcServer, raceWithSignal, sleepWithSignal, throwIfAborted } from './abort';
 import { waitForTransaction } from './utils/transaction';
 
 describe('abort helpers (#398)', () => {
@@ -76,5 +76,29 @@ describe('guardRpcServer (#398)', () => {
     c.abort();
     const guarded = guardRpcServer({ other: () => 'x' }, c.signal);
     expect(guarded.other()).toBe('x');
+  });
+});
+
+describe('in-flight RPC calls (#398)', () => {
+  it('rejects a call in flight as soon as the signal aborts', async () => {
+    const c = new AbortController();
+    let resolveRpc: (v: string) => void = () => undefined;
+    const server = { getHealth: () => new Promise<string>((r) => { resolveRpc = r; }) };
+    const guarded = guardRpcServer(server, c.signal);
+    const call = guarded.getHealth();
+    c.abort();
+    await expect(call).rejects.toMatchObject({ name: 'AbortError' });
+    resolveRpc('late');
+  });
+
+  it('settles normally when the call finishes before the signal aborts', async () => {
+    const c = new AbortController();
+    await expect(raceWithSignal(Promise.resolve('ok'), c.signal)).resolves.toBe('ok');
+    c.abort();
+  });
+
+  it('propagates an RPC failure unchanged', async () => {
+    const c = new AbortController();
+    await expect(raceWithSignal(Promise.reject(new Error('rpc down')), c.signal)).rejects.toThrow('rpc down');
   });
 });
