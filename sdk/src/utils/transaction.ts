@@ -1,4 +1,5 @@
 import { SorobanRpc } from 'stellar-sdk';
+import { sdkLogger } from '../logRedaction';
 
 export const DEFAULT_CONFIRMATION_TIMEOUT_MS = 30_000;
 export const DEFAULT_CONFIRMATION_POLL_INTERVAL_MS = 1_000;
@@ -144,7 +145,7 @@ export function logSkippedContractCall(
     timestamp: new Date().toISOString(),
     ...log,
   };
-  console.info(JSON.stringify(entry));
+  sdkLogger.info(JSON.stringify(entry));
   return entry;
 }
 

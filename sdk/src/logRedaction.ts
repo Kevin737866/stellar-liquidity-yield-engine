@@ -47,6 +47,8 @@ export function redactLogArgs(args: unknown[], enabled: boolean = isLogRedaction
 /** `console` wrapper for SDK log output. Use it instead of `console` so opt-in redaction applies (#416). */
 export const sdkLogger = {
   log: (...args: unknown[]) => console.log(...redactLogArgs(args)),
+  info: (...args: unknown[]) => console.info(...redactLogArgs(args)),
+  debug: (...args: unknown[]) => console.debug(...redactLogArgs(args)),
   warn: (...args: unknown[]) => console.warn(...redactLogArgs(args)),
   error: (...args: unknown[]) => console.error(...redactLogArgs(args)),
 };

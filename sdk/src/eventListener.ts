@@ -822,7 +822,7 @@ export class ContractEventListener {
     detail?: Record<string, unknown>,
   ): void {
     // eslint-disable-next-line no-console
-    console.debug(JSON.stringify({
+    sdkLogger.debug(JSON.stringify({
       component: 'ContractEventListener',
       event: 'action_skipped',
       reason,
