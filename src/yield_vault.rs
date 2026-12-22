@@ -904,8 +904,10 @@ impl YieldVault {
             VaultError::HarvestTooEarly
         );
 
-        // Claim rewards from AMM pool (simplified - would call AMM contract)
-        // This is a placeholder for actual reward claiming logic
+        // EXAMPLE-ONLY / NON-PRODUCTION: `calculate_pending_rewards` below is
+        // an illustrative placeholder, not a real AMM reward claim. Do not
+        // copy this pattern into new production features; see
+        // docs/NEW_CONTRACT_FEATURE_CHECKLIST.md.
         let rewards_a = Self::calculate_pending_rewards(&env, &vault_info.pool_id);
         let rewards_b = Self::calculate_pending_rewards(&env, &vault_info.pool_id);
 
@@ -1552,10 +1554,19 @@ impl YieldVault {
         }
     }
 
-    /// Calculate pending rewards (placeholder)
+    /// EXAMPLE-ONLY / NON-PRODUCTION placeholder — do not use in new
+    /// production code.
+    ///
+    /// This helper does **not** query the AMM pool: it ignores both
+    /// arguments and always returns the simulated constant `1000`. It exists
+    /// only to illustrate the shape of a future reward-claim integration.
+    /// A production implementation must read the pool's actual claimable
+    /// rewards for this vault, handle the pool call failing, and be covered
+    /// by tests against a real (or faithfully mocked) pool. See
+    /// `docs/NEW_CONTRACT_FEATURE_CHECKLIST.md` for the full list of
+    /// example-only helpers and the checklist for new contract features.
     fn calculate_pending_rewards(_env: &Env, _pool_id: &Address) -> i128 {
-        // This would integrate with Stellar AMM to calculate actual rewards
-        // For now, return a simulated value
+        // EXAMPLE-ONLY: simulated constant, not a real reward amount.
         1000i128
     }
 
