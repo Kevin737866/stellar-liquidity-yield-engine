@@ -57,8 +57,38 @@ const RPC_METHODS = new Set([
 ]);
 
 /**
+ * Settle with `pending`, or reject with an AbortError as soon as `signal` aborts.
+ * The caller stops waiting at once. The underlying HTTP request is not cancelled,
+ * because the RPC client does not accept a signal; its result is discarded.
+ */
+export function raceWithSignal<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    pending.catch(() => undefined);
+    return Promise.reject(abortError(signal.reason));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      pending.catch(() => undefined);
+      reject(abortError(signal.reason));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    pending.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
  * Wrap an RPC server so that each network method throws an AbortError once `signal` has aborted.
- * Calls already in flight are not cancelled: the RPC client does not accept a signal.
+ * A call in flight rejects as soon as the signal aborts (see raceWithSignal); the request itself
+ * is not cancelled.
  */
 export function guardRpcServer<T extends object>(server: T, signal?: AbortSignal): T {
   if (!signal) return server;
@@ -70,7 +100,8 @@ export function guardRpcServer<T extends object>(server: T, signal?: AbortSignal
       }
       return (...args: unknown[]) => {
         if (signal.aborted) return Promise.reject(abortError(signal.reason));
-        return (value as (...a: unknown[]) => unknown).apply(target, args);
+        const pending = (value as (...a: unknown[]) => unknown).apply(target, args);
+        return raceWithSignal(pending, signal);
       };
     },
   });
