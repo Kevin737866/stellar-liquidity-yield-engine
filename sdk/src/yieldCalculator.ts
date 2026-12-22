@@ -538,6 +538,49 @@ export class YieldCalculator {
   }
 
   /**
+   * Decide whether auto-compound should skip a harvest because the expected
+   * reward does not justify the estimated execution cost.
+   *
+   * Returns `{ skip: true, netGain, reason }` when the harvest is
+   * uneconomical (`netGain <= minNetGain`, or invalid/negative inputs), and
+   * `{ skip: false, netGain }` when the harvest is profitable.
+   */
+  static shouldSkipHarvestForCost(
+    expectedReward: number,
+    estimatedCost: number,
+    minNetGain: number = 0
+  ): { skip: boolean; netGain: number; reason?: string } {
+    if (
+      !Number.isFinite(expectedReward) ||
+      !Number.isFinite(estimatedCost) ||
+      !Number.isFinite(minNetGain) ||
+      expectedReward < 0 ||
+      estimatedCost < 0 ||
+      minNetGain < 0
+    ) {
+      return {
+        skip: true,
+        netGain: 0,
+        reason: 'Harvest skipped: invalid reward, cost, or minimum net gain input.',
+      };
+    }
+
+    const netGain = expectedReward - estimatedCost;
+    if (netGain <= minNetGain) {
+      return {
+        skip: true,
+        netGain,
+        reason:
+          `Harvest skipped: expected reward (${expectedReward}) minus estimated cost ` +
+          `(${estimatedCost}) yields net gain (${netGain}), which does not exceed ` +
+          `minimum required net gain (${minNetGain}).`,
+      };
+    }
+
+    return { skip: false, netGain };
+  }
+
+  /**
    * Compute historical impermanent loss from a series of price ratios.
    *
    * Issue #133: replaces simulated projection with actual indexed history

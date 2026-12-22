@@ -171,6 +171,18 @@ keeps harvesting permissionless; a positive interval rejects early harvests with
 `can_harvest` expose the configuration to keepers, with matching SDK methods on
 `VaultClient`.
 
+### Share accounting and governance limits
+
+Share minting and redemption truncate towards zero, so rounding remainders stay
+in the vault. The performance fee supports two cost-basis methods
+(`AverageCost`, the default, and `Fifo`), selectable through the timelock with
+`propose_set_cost_basis_method`, and each deposit leg can be capped for
+concentration control with `propose_set_max_deposit_amounts` (zero means no cap).
+Read-only queries are safe before the first deposit and return zeroed defaults.
+See [docs/VAULT_SHARE_ACCOUNTING.md](docs/VAULT_SHARE_ACCOUNTING.md) for the
+rounding policy, the storage impact of each cost-basis method, and the
+cold-start behaviour.
+
 ## 🔄 Rebalancing System
 
 The rebalancing engine automatically optimizes liquidity allocation:
@@ -344,6 +356,21 @@ model and `examples/restart-during-outage.ts` for a runnable demonstration:
 npx ts-node examples/restart-during-outage.ts
 ```
 
+### SDK hardening for keepers and wallets
+The SDK ships the safety rails long-running bots and browser flows need:
+
+- [Safe ledger sequence parsing](docs/LEDGER_SEQUENCE_PARSING.md) —
+  `parseLedgerSequence` rejects `NaN`, fractions, precision loss, and
+  out-of-range values instead of coercing them.
+- [Bounded SDK caches](docs/BOUNDED_CACHES.md) — `BoundedCache` caps the
+  scanner pool cache and the rewards per-vault client cache, with configurable
+  capacity and TTL.
+- [Wallet account and network guards](docs/WALLET_GUARDS.md) —
+  `guardWalletSigner` checks the connected account and network before the
+  wallet prompt opens.
+- [Contract event schema versioning](docs/EVENT_SCHEMA_VERSIONING.md) —
+  every delivered event carries a `schemaVersion`, with strict or lenient
+  handling of unknown versions.
 For on-call recovery steps, checkpoint inspection, and failure handling, see
 the [indexer checkpoint recovery runbook](docs/INDEXER_CHECKPOINT_RECOVERY.md).
 
@@ -365,7 +392,9 @@ console.log(health.status, health.events.processed, health.lastError);
 ```
 
 See [docs/EVENT_LISTENER_OPERATIONS.md](docs/EVENT_LISTENER_OPERATIONS.md) for
-the full behaviour and boundary rules.
+the full behaviour and boundary rules, and
+[docs/EVENT_ORDERING_GUARANTEES.md](docs/EVENT_ORDERING_GUARANTEES.md) for the
+event delivery order and at-least-once model.
 
 ## 🎛️ React Components
 

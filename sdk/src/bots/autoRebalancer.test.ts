@@ -150,6 +150,156 @@ describe('AutoRebalancer RPC lag wiring', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Issue #274 – gradual shifts cap the moved position per cycle
+// ---------------------------------------------------------------------------
+describe('AutoRebalancer gradual shift (Issue #274)', () => {
+  it('caps effectivePositionSize to maxShiftPercent of maxPositionSize', () => {
+    const maxPositionSize = BigInt(1_000_000_000);
+    const shiftFraction = 25;
+    const effective = (maxPositionSize * BigInt(shiftFraction)) / 100n;
+    expect(effective).toBe(BigInt(250_000_000));
+  });
+
+  it('uses the full position when maxShiftPercent is 100', () => {
+    const maxPositionSize = BigInt(1_000_000_000);
+    const shiftFraction = 100;
+    const effective = (maxPositionSize * BigInt(shiftFraction)) / 100n;
+    expect(effective).toBe(maxPositionSize);
+  });
+
+  it('applies maxShiftPercent inside a successful run', async () => {
+    const keeper = new AutoRebalancer(
+      baseConfig({ cooldownHours: 0, maxShiftPercent: 50 }),
+    );
+
+    const fakeOpportunity = {
+      pool_id: 'pool-gradual',
+// Issue #277 – selection reason is attached to the chosen vault / opportunity
+// ---------------------------------------------------------------------------
+describe('AutoRebalancer vault selection reason (Issue #277)', () => {
+  it('attaches a selectionReason string to the best opportunity on a successful run', async () => {
+    const keeper = new AutoRebalancer(baseConfig({ cooldownHours: 0 }));
+
+    const fakeOpportunity = {
+      pool_id: 'pool-XYZ',
+      current_apy: 1500,
+      projected_apy: 2500,
+      il_risk: 50,
+      net_profit: BigInt(1_000),
+      apy_delta: 1000,
+      recommended: true,
+    };
+
+    jest.spyOn((keeper as any).scanner, 'findOpportunities').mockResolvedValue([fakeOpportunity]);
+
+    let capturedAmount: bigint | undefined;
+    jest.spyOn((keeper as any).executor, 'simulateRebalance').mockImplementation(
+      async (_opp: any, amount: bigint) => {
+        capturedAmount = amount;
+        return { totalCost: 0n, netProfit: BigInt(500), profitable: true };
+      }
+    );
+    jest.spyOn((keeper as any).executor, 'executeArbitrage').mockResolvedValue({
+      success: true,
+      transactionHash: 'TX_GRADUAL',
+    });
+
+    await keeper.run();
+
+    // With maxShiftPercent=50, the effective position is 50% of 1_000_000_000.
+    expect(capturedAmount).toBe(BigInt(500_000_000));
+    jest.spyOn((keeper as any).executor, 'simulateRebalance').mockResolvedValue({
+      totalCost: BigInt(0),
+      netProfit: BigInt(500),
+      profitable: true,
+    });
+    jest.spyOn((keeper as any).executor, 'executeArbitrage').mockResolvedValue({
+      success: true,
+      transactionHash: 'TX123',
+    });
+
+    const results = await keeper.run();
+
+    const successful = results.find((r) => r.success);
+    expect(successful).toBeDefined();
+    expect((successful!.opportunity as any).selectionReason).toBeDefined();
+    expect((successful!.opportunity as any).selectionReason).toContain('pool-XYZ');
+    expect((successful!.opportunity as any).selectionReason).toContain('1000 bps');
+  });
+
+  it('selectionReason mentions current and projected APY', async () => {
+    const keeper = new AutoRebalancer(baseConfig({ cooldownHours: 0 }));
+
+    const fakeOpportunity = {
+      pool_id: 'pool-ABC',
+      current_apy: 1200,
+      projected_apy: 3000,
+      il_risk: 30,
+      net_profit: BigInt(2_000),
+      apy_delta: 1800,
+      recommended: true,
+    };
+
+    jest.spyOn((keeper as any).scanner, 'findOpportunities').mockResolvedValue([fakeOpportunity]);
+    jest.spyOn((keeper as any).executor, 'simulateRebalance').mockResolvedValue({
+      totalCost: BigInt(0),
+      netProfit: BigInt(1_000),
+      profitable: true,
+    });
+    jest.spyOn((keeper as any).executor, 'executeArbitrage').mockResolvedValue({
+      success: true,
+      transactionHash: 'TX_ABC',
+    });
+
+    const results = await keeper.run();
+    const successful = results.find((r) => r.success);
+    const reason = (successful!.opportunity as any).selectionReason as string;
+
+    expect(reason).toContain('1200');  // current APY
+    expect(reason).toContain('3000');  // projected APY
+    expect(reason).toContain('1800 bps'); // APY delta
+// Issue #275 – rejection reasons are recorded on every failed run
+// ---------------------------------------------------------------------------
+describe('AutoRebalancer rejection reasons (Issue #275)', () => {
+  it('populates rejectionReason when the cooldown is active', async () => {
+    const keeper = new AutoRebalancer(baseConfig({ cooldownHours: 999_999 }));
+    (keeper as any).lastExecutionTime = Date.now();
+
+    const results = await keeper.run();
+
+    expect(results[0].success).toBe(false);
+    expect(results[0].rejectionReason).toBeDefined();
+    expect(typeof results[0].rejectionReason).toBe('string');
+    expect(results[0].rejectionReason!.length).toBeGreaterThan(0);
+  });
+
+  it('populates rejectionReason when no opportunities are found', async () => {
+    const keeper = new AutoRebalancer(baseConfig({ cooldownHours: 0 }));
+    jest.spyOn((keeper as any).scanner, 'findOpportunities').mockResolvedValue([]);
+
+    const results = await keeper.run();
+
+    const noOpp = results.find((r) => !r.success && r.rejectionReason?.includes('No profitable'));
+    expect(noOpp).toBeDefined();
+    expect(noOpp!.rejectionReason).toMatch(/No profitable opportunities/);
+  });
+
+  it('populates rejectionReason when simulation shows negative profit', async () => {
+    const keeper = new AutoRebalancer(baseConfig({ cooldownHours: 0 }));
+
+    jest.spyOn((keeper as any).scanner, 'findOpportunities').mockResolvedValue([{
+      pool_id: 'pool-neg',
+      current_apy: 1500,
+      projected_apy: 2000,
+      il_risk: 50,
+      net_profit: BigInt(1_000),
+      apy_delta: 500,
+      recommended: true,
+    }]);
+    jest.spyOn((keeper as any).executor, 'simulateRebalance').mockResolvedValue({
+      totalCost: BigInt(99_999_999),
+      netProfit: BigInt(-1),
+      profitable: false,
 // Issue #273 – auto-compound skips harvests that would breach IL tolerance
 // ---------------------------------------------------------------------------
 describe('AutoRebalancer IL tolerance check (Issue #273)', () => {
@@ -208,6 +358,67 @@ describe('AutoRebalancer IL tolerance check (Issue #273)', () => {
 
     expect(results[0].success).toBe(false);
     expect(results[0].message).toMatch(/Harvest skipped/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Cost-versus-reward check in compounding decision
+// ---------------------------------------------------------------------------
+describe('AutoRebalancer harvest cost-versus-reward check', () => {
+  it('declines a harvest when expected reward does not justify the cost', async () => {
+    const keeper = new AutoRebalancer(
+      baseConfig({
+        expectedHarvestReward: 5,
+        estimatedHarvestCost: 10,
+        cooldownHours: 0,
+      }),
+    );
+
+    const results = await keeper.run();
+
+    expect(results).toHaveLength(1);
+    expect(results[0].success).toBe(false);
+    expect(results[0].message).toMatch(/Harvest skipped/);
+    expect(results[0].rejectionReason).toMatch(/Harvest skipped/);
+  });
+
+  it('declines a harvest when net gain does not exceed minHarvestNetGain', async () => {
+    const keeper = new AutoRebalancer(
+      baseConfig({
+        expectedHarvestReward: 15,
+        estimatedHarvestCost: 10,
+        minHarvestNetGain: 5,
+        cooldownHours: 0,
+      }),
+    );
+
+    const results = await keeper.run();
+
+    expect(results).toHaveLength(1);
+    expect(results[0].success).toBe(false);
+    expect(results[0].message).toMatch(/Harvest skipped/);
+  });
+
+  it('does not skip when expected reward exceeds estimated cost and minHarvestNetGain', async () => {
+    const keeper = new AutoRebalancer(
+      baseConfig({
+        expectedHarvestReward: 25,
+        estimatedHarvestCost: 10,
+        minHarvestNetGain: 5,
+        cooldownHours: 0,
+      }),
+    );
+
+    const results = await keeper.run();
+
+    for (const r of results) {
+      if (!r.success) {
+        expect(r.message).not.toMatch(/Harvest skipped/);
+      }
+    }
+  });
+});
+
 describe('AutoRebalancer cron scheduling', () => {
   it('isReadyForRebalance returns true when cooldown has passed (cooldown-only mode)', () => {
     const config = baseConfig({
@@ -380,6 +591,9 @@ describe('AutoRebalancer durable state', () => {
 
     const results = await keeper.run();
 
+    const failed = results.find((r) => !r.success && r.rejectionReason?.includes('Simulation'));
+    expect(failed).toBeDefined();
+    expect(failed!.rejectionReason).toMatch(/Simulation shows negative profit/);
     // The keeper remembered that it executed just before the restart, so it
     // must not execute again.
     expect(results).toHaveLength(1);

@@ -80,7 +80,7 @@ export const useYieldVault = ({
   const activeSigner = useMemo(() => {
     if (signer) return signer;
     if (keypair) return keypair;
-    if (walletAddress) return createFreighterSigner(network);
+    if (walletAddress) return createFreighterSigner(network, { expectedPublicKey: walletAddress });
     return null;
   }, [signer, keypair, walletAddress, network]);
 

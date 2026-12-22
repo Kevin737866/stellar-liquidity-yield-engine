@@ -26,6 +26,8 @@ import {
   PauseReason,
   RebalanceEvent,
 } from "./types";
+import { waitForTransaction } from "./utils/transaction";
+import { assertWalletMatches, readWalletContext } from "./utils/walletGuard";
 import { checkRpcHealth, waitForTransaction } from "./utils/transaction";
 import {
   addressArg,
@@ -599,11 +601,16 @@ export class RebalancerClient extends EventEmitter {
 
   /**
    * Simulate rebalance before execution
+   *
+   * @param maxShiftPercent - Issue #274: cap each rebalance to this percentage
+   *   (1–100) of the total position so liquidity moves gradually. Omit or
+   *   pass 100 to retain the previous all-or-nothing behaviour.
    */
   async simulateRebalance(
     strategyId: number,
     currentAllocations: PoolAllocation[],
     marketConditions: any,
+    maxShiftPercent: number = 100
   ): Promise<{
     proposals: RebalanceProposal[];
     expectedApyImprovement: number;
@@ -611,6 +618,17 @@ export class RebalancerClient extends EventEmitter {
     riskAssessment: number;
   }> {
     try {
+      const rawProposals = await this.analyzeRebalanceOpportunities(strategyId);
+
+      // Issue #274: scale each proposal's amounts down to the allowed shift
+      // fraction so a single cycle never moves more than `maxShiftPercent`% of
+      // the position.
+      const shiftFraction = Math.min(Math.max(maxShiftPercent, 1), 100);
+      const proposals: RebalanceProposal[] = rawProposals.map((p) => ({
+        ...p,
+        amountA: (p.amountA * BigInt(shiftFraction)) / 100n,
+        amountB: (p.amountB * BigInt(shiftFraction)) / 100n,
+      }));
       const proposals = await this.analyzeRebalanceOpportunities(strategyId);
 
       // Calculate expected APY improvement
@@ -1214,10 +1232,14 @@ export class RebalancerClient extends EventEmitter {
       typeof (signer as TransactionSigner).signTransaction === "function";
 
     if (usesWalletSigner) {
-      return await (signer as TransactionSigner).signTransaction(
-        tx,
-        this.getNetworkPassphrase(),
-      );
+      const networkPassphrase = this.getNetworkPassphrase();
+      const walletSigner = signer as TransactionSigner;
+      const wallet = await readWalletContext(walletSigner);
+      assertWalletMatches(wallet, {
+        expectedPublicKey: tx.source,
+        expectedNetworkPassphrase: networkPassphrase,
+      });
+      return await walletSigner.signTransaction(tx, networkPassphrase);
     }
 
     tx.sign(signer as Keypair);
@@ -1259,10 +1281,29 @@ export class RebalancerClient extends EventEmitter {
    * The contract encodes each proposal as a struct; `scValToNative` converts
    * the outer vector to an array and each struct to an object with snake_case
    * keys, mapping i128s to bigints and u64s/u32s to numbers.
+   *
+   * Issue #277: a `selectionReason` is synthesised from the struct fields so
+   * callers can display a human-readable explanation without re-deriving it.
    */
   private parseRebalanceProposals(returnValue: xdr.ScVal): RebalanceProposal[] {
     const data = scValToNative(returnValue) as any[];
 
+    return data.map((item) => {
+      const expectedApyImprovement = Number(item.expected_apy_improvement);
+      const selectionReason =
+        `Pool selected: APY improvement of ${expectedApyImprovement} bps expected ` +
+        `(from pool ${item.from_pool} → ${item.to_pool}).`;
+      return {
+        fromPool: new Address(item.from_pool),
+        toPool: new Address(item.to_pool),
+        amountA: BigInt(item.amount_a),
+        amountB: BigInt(item.amount_b),
+        expectedApyImprovement,
+        estimatedGasCost: BigInt(item.estimated_gas_cost),
+        timestamp: Number(item.timestamp),
+        selectionReason,
+      };
+    });
     return data.map((item) => ({
       fromPool: new Address(item.from_pool),
       toPool: new Address(item.to_pool),
@@ -1330,6 +1371,8 @@ export class RebalancerClient extends EventEmitter {
       apyBefore: Number(item.apy_before),
       apyAfter: Number(item.apy_after),
       success: Boolean(item.success),
+      // Issue #275: expose the rejection reason when the contract records one.
+      rejectionReason: item.rejection_reason ?? undefined,
     }));
   }
 

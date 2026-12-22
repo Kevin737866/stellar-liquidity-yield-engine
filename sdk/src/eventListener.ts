@@ -51,6 +51,15 @@ import {
   type CheckpointStore,
   type KeeperCheckpoint,
 } from './persistence';
+import {
+  EVENT_SCHEMA_VERSION,
+  EventSchemaVersionError,
+  getEventSchemaMetadata,
+  isSupportedEventSchemaVersion,
+  parseEventSchemaVersion,
+  type EventSchemaMetadata,
+} from './eventSchema';
+import { sdkLogger } from './logRedaction';
 
 /**
  * Default number of events requested per poll.
@@ -164,6 +173,13 @@ export interface RawContractEvent {
   value?: unknown;
   /** Raw ID string from the RPC, used for deduplication. */
   id?: string;
+  /**
+   * Optional schema version declared by the event producer or ingestion
+   * layer. Accepts the same forms as `parseEventSchemaVersion` (number,
+   * decimal string, or bigint). When absent the listener stamps its
+   * configured default (`ListenerConfig.schemaVersion`).
+   */
+  schemaVersion?: number | string | bigint | null;
 }
 
 /**
@@ -203,13 +219,16 @@ export interface GetEventsResponse {
 // ---------------------------------------------------------------------------
 
 /** A VaultEvent enriched with the contract address that emitted it. */
-export type FilteredVaultEvent = VaultEvent & { contractId: string };
+export type FilteredVaultEvent = VaultEvent & { contractId: string; schemaVersion: number };
 
 /** A RebalanceEvent enriched with the contract address that emitted it. */
-export type FilteredRebalanceEvent = RebalanceEvent & { contractId: string };
+export type FilteredRebalanceEvent = RebalanceEvent & {
+  contractId: string;
+  schemaVersion: number;
+};
 
 /** A RewardEvent enriched with the contract address that emitted it. */
-export type FilteredRewardEvent = RewardEvent & { contractId: string };
+export type FilteredRewardEvent = RewardEvent & { contractId: string; schemaVersion: number };
 
 /**
  * Catch-all for events whose type is not one of the well-known SDK event
@@ -221,6 +240,8 @@ export interface UnknownContractEvent {
   contractId: string;
   ledger: number;
   ledgerClosedAt: string;
+  /** Resolved event payload schema version. */
+  schemaVersion: number;
   topic?: unknown[];
   value?: unknown;
 }
@@ -354,6 +375,20 @@ export interface ListenerConfig {
   checkpointMetadata?: Record<string, string | number | boolean>;
 
   /**
+   * Schema version stamped on events that do not declare one. Defaults to
+   * {@link EVENT_SCHEMA_VERSION}. Set to `LEGACY_EVENT_SCHEMA_VERSION` when
+   * the ingestion pipeline forwards pre-versioning events and consumers need
+   * to see them labelled as legacy.
+   */
+  schemaVersion?: number;
+
+  /**
+   * Drop events whose declared schema version this SDK does not support
+   * instead of delivering them anyway. Defaults to `false` for backward
+   * compatibility; enable it when a consumer must never see an unknown
+   * payload shape.
+   */
+  strictSchemaVersion?: boolean;
    * Maximum size, in UTF-8 bytes, of a single event's `topic` + `value`
    * payload. Events larger than this are dropped before any decoding or
    * handler dispatch and counted in {@link ContractEventListener.getHealth}.
@@ -681,6 +716,12 @@ export class ContractEventListener {
   /** Durable store for the listener's position (optional). */
   private readonly store?: CheckpointStore;
 
+  /** Schema version stamped on events that do not declare one. */
+  private readonly defaultSchemaVersion: number;
+
+  /** Whether unsupported schema versions are dropped instead of delivered. */
+  private readonly strictSchemaVersion: boolean;
+
   /** Clock used to stamp checkpoints. */
   private readonly now: () => number;
 
@@ -781,7 +822,7 @@ export class ContractEventListener {
     detail?: Record<string, unknown>,
   ): void {
     // eslint-disable-next-line no-console
-    console.debug(JSON.stringify({
+    sdkLogger.debug(JSON.stringify({
       component: 'ContractEventListener',
       event: 'action_skipped',
       reason,
@@ -799,6 +840,11 @@ export class ContractEventListener {
     this.cursor = config.startLedger;
     this.store = config.store;
     this.now = config.now ?? Date.now;
+    this.defaultSchemaVersion =
+      config.schemaVersion === undefined
+        ? EVENT_SCHEMA_VERSION
+        : parseEventSchemaVersion(config.schemaVersion);
+    this.strictSchemaVersion = config.strictSchemaVersion === true;
 
     const maxPayloadBytes = config.maxEventPayloadBytes ?? DEFAULT_MAX_EVENT_PAYLOAD_BYTES;
     if (!Number.isInteger(maxPayloadBytes) || maxPayloadBytes < 0) {
@@ -1076,6 +1122,14 @@ export class ContractEventListener {
     return this.store !== undefined;
   }
 
+  /** Schema metadata for the version stamped on undeclared events. */
+  get eventSchemaMetadata(): EventSchemaMetadata {
+    return getEventSchemaMetadata(this.defaultSchemaVersion);
+  }
+
+  /** Schema version stamped on events that do not declare one. */
+  get schemaVersion(): number {
+    return this.defaultSchemaVersion;
   // ---------------------------------------------------------------------------
   // Health
   // ---------------------------------------------------------------------------
@@ -1488,7 +1542,7 @@ export class ContractEventListener {
       });
     } else {
       // eslint-disable-next-line no-console
-      console.error(`[ContractEventListener] poll error at ledger ${this.cursor}:`, error.message);
+      sdkLogger.error(`[ContractEventListener] poll error at ledger ${this.cursor}:`, error.message);
     }
   }
 
@@ -1583,11 +1637,23 @@ export class ContractEventListener {
         continue;
       }
 
+      const schemaVersion = this.resolveSchemaVersion(raw);
+      if (schemaVersion === null) {
+        // The event passed the address filter but its payload schema is not
+        // usable. Count it as consumed so a full page cannot replay it.
+        if (raw.ledger > highestEventLedger) {
+          highestEventLedger = raw.ledger;
+        }
+        this.logSkipped('unsupported_schema_version', raw, null);
+        continue;
+      }
+
       const unknown: UnknownContractEvent = {
         origin: CONTRACT_EVENT_ORIGIN,
         contractId: raw.contractId,
         ledger: raw.ledger,
         ledgerClosedAt: raw.ledgerClosedAt,
+        schemaVersion,
         topic: raw.topic,
         value: raw.value,
       };
@@ -1598,6 +1664,8 @@ export class ContractEventListener {
       // Attempt typed dispatch.
       const name = this.extractEventName(raw);
       if (name !== null) {
+        const dispatched = this.dispatchTyped(name, raw, schemaVersion);
+        if (!dispatched) this.logSkipped('no_handler', raw, name);
         const delivered = this.dispatchTyped(name, raw);
         if (delivered) {
           dispatched += 1;
@@ -1612,6 +1680,51 @@ export class ContractEventListener {
     }
 
     return { highestLedger, processed, dispatched, skipped, oversized };
+  }
+
+  /**
+   * Resolve the schema version for an event.
+   *
+   * Returns `null` when the event must be dropped: its declared version is
+   * unparseable, or unsupported while `strictSchemaVersion` is enabled. In
+   * non-strict mode an invalid declaration falls back to the configured
+   * default and is reported through the error handler.
+   */
+  private resolveSchemaVersion(raw: RawContractEvent): number | null {
+    if (raw.schemaVersion === undefined || raw.schemaVersion === null) {
+      return this.defaultSchemaVersion;
+    }
+
+    let version: number;
+    try {
+      version = parseEventSchemaVersion(raw.schemaVersion);
+    } catch (err) {
+      const error =
+        err instanceof EventSchemaVersionError
+          ? err
+          : new EventSchemaVersionError(
+              'invalid_type',
+              raw.schemaVersion,
+              `Invalid contract event schema version: ${String(err)}`,
+            );
+      this.emitError(error);
+      return this.strictSchemaVersion ? null : this.defaultSchemaVersion;
+    }
+
+    if (!isSupportedEventSchemaVersion(version)) {
+      if (this.strictSchemaVersion) {
+        this.emitError(
+          new EventSchemaVersionError(
+            'unsupported',
+            version,
+            `Unsupported contract event schema version ${version}; this SDK supports ${this.eventSchemaMetadata.supportedVersions.join(', ')}`,
+          ),
+        );
+        return null;
+      }
+    }
+
+    return version;
   }
 
   /**
@@ -1712,12 +1825,17 @@ export class ContractEventListener {
    * Returns `true` when at least one handler was invoked, `false` when the
    * event was recognised but no handler was registered (caller logs the skip).
    */
-  private dispatchTyped(name: KnownEventName, raw: RawContractEvent): boolean {
+  private dispatchTyped(
+    name: KnownEventName,
+    raw: RawContractEvent,
+    schemaVersion: number,
+  ): boolean {
     const set = this.handlers.get(name);
     if (!set || set.size === 0) return false;
 
     const base = {
       contractId: raw.contractId,
+      schemaVersion,
       timestamp: Math.floor(new Date(raw.ledgerClosedAt).getTime() / 1000),
       data: raw.value,
     };
@@ -1739,6 +1857,7 @@ export class ContractEventListener {
         timestamp: base.timestamp,
         data: base.data,
         contractId: raw.contractId,
+        schemaVersion: base.schemaVersion,
       } satisfies FilteredVaultEvent;
     } else if ((rebalanceNames as string[]).includes(name)) {
       evt = {
@@ -1747,6 +1866,7 @@ export class ContractEventListener {
         timestamp: base.timestamp,
         data: base.data,
         contractId: raw.contractId,
+        schemaVersion: base.schemaVersion,
       } satisfies FilteredRebalanceEvent;
     } else {
       // rewardNames
@@ -1756,6 +1876,7 @@ export class ContractEventListener {
         timestamp: base.timestamp,
         data: base.data,
         contractId: raw.contractId,
+        schemaVersion: base.schemaVersion,
       } satisfies FilteredRewardEvent;
     }
 

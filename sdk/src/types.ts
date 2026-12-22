@@ -70,6 +70,12 @@ export interface RebalanceProposal {
   expectedApyImprovement: number; // Basis points
   estimatedGasCost: bigint;
   timestamp: number;
+  /**
+   * Human-readable explanation of why this target vault was selected.
+   * Issue #277: set by the analyser when it builds the proposal so callers
+   * can surface the rationale in a UI without re-deriving it.
+   */
+  selectionReason?: string;
   // Projected IL exposure of the strategy after the move, in basis points.
   postRebalanceIlBps: number;
 }
@@ -82,6 +88,11 @@ export interface RebalanceHistory {
   apyBefore: number;
   apyAfter: number;
   success: boolean;
+  /**
+   * When success is false, the reason the proposal was rejected.
+   * Issue #275: recorded so operators can audit why a rebalance was skipped.
+   */
+  rejectionReason?: string;
 }
 
 export interface PoolApyRecord {
@@ -251,6 +262,11 @@ export interface ArbitrageOpportunity {
   netProfit: bigint; // In native token units
   apyDelta: number; // Difference in basis points
   recommended: boolean;
+  /**
+   * Human-readable explanation of why this vault was selected as the target.
+   * Issue #277.
+   */
+  selectionReason?: string;
 }
 
 export interface RebalanceResult {
@@ -259,6 +275,11 @@ export interface RebalanceResult {
   opportunity?: ArbitrageOpportunity;
   profit?: bigint;
   message: string;
+  /**
+   * When success is false, the reason the proposal was rejected or skipped.
+   * Issue #275: persisted alongside the execution record for auditability.
+   */
+  rejectionReason?: string;
 }
 
 // Transaction Types
@@ -274,6 +295,8 @@ export interface TransactionOptions {
    * is aborted. Omitting this option preserves the existing behavior.
    */
   rpcHealthCheck?: RpcHealthCheckOptions;
+  /** Cancels waiting for confirmation (#398). Does not cancel a transaction already submitted. */
+  signal?: AbortSignal;
   /** Maximum time in milliseconds to poll RPC for transaction confirmation. */
   confirmationTimeoutMs?: number;
   /** Delay in milliseconds between `getTransaction` confirmation polls. */
@@ -282,6 +305,11 @@ export interface TransactionOptions {
 
 // Vault Client Options
 export interface VaultClientOptions {
+  /**
+   * Cancels this client's RPC calls (#398). Once aborted, new RPC calls and confirmation waits
+   * throw an AbortError. Calls already in flight are not cancelled.
+   */
+  signal?: AbortSignal;
   /**
    * Public key of the account used as the source for read-only
    * `simulateTransaction` queries (e.g. the caller's own address).
@@ -292,6 +320,8 @@ export interface VaultClientOptions {
   confirmationTimeoutMs?: number;
   /** Default delay in milliseconds between confirmation polls (default: 1,000 ms). */
   confirmationPollIntervalMs?: number;
+  /** Called once per Soroban RPC call with its timing and outcome (#415). */
+  telemetry?: import('./rpcTelemetry').RpcTelemetryHook;
 }
 
 export interface TransactionResult {
@@ -335,6 +365,15 @@ export interface NetworkConfig {
 export interface TransactionSigner {
   /** Resolve the signer's account address. */
   getPublicKey(): Promise<string>;
+  /**
+   * Optional: report the network passphrase the wallet is configured for.
+   *
+   * When present, `VaultClient`/`RebalancerClient` and `guardWalletSigner`
+   * compare it with the passphrase they are about to sign for and refuse to
+   * request a signature on a mismatch. Wallets that cannot report their
+   * network simply omit this method.
+   */
+  getNetworkPassphrase?(): Promise<string | null | undefined>;
   /** Sign `transaction` for `networkPassphrase` and return the signed tx. */
   signTransaction(
     transaction: Transaction,
