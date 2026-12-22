@@ -295,6 +295,8 @@ export interface TransactionOptions {
    * is aborted. Omitting this option preserves the existing behavior.
    */
   rpcHealthCheck?: RpcHealthCheckOptions;
+  /** Cancels waiting for confirmation (#398). Does not cancel a transaction already submitted. */
+  signal?: AbortSignal;
   /** Maximum time in milliseconds to poll RPC for transaction confirmation. */
   confirmationTimeoutMs?: number;
   /** Delay in milliseconds between `getTransaction` confirmation polls. */
@@ -303,6 +305,11 @@ export interface TransactionOptions {
 
 // Vault Client Options
 export interface VaultClientOptions {
+  /**
+   * Cancels this client's RPC calls (#398). Once aborted, new RPC calls and confirmation waits
+   * throw an AbortError. Calls already in flight are not cancelled.
+   */
+  signal?: AbortSignal;
   /**
    * Public key of the account used as the source for read-only
    * `simulateTransaction` queries (e.g. the caller's own address).
