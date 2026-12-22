@@ -500,8 +500,21 @@ impl SwapRouter {
         recipient: Option<Address>,
     ) -> i128 {
         require!(input_amount > 0, SwapError::InvalidPath);
+        // Swapping a token for itself only burns fees; reject it before any
+        // transfer, as the quote functions already do.
+        require!(input_token != output_token, SwapError::InvalidPath);
         require!(min_output > 0, SwapError::InvalidSlippage);
         require!(path.len() >= 2, SwapError::InvalidPath);
+        // The route must run from the input token to the output token with no
+        // hop from a token to itself; otherwise a circular route such as
+        // [A, B, A] would still be a self-swap.
+        require!(
+            path.first() == Some(input_token.clone()) && path.last() == Some(output_token.clone()),
+            SwapError::InvalidPath
+        );
+        for i in 0..(path.len() - 1) {
+            require!(path.get(i) != path.get(i + 1), SwapError::InvalidPath);
+        }
 
         let treasury = Self::get_treasury(&env);
         let recipient = recipient.unwrap_or(user.clone());
@@ -578,6 +591,11 @@ impl SwapRouter {
         min_output: i128,
         max_retries: u32,
     ) -> Result<i128, SwapError> {
+        // A self-swap can never succeed, so it must not be queued for retry.
+        if input_token == output_token {
+            return Err(SwapError::InvalidPath);
+        }
+
         // Try immediate swap
         match Self::try_swap(
             &env,
@@ -1478,6 +1496,12 @@ impl SwapRouter {
         input_amount: i128,
         min_output: i128,
     ) -> Result<i128, SwapError> {
+        // A self-swap already in the retry queue must fail here, not panic in
+        // `swap`, so `retry_failed_swaps` still processes the rest of the batch.
+        if input_token == output_token {
+            return Err(SwapError::InvalidPath);
+        }
+
         // Find best path
         let (path, _) = Self::find_best_path(env, input_token, output_token, input_amount);
         if path.pools.is_empty() {
@@ -2039,6 +2063,231 @@ mod tests {
             let result =
                 SwapRouter::get_route_fees(env.clone(), token_a.clone(), token_a.clone(), 1_000);
             assert_eq!(result, Err(SwapError::InvalidPath));
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "InvalidPath")]
+    fn test_swap_rejects_self_swap() {
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+        let user = Address::generate(&env);
+
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), token_b.clone(), 30)],
+            1_000_000,
+        );
+
+        env.as_contract(&contract, || {
+            // A round trip A -> B -> A: every hop is valid, but input and
+            // output are the same token. Rejected before any transfer.
+            SwapRouter::swap(
+                env.clone(),
+                user.clone(),
+                token_a.clone(),
+                token_a.clone(),
+                1_000,
+                1,
+                soroban_sdk::vec![&env, token_a.clone(), token_b.clone(), token_a.clone()],
+                None,
+            );
+        });
+    }
+
+    #[test]
+    fn test_swap_with_retry_rejects_self_swap_without_queueing() {
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+        let user = Address::generate(&env);
+
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), token_b.clone(), 30)],
+            1_000_000,
+        );
+
+        env.as_contract(&contract, || {
+            let result = SwapRouter::swap_with_retry(
+                env.clone(),
+                user.clone(),
+                token_a.clone(),
+                token_a.clone(),
+                1_000,
+                1,
+                3,
+            );
+            // InvalidPath, not the TransferFailed a queued retry would return.
+            assert_eq!(result, Err(SwapError::InvalidPath));
+
+            let pending: Map<u64, PendingSwap> = env
+                .storage()
+                .instance()
+                .get(&Symbol::new(&env, "pending_swap"))
+                .unwrap_or(Map::new(&env));
+            assert!(
+                pending.is_empty(),
+                "a self-swap must not be queued for retry"
+            );
+        });
+    }
+
+    fn swap_with_path(env: &Env, contract: &Address, tokens: [&Address; 2], path: Vec<Address>) {
+        let user = Address::generate(env);
+        env.as_contract(contract, || {
+            SwapRouter::swap(
+                env.clone(),
+                user,
+                tokens[0].clone(),
+                tokens[1].clone(),
+                1_000,
+                1,
+                path,
+                None,
+            );
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "InvalidPath")]
+    fn test_swap_rejects_circular_route() {
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), token_b.clone(), 30)],
+            1_000_000,
+        );
+
+        // A -> B -> A ends where it started, whatever output token is named.
+        let path = soroban_sdk::vec![&env, token_a.clone(), token_b.clone(), token_a.clone()];
+        swap_with_path(&env, &contract, [&token_a, &token_b], path);
+    }
+
+    #[test]
+    #[should_panic(expected = "InvalidPath")]
+    fn test_swap_rejects_path_not_starting_at_input_token() {
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), token_b.clone(), 30)],
+            1_000_000,
+        );
+
+        let path = soroban_sdk::vec![&env, token_b.clone(), token_a.clone()];
+        swap_with_path(&env, &contract, [&token_a, &token_b], path);
+    }
+
+    #[test]
+    #[should_panic(expected = "InvalidPath")]
+    fn test_swap_rejects_hop_to_same_token() {
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), token_b.clone(), 30)],
+            1_000_000,
+        );
+
+        let path = soroban_sdk::vec![&env, token_a.clone(), token_a.clone(), token_b.clone()];
+        swap_with_path(&env, &contract, [&token_a, &token_b], path);
+    }
+
+    #[test]
+    fn test_swap_with_retry_still_queues_other_failed_swaps() {
+        // The self-swap guard must not stop ordinary failed swaps from queueing.
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+        let token_c = Address::generate(&env);
+        let user = Address::generate(&env);
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), token_b.clone(), 30)],
+            1_000_000,
+        );
+
+        env.as_contract(&contract, || {
+            // No pool serves A -> C, so the swap fails and is queued.
+            let result = SwapRouter::swap_with_retry(
+                env.clone(),
+                user.clone(),
+                token_a.clone(),
+                token_c.clone(),
+                1_000,
+                1,
+                3,
+            );
+            assert_eq!(result, Err(SwapError::TransferFailed));
+
+            let pending: Map<u64, PendingSwap> = env
+                .storage()
+                .instance()
+                .get(&Symbol::new(&env, "pending_swap"))
+                .unwrap_or(Map::new(&env));
+            assert_eq!(pending.len(), 1);
+        });
+    }
+
+    #[test]
+    fn test_retry_failed_swaps_fails_queued_self_swap_without_panicking() {
+        // A self-swap queued before this check existed must be retried as a
+        // failure, not abort the whole admin batch.
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let user = Address::generate(&env);
+        // An A <-> XLM pool gives the router an A -> XLM -> A route to find.
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), xlm_token.clone(), 30)],
+            1_000_000,
+        );
+
+        env.as_contract(&contract, || {
+            let key = Symbol::new(&env, "pending_swap");
+            let mut pending: Map<u64, PendingSwap> = Map::new(&env);
+            pending.set(
+                7,
+                PendingSwap {
+                    swap_id: 7,
+                    user: user.clone(),
+                    input_token: token_a.clone(),
+                    output_token: token_a.clone(),
+                    input_amount: 1_000,
+                    min_output: 1,
+                    retry_count: 0,
+                    max_retries: 3,
+                    timestamp: 0,
+                },
+            );
+            env.storage().instance().set(&key, &pending);
+
+            let admin = SwapRouter::get_admin(env.clone());
+            let retried = SwapRouter::retry_failed_swaps(env.clone(), admin);
+            assert_eq!(retried, 0);
+
+            let remaining: Map<u64, PendingSwap> = env.storage().instance().get(&key).unwrap();
+            assert_eq!(remaining.get(7).unwrap().retry_count, 1);
         });
     }
 
