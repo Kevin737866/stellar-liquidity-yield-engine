@@ -16,6 +16,7 @@
  */
 
 import { createCheckpoint, type CheckpointStore, type KeeperCheckpoint } from './persistence';
+import { sdkLogger } from './logRedaction';
 
 /** Stellar closes a ledger roughly every 5 seconds. */
 export const LEDGER_CLOSE_TIME_SECONDS = 5;
@@ -222,7 +223,7 @@ export class KeeperHealthTracker {
 
 function defaultWarnHandler(report: RpcLagReport): void {
   // eslint-disable-next-line no-console
-  console.warn(`[rpc-lag] ${report.message}`);
+  sdkLogger.warn(`[rpc-lag] ${report.message}`);
 }
 
 /**

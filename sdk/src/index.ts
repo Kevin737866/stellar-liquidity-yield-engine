@@ -340,3 +340,4 @@ export type {
   StagedUpgradeStageStatus,
 } from './stagedUpgrade';
 export * from './networkPassphrase';
+export * from './abort';

@@ -388,14 +388,17 @@ impl SwapRouter {
         Self::require_valid_slippage(slippage);
 
         // Find best path
-        let (path, route_type) =
+        let (mut path, route_type) =
             Self::find_best_path(&env, &input_token, &output_token, input_amount);
         // find_best_path falls back to a pool-less path when no route exists;
         // tokens.len() is always >= 2 even in that case, so check pools instead.
         require!(!path.pools.is_empty(), SwapError::NoPoolFound);
 
-        // Calculate output with price impact
-        let expected_output = Self::calculate_output_amount(&env, &path, input_amount);
+        // Calculate output and the route's real price impact from reserves.
+        let (expected_output, price_impact_bps) =
+            Self::calculate_output_and_price_impact(&env, &path, input_amount);
+        path.price_impact_bps = price_impact_bps;
+        path.expected_output = expected_output;
 
         // Calculate minimum output with slippage protection
         let minimum_output = Self::calculate_minimum_output(expected_output, slippage);
@@ -409,7 +412,7 @@ impl SwapRouter {
             input_amount,
             minimum_output,
             expected_output,
-            price_impact_bps: 0, // Calculate based on reserves
+            price_impact_bps,
             protocol_fee,
             pool_fee_bps,
             protocol_fee_bps: PROTOCOL_TREASURY_FEE_BPS,
@@ -919,16 +922,16 @@ impl SwapRouter {
         if let Some(direct_path) =
             Self::find_direct_path(env, input_token, output_token, input_amount)
         {
-            if let Some(output_amount) =
-                Self::calculate_direct_swap_output_for_pool(&direct_path, input_token, input_amount)
-            {
+            let (output_amount, price_impact_bps) =
+                Self::calculate_direct_swap(&direct_path, input_token, input_amount);
+            if output_amount > 0 {
                 let pools = vec![env, direct_path.pool_address.clone()];
                 return (
                     SwapPath {
                         tokens: vec![env, input_token.clone(), output_token.clone()],
                         pools,
                         expected_output: output_amount,
-                        price_impact_bps: 0,
+                        price_impact_bps,
                     },
                     RouteType::Direct,
                 );
@@ -1014,7 +1017,7 @@ impl SwapRouter {
         let final_output =
             Self::calculate_direct_swap_output_for_pool(&output_pool, &xlm, first_output)?;
 
-        Some(SwapPath {
+        let mut path = SwapPath {
             tokens: vec![env, input_token.clone(), xlm.clone(), output_token.clone()],
             pools: vec![
                 env,
@@ -1023,7 +1026,10 @@ impl SwapRouter {
             ],
             expected_output: final_output,
             price_impact_bps: 0,
-        })
+        };
+        path.price_impact_bps =
+            Self::calculate_output_and_price_impact(env, &path, input_amount).1;
+        Some(path)
     }
 
     /// Find multi-hop path (up to 3 edges)
@@ -1045,12 +1051,15 @@ impl SwapRouter {
             input_amount,
             0,
         ) {
-            return Some(SwapPath {
+            let mut path = SwapPath {
                 tokens: path_tokens,
                 pools: path_pools,
                 expected_output: output,
                 price_impact_bps: 0,
-            });
+            };
+            path.price_impact_bps =
+                Self::calculate_output_and_price_impact(env, &path, input_amount).1;
+            return Some(path);
         }
 
         None
@@ -1180,6 +1189,47 @@ impl SwapRouter {
             amount = output;
         }
         amount
+    }
+
+    /// Output and compounded price impact (bps) for a whole route.
+    ///
+    /// Each hop's impact is derived from that pool's reserves (see
+    /// `calculate_direct_swap`): the share of the spot price retained after
+    /// the hop. Retained shares compound across hops, so a routed quote
+    /// reports a larger impact than any single hop, and a direct quote
+    /// reports exactly its one hop's impact — never a placeholder zero
+    /// unless the route genuinely has no impact.
+    fn calculate_output_and_price_impact(
+        env: &Env,
+        path: &SwapPath,
+        input_amount: i128,
+    ) -> (i128, i128) {
+        if path.tokens.len() != path.pools.len() + 1 || path.pools.is_empty() {
+            return (0, 0);
+        }
+        let pools = Self::get_pools(env);
+        let mut amount = input_amount;
+        // Share of spot price retained so far, in bps.
+        let mut retained_bps = BPS_DIVISOR;
+        for i in 0..path.pools.len() {
+            let Some(pool) = pools.get(path.pools.get(i).unwrap()) else {
+                return (0, 0);
+            };
+            let from = path.tokens.get(i).unwrap();
+            let to = path.tokens.get(i + 1).unwrap();
+            if !((pool.token_a == from && pool.token_b == to)
+                || (pool.token_b == from && pool.token_a == to))
+            {
+                return (0, 0);
+            }
+            let (output, hop_impact_bps) = Self::calculate_direct_swap(&pool, &from, amount);
+            if output <= 0 {
+                return (0, 0);
+            }
+            retained_bps = retained_bps * (BPS_DIVISOR - hop_impact_bps) / BPS_DIVISOR;
+            amount = output;
+        }
+        (amount, BPS_DIVISOR - retained_bps)
     }
 
     /// Calculate path output
@@ -2161,6 +2211,57 @@ mod tests {
 
             // Nothing was stored by the rejected calls.
             assert_eq!(pair_slip(&env, &a, &b), None);
+        });
+    }
+
+    // ==================== Real price impact (#246) ====================
+
+    #[test]
+    fn test_direct_quote_price_impact_reflects_reserves() {
+        let env = Env::default();
+        let (router, _admin, a, b, _c) = setup_pair_slippage(&env);
+        env.as_contract(&router, || {
+            // 100k into a 1M/1M pool at 30 bps: impact is real, not zero,
+            // and grows with trade size.
+            let small = SwapRouter::get_quote(env.clone(), a.clone(), b.clone(), 1_000, None);
+            let large = quote(&env, &a, &b, None);
+            assert!(large.price_impact_bps > 0);
+            assert!(large.price_impact_bps > small.price_impact_bps);
+            assert_eq!(large.path.price_impact_bps, large.price_impact_bps);
+            // Routed entry point agrees with the direct quote on one hop.
+            let direct =
+                SwapRouter::get_direct_quote(env.clone(), a.clone(), b.clone(), 100_000).unwrap();
+            assert_eq!(large.price_impact_bps, direct.price_impact_bps);
+            assert_eq!(large.expected_output, direct.expected_output);
+        });
+    }
+
+    #[test]
+    fn test_routed_quote_price_impact_compounds_hops() {
+        let env = Env::default();
+        let router = env.register(SwapRouter, ());
+        let admin = Address::generate(&env);
+        let (a, b, xlm) = (
+            Address::generate(&env),
+            Address::generate(&env),
+            Address::generate(&env),
+        );
+        env.as_contract(&router, || {
+            let treasury = Address::generate(&env);
+            SwapRouter::initialize(env.clone(), admin.clone(), treasury, xlm.clone());
+            // No direct a/b pool: the route must hop a -> XLM -> b.
+            add_deep_pool(&env, &admin, &a, &xlm);
+            add_deep_pool(&env, &admin, &xlm, &b);
+
+            let routed = quote(&env, &a, &b, None);
+            assert_eq!(routed.path.pools.len(), 2);
+            assert!(routed.price_impact_bps > 0);
+            assert_eq!(routed.path.price_impact_bps, routed.price_impact_bps);
+            // Two hops compound: more impact than either single hop alone.
+            let one_hop =
+                SwapRouter::get_direct_quote(env.clone(), a.clone(), xlm.clone(), 100_000)
+                    .unwrap();
+            assert!(routed.price_impact_bps > one_hop.price_impact_bps);
         });
     }
 }

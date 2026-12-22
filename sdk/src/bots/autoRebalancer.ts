@@ -14,6 +14,7 @@ import {
 } from '../persistence';
 import { SorobanRpc } from 'stellar-sdk';
 import axios from 'axios';
+import { sdkLogger } from '../logRedaction';
 
 /** Metadata key holding the wall-clock time of the last successful rebalance. */
 export const STATE_KEY_LAST_EXECUTION_TIME = 'lastExecutionTimeMs';
@@ -327,7 +328,7 @@ export class AutoRebalancer {
       ...extra,
     };
     this.skippedActions.push(record);
-    console.warn(JSON.stringify(record));
+    sdkLogger.warn(JSON.stringify(record));
     return record;
   }
 

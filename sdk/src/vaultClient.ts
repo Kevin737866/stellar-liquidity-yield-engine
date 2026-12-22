@@ -12,6 +12,8 @@ import {
   scValToNative
 } from 'stellar-sdk';
 import { checkNetworkPassphrase } from './networkPassphrase';
+import { guardRpcServer } from './abort';
+import { toSimulationDiagnostics, type SimulationDiagnostics } from './simulation';
 import { EventEmitter } from 'events';
 import {
   VaultInfo,
@@ -72,9 +74,12 @@ export class VaultClient extends EventEmitter {
     validateConfirmationTiming(confirmationTimeoutMs, confirmationPollIntervalMs);
 
     this.contract = new Contract(vaultAddress.toString());
-    this.server = instrumentRpcServer(
-      new SorobanRpc.Server(networkConfig.sorobanRpcUrl),
-      options.telemetry,
+    this.server = guardRpcServer(
+      instrumentRpcServer(
+        new SorobanRpc.Server(networkConfig.sorobanRpcUrl),
+        options.telemetry,
+      ),
+      options.signal,
     );
     this.networkConfig = networkConfig;
     this.simulationSource = options.simulationSource;
@@ -241,6 +246,39 @@ export class VaultClient extends EventEmitter {
     } catch (error) {
       throw wrapVaultFailure(error, 'Harvest failed', 'HARVEST_ERROR');
     }
+  }
+
+  /**
+   * Simulate a contract invocation and return typed diagnostics (#395, #396).
+   * Nothing is submitted. A failed simulation is returned as `ok: false`, not thrown.
+   * Network failures are thrown as a `VaultError` with code `SIMULATION_ERROR`.
+   */
+  async simulateInvocation(method: string, args: xdr.ScVal[] = []): Promise<SimulationDiagnostics> {
+    let raw: unknown;
+    try {
+      const response = await this.server.simulateTransaction(
+        new TransactionBuilder(await this.getSimulationAccount(), {
+          fee: BASE_FEE,
+          networkPassphrase: this.getNetworkPassphrase()
+        })
+          .addOperation(this.contract.call(method, ...args))
+          .setTimeout(30)
+          .build()
+      );
+
+      if (SorobanRpc.Api.isSimulationError(response)) {
+        raw = { error: response.error, minResourceFee: response.minResourceFee };
+      } else {
+        raw = {
+          result: { retval: simulationReturnValue(response) },
+          minResourceFee: response.minResourceFee,
+          events: ((response as { events?: unknown[] }).events ?? []).map((event) => String(event))
+        };
+      }
+    } catch (error) {
+      throw wrapVaultFailure(error, 'Simulation failed', 'SIMULATION_ERROR');
+    }
+    return toSimulationDiagnostics(raw);
   }
 
   /**
@@ -806,7 +844,7 @@ export class VaultClient extends EventEmitter {
     }
     const timeoutMs = options?.confirmationTimeoutMs ?? this.confirmationTimeoutMs;
     const intervalMs = options?.confirmationPollIntervalMs ?? this.confirmationPollIntervalMs;
-    return waitForTransaction(this.server, hash, { timeoutMs, intervalMs });
+    return waitForTransaction(this.server, hash, { timeoutMs, intervalMs, signal: options?.signal });
   }
 
   /**
