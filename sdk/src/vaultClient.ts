@@ -13,6 +13,7 @@ import {
 } from 'stellar-sdk';
 import { checkNetworkPassphrase } from './networkPassphrase';
 import { guardRpcServer } from './abort';
+import { toSimulationDiagnostics, type SimulationDiagnostics } from './simulation';
 import { EventEmitter } from 'events';
 import {
   VaultInfo,
@@ -245,6 +246,39 @@ export class VaultClient extends EventEmitter {
     } catch (error) {
       throw wrapVaultFailure(error, 'Harvest failed', 'HARVEST_ERROR');
     }
+  }
+
+  /**
+   * Simulate a contract invocation and return typed diagnostics (#395, #396).
+   * Nothing is submitted. A failed simulation is returned as `ok: false`, not thrown.
+   * Network failures are thrown as a `VaultError` with code `SIMULATION_ERROR`.
+   */
+  async simulateInvocation(method: string, args: xdr.ScVal[] = []): Promise<SimulationDiagnostics> {
+    let raw: unknown;
+    try {
+      const response = await this.server.simulateTransaction(
+        new TransactionBuilder(await this.getSimulationAccount(), {
+          fee: BASE_FEE,
+          networkPassphrase: this.getNetworkPassphrase()
+        })
+          .addOperation(this.contract.call(method, ...args))
+          .setTimeout(30)
+          .build()
+      );
+
+      if (SorobanRpc.Api.isSimulationError(response)) {
+        raw = { error: response.error, minResourceFee: response.minResourceFee };
+      } else {
+        raw = {
+          result: { retval: simulationReturnValue(response) },
+          minResourceFee: response.minResourceFee,
+          events: ((response as { events?: unknown[] }).events ?? []).map((event) => String(event))
+        };
+      }
+    } catch (error) {
+      throw wrapVaultFailure(error, 'Simulation failed', 'SIMULATION_ERROR');
+    }
+    return toSimulationDiagnostics(raw);
   }
 
   /**
