@@ -171,6 +171,18 @@ keeps harvesting permissionless; a positive interval rejects early harvests with
 `can_harvest` expose the configuration to keepers, with matching SDK methods on
 `VaultClient`.
 
+### Share accounting and governance limits
+
+Share minting and redemption truncate towards zero, so rounding remainders stay
+in the vault. The performance fee supports two cost-basis methods
+(`AverageCost`, the default, and `Fifo`), selectable through the timelock with
+`propose_set_cost_basis_method`, and each deposit leg can be capped for
+concentration control with `propose_set_max_deposit_amounts` (zero means no cap).
+Read-only queries are safe before the first deposit and return zeroed defaults.
+See [docs/VAULT_SHARE_ACCOUNTING.md](docs/VAULT_SHARE_ACCOUNTING.md) for the
+rounding policy, the storage impact of each cost-basis method, and the
+cold-start behaviour.
+
 ## 🔄 Rebalancing System
 
 The rebalancing engine automatically optimizes liquidity allocation:
