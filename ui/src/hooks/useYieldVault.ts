@@ -537,7 +537,9 @@ export const useVaultPerformance = (vaultAddress: string, network?: UiNetwork) =
       }
 
       if (errors.length > 0) {
+        // Never turn a failed RPC read into a plausible-looking zero snapshot.
         setError(errors.join('. '));
+        return;
       }
 
       const timestamp = Date.now();

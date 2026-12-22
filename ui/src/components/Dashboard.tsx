@@ -13,7 +13,7 @@ import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { ChartSummary } from '@/components/ui/chart-summary';
 import { Progress } from '@/components/ui/progress';
-import { summarizeTrend } from '@/lib/chartSummary';
+import { getDashboardDataState } from '@/lib/vaultReporting';
 
 const yieldTrend = [
   { day: 'Mon', apy: 6.8 },
@@ -61,39 +61,76 @@ const riskMetrics = [
   { label: 'Liquidity depth', value: 78, detail: 'Strong' },
 ];
 
-const fullDayNames: Record<string, string> = {
-  Mon: 'Monday',
-  Tue: 'Tuesday',
-  Wed: 'Wednesday',
-  Thu: 'Thursday',
-  Fri: 'Friday',
-  Sat: 'Saturday',
-  Sun: 'Sunday',
-};
-const fullDay = (day: string) => fullDayNames[day] ?? day;
-
-const formatApy = (value: number) => `${value}%`;
-
-/** Short accessible name for the yield chart, built from the data it draws. */
-function yieldChartName(points: Array<{ day: string; apy: number }>): string {
-  const valid = points.filter((point) => Number.isFinite(point.apy));
-  if (valid.length === 0) return 'Bar chart of net APY. No data available.';
-  const first = valid[0];
-  const last = valid[valid.length - 1];
-  if (valid.length === 1) {
-    return `Bar chart of net APY: ${formatApy(first.apy)} on ${fullDay(first.day)}.`;
-  }
-  return `Bar chart of net APY from ${formatApy(first.apy)} on ${fullDay(first.day)} to ${formatApy(last.apy)} on ${fullDay(last.day)}.`;
+export interface DashboardMetrics {
+  tvl: string | null;
+  netApy: string | null;
+  yield24h: string | null;
+  riskScore: string | null;
 }
 
-export function Dashboard() {
-  const yieldSummaryId = useId();
-  const yieldSummary = summarizeTrend({
-    label: 'Net APY',
-    points: yieldTrend.map((point) => ({ x: fullDay(point.day), y: point.apy })),
-    format: formatApy,
-    at: 'on',
-  });
+interface DashboardProps {
+  /** Timestamp (milliseconds) of the latest successful dashboard refresh. */
+  dataUpdatedAt?: number | null;
+  metricsLoading?: boolean;
+  metricsError?: string | null;
+  /** When supplied, null values are rendered as explicit empty states. */
+  metrics?: Partial<DashboardMetrics>;
+}
+
+function MetricDataStatus({
+  value,
+  updatedAt,
+  loading,
+  error,
+}: {
+  value: string | null;
+  updatedAt: number | null;
+  loading: boolean;
+  error?: string | null;
+}) {
+  const state = getDashboardDataState(value, updatedAt, { loading });
+  const label = error
+    ? value === null || value === undefined || value === ''
+      ? 'Refresh failed · no data available'
+      : 'Refresh failed · showing last available value'
+    : state === 'loading'
+      ? 'Updating…'
+      : state === 'empty'
+        ? 'No data available'
+        : state === 'stale'
+          ? 'Stale data · refresh recommended'
+          : state === 'fresh'
+            ? `Updated ${new Date(updatedAt as number).toLocaleTimeString()}`
+            : 'Update time unavailable';
+  const tone = error || state === 'stale' || state === 'empty'
+    ? 'text-amber-700'
+    : state === 'fresh'
+      ? 'text-green-700'
+      : 'text-slate-500';
+
+  return <p className={`mt-1 text-xs ${tone}`} role="status">{label}</p>;
+}
+
+export function Dashboard({
+  dataUpdatedAt = null,
+  metricsLoading = false,
+  metricsError = null,
+  metrics,
+}: DashboardProps = {}) {
+  const metricValues: DashboardMetrics = metrics
+    ? {
+        tvl: metrics.tvl ?? null,
+        netApy: metrics.netApy ?? null,
+        yield24h: metrics.yield24h ?? null,
+        riskScore: metrics.riskScore ?? null,
+      }
+    : {
+        tvl: '$276,700',
+        netApy: '8.4%',
+        yield24h: '$63.72',
+        riskScore: 'Low',
+      };
+  const metricDisplay = (value: string | null) => value ?? '—';
   const [selectedVault, setSelectedVault] = useState(positions[0].pool);
   const vaultRows = useRef<Array<HTMLTableRowElement | null>>([]);
 
@@ -213,7 +250,8 @@ export function Dashboard() {
                 </CardTitle>
               </CardHeader>
               <CardContent>
-                <p className="text-2xl font-semibold text-slate-900">$276,700</p>
+                <p className="text-2xl font-semibold text-slate-900">{metricDisplay(metricValues.tvl)}</p>
+                <MetricDataStatus value={metricValues.tvl} updatedAt={dataUpdatedAt} loading={metricsLoading} error={metricsError} />
                 <p className="mt-1 text-xs text-slate-500">Across 3 active pools</p>
               </CardContent>
             </Card>
@@ -225,7 +263,8 @@ export function Dashboard() {
                 </CardTitle>
               </CardHeader>
               <CardContent>
-                <p className="text-2xl font-semibold text-slate-900">8.4%</p>
+                <p className="text-2xl font-semibold text-slate-900">{metricDisplay(metricValues.netApy)}</p>
+                <MetricDataStatus value={metricValues.netApy} updatedAt={dataUpdatedAt} loading={metricsLoading} error={metricsError} />
                 <p className="mt-1 text-xs text-green-700">+0.6% over 7 days</p>
               </CardContent>
             </Card>
@@ -237,7 +276,8 @@ export function Dashboard() {
                 </CardTitle>
               </CardHeader>
               <CardContent>
-                <p className="text-2xl font-semibold text-slate-900">$63.72</p>
+                <p className="text-2xl font-semibold text-slate-900">{metricDisplay(metricValues.yield24h)}</p>
+                <MetricDataStatus value={metricValues.yield24h} updatedAt={dataUpdatedAt} loading={metricsLoading} error={metricsError} />
                 <p className="mt-1 text-xs text-slate-500">Auto-compounded daily</p>
               </CardContent>
             </Card>
@@ -249,7 +289,8 @@ export function Dashboard() {
                 </CardTitle>
               </CardHeader>
               <CardContent>
-                <p className="text-2xl font-semibold text-slate-900">Low</p>
+                <p className="text-2xl font-semibold text-slate-900">{metricDisplay(metricValues.riskScore)}</p>
+                <MetricDataStatus value={metricValues.riskScore} updatedAt={dataUpdatedAt} loading={metricsLoading} error={metricsError} />
                 <p className="mt-1 text-xs text-slate-500">Within configured limits</p>
               </CardContent>
             </Card>

@@ -1,3 +1,5 @@
+'use client';
+
 import React, { useState, useEffect, useMemo, useCallback, useId } from 'react';
 import {
     PieChart,
@@ -120,6 +122,8 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
     horizonServer,
     networkPassphrase,
     onGetQuote,
+    vaultFeeRateBps,
+    vaultFeesEarnedUsd,
 }) => {
     // State
     const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -433,6 +437,50 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                     <button onClick={() => setSuccess(null)}>×</button>
                 </div>
             )}
+
+            <section className="card vault-fee-reward-report" aria-labelledby="vault-fee-reward-heading">
+                <div className="card-header">
+                    <h3 id="vault-fee-reward-heading">Vault fee &amp; reward breakdown</h3>
+                    <span className="text-muted">Vault: {vault}</span>
+                </div>
+                <div className="summary-grid">
+                    <div className="summary-item">
+                        <span className="summary-label">Vault fee rate</span>
+                        <strong>{typeof vaultFeeRateBps === 'number' && Number.isFinite(vaultFeeRateBps)
+                            ? (vaultFeeRateBps / 100).toFixed(2) + '%'
+                            : 'Unavailable'}</strong>
+                    </div>
+                    <div className="summary-item">
+                        <span className="summary-label">Fees earned (USD)</span>
+                        <strong>{typeof vaultFeesEarnedUsd === 'number' && Number.isFinite(vaultFeesEarnedUsd)
+                            ? formatUsd(vaultFeesEarnedUsd)
+                            : 'Not reported'}</strong>
+                    </div>
+                    <div className="summary-item">
+                        <span className="summary-label">Pending rewards (USD)</span>
+                        <strong>{formatUsd(totalPendingRewards)}</strong>
+                    </div>
+                </div>
+                <h4>Pending rewards by token</h4>
+                {pendingRewards.length === 0 ? (
+                    <p className="no-rewards" role="status">No pending rewards for this vault.</p>
+                ) : (
+                    <div className="rewards-table-container">
+                        <table className="rewards-table">
+                            <thead><tr><th scope="col">Token</th><th scope="col">Amount</th><th scope="col">USD value</th></tr></thead>
+                            <tbody>
+                                {pendingRewards.map((reward) => (
+                                    <tr key={reward.token}>
+                                        <td>{reward.tokenSymbol}</td>
+                                        <td>{formatAmount(reward.amountNormalized)}</td>
+                                        <td>{formatUsd(reward.usdValue)}</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                )}
+            </section>
 
             <div className="dashboard-content">
                 {/* Left Column - Pie Chart and Summary */}
@@ -1602,6 +1650,10 @@ export interface RewardDashboardProps {
      * estimates instead of displaying fabricated 1:1 conversions.
      */
     onGetQuote?: (input: SwapQuoteInput[], targetToken: string) => Promise<SwapQuote>;
+    /** Vault fee rate in basis points, supplied from on-chain vault info. */
+    vaultFeeRateBps?: number;
+    /** Realized fee revenue in USD; omitted when the data source cannot report it. */
+    vaultFeesEarnedUsd?: number;
 }
 
 export default RewardDashboard;
