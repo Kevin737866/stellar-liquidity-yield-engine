@@ -65,10 +65,10 @@ describe('createGovernanceClient', () => {
     // Browser bundles cannot read process.env, so the UI must be able to
     // supply contract IDs explicitly.
     const contracts = {
-      governance: 'CGOV',
-      votingEscrow: 'CVE',
-      staking: 'CSTAKE',
-      feeDistributor: 'CFEE',
+      governance: 'CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526',
+      votingEscrow: 'CABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAARHO',
+      staking: 'CABQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVX',
+      feeDistributor: 'CACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB4JJ',
     };
     const client = createGovernanceClient('mainnet', { contracts });
 
@@ -76,11 +76,12 @@ describe('createGovernanceClient', () => {
   });
 
   it('merges partial contract IDs over the environment defaults', () => {
+    const votingEscrow = 'CABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAARHO';
     const client = createGovernanceClient('testnet', {
-      contracts: { votingEscrow: 'CVE_ONLY' },
+      contracts: { votingEscrow },
     });
 
-    expect(client.getContracts().votingEscrow).toBe('CVE_ONLY');
+    expect(client.getContracts().votingEscrow).toBe(votingEscrow);
     // The other roles keep whatever DEFAULT_GOVERNANCE_CONTRACTS resolved to.
     expect(client.getContracts().governance).toBe(
       DEFAULT_GOVERNANCE_CONTRACTS.governance
@@ -150,12 +151,13 @@ describe('SDK API compatibility across releases', () => {
   });
 
   it('does not share contract overrides between separate clients (isolation)', () => {
+    const governance = 'CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526';
     const a = createGovernanceClient('testnet', {
-      contracts: { governance: 'CA' },
+      contracts: { governance },
     });
     const b = createGovernanceClient('testnet');
 
-    expect(a.getContracts().governance).toBe('CA');
+    expect(a.getContracts().governance).toBe(governance);
     expect(b.getContracts().governance).toBe(
       DEFAULT_GOVERNANCE_CONTRACTS.governance
     );

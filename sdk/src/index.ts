@@ -20,6 +20,11 @@ import {
   type OptionalNetworkConfig,
   type SupportedNetwork,
 } from './networkConfig';
+import {
+  resolveClientOptions,
+  type SdkClientOptions,
+} from './clientOptions';
+import type { RebalancerClientOptions, VaultClientOptions } from './types';
 export * from './keeperBackoff';
 export * from './compatibility';
 export * from './rpcTelemetry';
@@ -27,6 +32,9 @@ export * from './logRedaction';
 export * from './errors';
 export { getKeeperReadiness } from './keeperReadiness';
 export type { KeeperReadinessOptions, KeeperReadinessReport, KeeperSigner } from './keeperReadiness';
+export * from './clientOptions';
+export * from './cacheInvalidation';
+export * from './methodVersions';
 export * from './types';
 export { VaultClient } from './vaultClient';
 export {
@@ -44,8 +52,11 @@ export {
   MAINNET_CONFIG,
   NetworkConfigError,
   TESTNET_CONFIG,
+  assertValidContractId,
+  assertValidNetworkConfigContracts,
   contractsFromEnv,
   getNetworkPassphrase,
+  isValidContractId,
   requiredEnvContract,
   resolveNetworkConfig,
   selectNetworkConfig,
@@ -226,6 +237,7 @@ export {
   type ProtocolParameters,
   type GovernanceContracts,
   type IterateProposalsOptions,
+  type GovernanceClientRuntimeOptions,
   DEFAULT_GOVERNANCE_CONTRACTS,
   DEFAULT_TOKEN_DECIMALS,
   isContractConfigured,
@@ -261,20 +273,41 @@ export type {
 // Utility functions
 export function createVaultClient(
   vaultAddress: string | Address,
-  network: SupportedNetwork | OptionalNetworkConfig = DEFAULT_NETWORK,
+  networkOrOptions: SupportedNetwork | OptionalNetworkConfig | SdkClientOptions = DEFAULT_NETWORK,
+  options: VaultClientOptions = {},
 ) {
-  const config = selectNetworkConfig(network);
-  return new VaultClient(vaultAddress as Address, config);
+  const resolved = resolveClientOptions(networkOrOptions);
+  return new VaultClient(vaultAddress, resolved.networkConfig, {
+    ...options,
+    simulationSource: options.simulationSource ?? resolved.simulationSource,
+    confirmationTimeoutMs:
+      options.confirmationTimeoutMs ?? resolved.confirmationTimeoutMs,
+    confirmationPollIntervalMs:
+      options.confirmationPollIntervalMs ?? resolved.confirmationPollIntervalMs,
+    telemetry: options.telemetry ?? resolved.telemetry,
+    cacheInvalidation: options.cacheInvalidation ?? resolved.cache.onInvalidate,
+  });
 }
 
 export function createRebalancerClient(
-  network: SupportedNetwork | OptionalNetworkConfig = DEFAULT_NETWORK,
+  networkOrOptions: SupportedNetwork | OptionalNetworkConfig | SdkClientOptions = DEFAULT_NETWORK,
+  options: RebalancerClientOptions = {},
 ) {
-  const config = selectNetworkConfig(network);
-  return new RebalancerClient(config);
+  const resolved = resolveClientOptions(networkOrOptions);
+  return new RebalancerClient(resolved.networkConfig, options.knownPoolIds ?? [], {
+    ...options,
+    confirmationTimeoutMs:
+      options.confirmationTimeoutMs ?? resolved.confirmationTimeoutMs,
+    confirmationPollIntervalMs:
+      options.confirmationPollIntervalMs ?? resolved.confirmationPollIntervalMs,
+    rpcHealthCheck: options.rpcHealthCheck ?? resolved.rpcHealthCheck,
+    telemetry: options.telemetry ?? resolved.telemetry,
+    cacheInvalidation: options.cacheInvalidation ?? resolved.cache.onInvalidate,
+  });
 }
 
-export interface CreateGovernanceClientOptions {
+export interface CreateGovernanceClientOptions
+  extends Omit<SdkClientOptions, 'contracts' | 'keypair'> {
   /**
    * Optional signer for governance transactions. The client can be created
    * without one (read-only calls still work); call `setKeypair()` later or
@@ -289,26 +322,34 @@ export interface CreateGovernanceClientOptions {
    * callers must pass these explicitly.
    */
   contracts?: Partial<GovernanceContracts>;
-  /**
-   * Optional Soroban RPC endpoint override. When omitted, the public default
-   * (or environment override) for the selected network is used.
-   */
-  sorobanRpcUrl?: string;
 }
 
 export function createGovernanceClient(
-  network: SupportedNetwork = DEFAULT_NETWORK,
+  networkOrOptions: SupportedNetwork | CreateGovernanceClientOptions = DEFAULT_NETWORK,
   options: CreateGovernanceClientOptions = {},
 ): GovernanceSDK {
-  const networkPassphrase = getNetworkPassphrase(network);
-  const config = options.sorobanRpcUrl !== undefined
-    ? resolveNetworkConfig({ network, sorobanRpcUrl: options.sorobanRpcUrl })
-    : selectNetworkConfig(network);
+  const requested: CreateGovernanceClientOptions =
+    typeof networkOrOptions === 'string'
+      ? { ...options, network: networkOrOptions }
+      : { ...networkOrOptions };
+  const {
+    contracts: governanceContracts,
+    governanceContracts: explicitGovernanceContracts,
+    keypair: requestedKeypair,
+    ...networkOptions
+  } = requested;
+  const resolved = resolveClientOptions(networkOptions);
+  const keypair = requestedKeypair ?? resolved.keypair;
   return new GovernanceSDK(
-    config.sorobanRpcUrl,
-    networkPassphrase,
-    options.keypair,
-    options.contracts
+    resolved.networkConfig.sorobanRpcUrl,
+    resolved.networkPassphrase,
+    keypair,
+    governanceContracts ?? explicitGovernanceContracts,
+    {
+      confirmationTimeoutMs: resolved.confirmationTimeoutMs,
+      confirmationPollIntervalMs: resolved.confirmationPollIntervalMs,
+      cacheInvalidation: resolved.cache.onInvalidate,
+    },
   );
 }
 
