@@ -1,5 +1,6 @@
 import { Address, Transaction } from "stellar-sdk";
 import type { RpcHealthCheckOptions } from './utils/transaction';
+import type { CacheInvalidationHook } from './cacheInvalidation';
 
 // Vault Types
 export interface VaultInfo {
@@ -322,16 +323,23 @@ export interface VaultClientOptions {
   confirmationPollIntervalMs?: number;
   /** Called once per Soroban RPC call with its timing and outcome (#415). */
   telemetry?: import('./rpcTelemetry').RpcTelemetryHook;
+  /** Called after a successful vault write so consumers can clear cached reads. */
+  cacheInvalidation?: CacheInvalidationHook;
 }
 
-/** Client-wide defaults for RebalancerClient write operations. */
 export interface RebalancerClientOptions {
-  /** Default confirmation polling timeout in milliseconds (default: 30,000 ms). */
+  /** Initial allow-list of known pool IDs. */
+  knownPoolIds?: string[];
+  /** Default confirmation polling timeout for write calls. */
   confirmationTimeoutMs?: number;
-  /** Default delay in milliseconds between confirmation polls (default: 1,000 ms). */
+  /** Default delay between confirmation polls. */
   confirmationPollIntervalMs?: number;
-  /** Opt in to checking the RPC endpoint before every submission. */
+  /** Opt-in RPC health check applied to write calls. */
   rpcHealthCheck?: RpcHealthCheckOptions;
+  /** Called once per Soroban RPC call with its timing and outcome. */
+  telemetry?: import('./rpcTelemetry').RpcTelemetryHook;
+  /** Called after a successful rebalancer write. */
+  cacheInvalidation?: CacheInvalidationHook;
 }
 
 /** Canonical transaction lifecycle states surfaced by SDK write methods. */

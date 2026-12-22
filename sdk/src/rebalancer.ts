@@ -38,6 +38,23 @@ import {
 import { TransactionIntentCoordinator } from "./utils/transactionIntent";
 import { buildTransactionResult, xdrToBase64 } from "./utils/transactionMetadata";
 import { parseContractError } from "./errors";
+import { instrumentRpcServer } from "./rpcTelemetry";
+import {
+  isResolvedNetworkConfig,
+  resolveClientOptions,
+  type SdkClientOptions,
+} from "./clientOptions";
+import { assertValidContractId } from "./networkConfig";
+import {
+  CacheInvalidationHub,
+  createCacheInvalidationEvent,
+  type CacheInvalidationHook,
+} from "./cacheInvalidation";
+import {
+  getSupportedContractMethodVersions,
+  supportsContractMethodVersion,
+  type SupportedMethodVersions,
+} from "./methodVersions";
 import {
   addressArg,
   simulationReturnValue,
@@ -69,17 +86,37 @@ export class RebalancerClient extends EventEmitter {
   private server: SorobanRpc.Server;
   private networkConfig: NetworkConfig;
   private knownPoolIds: Set<string>;
-  private confirmationTimeoutMs: number;
-  private confirmationPollIntervalMs: number;
-  private defaultRpcHealthCheck?: RebalancerClientOptions["rpcHealthCheck"];
+  private readonly rebalanceContractId: string;
+  private readonly confirmationTimeoutMs: number;
+  private readonly confirmationPollIntervalMs: number;
+  private readonly defaultRpcHealthCheck?: RebalancerClientOptions["rpcHealthCheck"];
   private intentCoordinator = new TransactionIntentCoordinator();
+  private readonly cacheInvalidation: CacheInvalidationHub;
 
   constructor(
-    networkConfig: NetworkConfig,
-    knownPoolIds: string[] = [],
+    networkConfigOrOptions: NetworkConfig | SdkClientOptions,
+    knownPoolIdsOrOptions: string[] | RebalancerClientOptions = [],
     options: RebalancerClientOptions = {},
   ) {
     super();
+    let networkConfig: NetworkConfig;
+    if (isResolvedNetworkConfig(networkConfigOrOptions)) {
+      networkConfig = networkConfigOrOptions as NetworkConfig;
+    } else {
+      networkConfig = resolveClientOptions(networkConfigOrOptions as SdkClientOptions)
+        .networkConfig;
+    }
+
+    let knownPoolIds: string[] = [];
+    let clientOptions: RebalancerClientOptions = {};
+    if (Array.isArray(knownPoolIdsOrOptions)) {
+      knownPoolIds = knownPoolIdsOrOptions;
+    } else if (knownPoolIdsOrOptions) {
+      clientOptions = knownPoolIdsOrOptions;
+    }
+    clientOptions = { ...clientOptions, ...options };
+    knownPoolIds = knownPoolIds.length > 0 ? knownPoolIds : clientOptions.knownPoolIds ?? [];
+
     const rebalanceEngineId = networkConfig.contracts?.rebalanceEngine?.trim();
     if (!rebalanceEngineId) {
       throw new RebalanceError(
@@ -87,19 +124,43 @@ export class RebalancerClient extends EventEmitter {
         "MISSING_CONTRACT_ID",
       );
     }
-    this.contract = new Contract(rebalanceEngineId);
-    this.server = new SorobanRpc.Server(networkConfig.sorobanRpcUrl);
+    const validatedRebalanceEngineId = assertValidContractId(
+      rebalanceEngineId,
+      "rebalanceEngine contract ID",
+    );
+    const confirmationTimeoutMs =
+      clientOptions.confirmationTimeoutMs ?? DEFAULT_CONFIRMATION_TIMEOUT_MS;
+    const confirmationPollIntervalMs =
+      clientOptions.confirmationPollIntervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
+    validateConfirmationTiming(confirmationTimeoutMs, confirmationPollIntervalMs);
+
+    this.rebalanceContractId = validatedRebalanceEngineId;
+    this.contract = new Contract(validatedRebalanceEngineId);
+    this.server = instrumentRpcServer(
+      new SorobanRpc.Server(networkConfig.sorobanRpcUrl),
+      clientOptions.telemetry,
+    );
     this.networkConfig = networkConfig;
     this.knownPoolIds = new Set(knownPoolIds);
-    this.confirmationTimeoutMs =
-      options.confirmationTimeoutMs ?? DEFAULT_CONFIRMATION_TIMEOUT_MS;
-    this.confirmationPollIntervalMs =
-      options.confirmationPollIntervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
-    this.defaultRpcHealthCheck = options.rpcHealthCheck;
-    validateConfirmationTiming(
-      this.confirmationTimeoutMs,
-      this.confirmationPollIntervalMs,
-    );
+    this.confirmationTimeoutMs = confirmationTimeoutMs;
+    this.confirmationPollIntervalMs = confirmationPollIntervalMs;
+    this.defaultRpcHealthCheck = clientOptions.rpcHealthCheck;
+    this.cacheInvalidation = new CacheInvalidationHub(clientOptions.cacheInvalidation);
+  }
+
+  /** Register a hook invoked after every successful rebalancer write. */
+  onCacheInvalidate(hook: CacheInvalidationHook): () => void {
+    return this.cacheInvalidation.onInvalidate(hook);
+  }
+
+  /** Contract method versions understood by this client build. */
+  getSupportedMethodVersions(): SupportedMethodVersions {
+    return getSupportedContractMethodVersions("rebalancer");
+  }
+
+  /** Whether this client supports a contract method at the requested version. */
+  supportsMethodVersion(method: string, version: number = 1): boolean {
+    return supportsContractMethodVersion("rebalancer", method, version);
   }
 
   setKnownPoolIds(poolIds: string[]): void {
@@ -166,11 +227,17 @@ export class RebalancerClient extends EventEmitter {
         signedTx,
         options,
       );
-      const strategyId =
-        result.success && result.returnValue
-          ? Number(scValToNative(result.returnValue as xdr.ScVal))
-          : 0;
-      return { ...result, strategyId };
+      const strategyId = result.success && result.returnValue
+        ? Number(scValToNative(result.returnValue as xdr.ScVal))
+        : 0;
+      const transactionResult = { ...result, strategyId };
+      if (result.success) {
+        await this.notifyCacheInvalidated("create_strategy", transactionResult, {
+          strategyId,
+          name,
+        });
+      }
+      return transactionResult;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Create strategy failed", "CREATE_STRATEGY_ERROR");
     }
@@ -216,7 +283,7 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = adminKeyPair.sign(tx);
-      return await this.submitTransaction(
+      const result = await this.submitTransaction(
         "update_strategy",
         adminKeyPair.publicKey(),
         {
@@ -231,6 +298,13 @@ export class RebalancerClient extends EventEmitter {
         signedTx,
         options,
       );
+      if (result.success) {
+        await this.notifyCacheInvalidated("update_strategy", result, {
+          strategyId,
+          name,
+        });
+      }
+      return result;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Update strategy failed", "UPDATE_STRATEGY_ERROR");
     }
@@ -338,7 +412,14 @@ export class RebalancerClient extends EventEmitter {
         result.success && result.returnValue
           ? Boolean(scValToNative(result.returnValue as xdr.ScVal))
           : false;
-      return { ...result, executed };
+      const transactionResult = { ...result, executed };
+      if (result.success && executed) {
+        await this.notifyCacheInvalidated("execute_rebalance", transactionResult, {
+          fromPool: proposal.fromPool.toString(),
+          toPool: proposal.toPool.toString(),
+        });
+      }
+      return transactionResult;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Execute rebalance failed", "EXECUTE_ERROR");
     }
@@ -685,6 +766,9 @@ export class RebalancerClient extends EventEmitter {
       if (transactionResult.success && reason) {
         this.emitPauseEvent(reason, reasonDetails);
       }
+      if (transactionResult.success) {
+        await this.notifyCacheInvalidated("pause", transactionResult, { reason });
+      }
 
       return transactionResult;
     } catch (error: any) {
@@ -714,13 +798,17 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
-      return await this.submitTransaction(
+      const transactionResult = await this.submitTransaction(
         "unpause",
         publicKey,
         {},
         signedTx,
         options,
       );
+      if (transactionResult.success) {
+        await this.notifyCacheInvalidated("unpause", transactionResult);
+      }
+      return transactionResult;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Unpause failed", "UNPAUSE_ERROR");
     }
@@ -750,13 +838,19 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
-      return await this.submitTransaction(
+      const transactionResult = await this.submitTransaction(
         "set_apy_keepers",
         publicKey,
         { keepers },
         signedTx,
         options,
       );
+      if (transactionResult.success) {
+        await this.notifyCacheInvalidated("set_apy_keepers", transactionResult, {
+          keeperCount: keepers.length,
+        });
+      }
+      return transactionResult;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Set APY keepers failed", "SET_APY_KEEPERS_ERROR");
     }
@@ -821,13 +915,20 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(keeperKeyPair, tx);
-      return await this.submitTransaction(
+      const transactionResult = await this.submitTransaction(
         "update_pool_apy",
         publicKey,
         { poolId: poolId.toString(), apyBps },
         signedTx,
         options,
       );
+      if (transactionResult.success) {
+        await this.notifyCacheInvalidated("update_pool_apy", transactionResult, {
+          poolId: poolId.toString(),
+          apyBps,
+        });
+      }
+      return transactionResult;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Update pool APY failed", "UPDATE_POOL_APY_ERROR");
     }
@@ -923,13 +1024,19 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
-      return await this.submitTransaction(
+      const transactionResult = await this.submitTransaction(
         "register_known_pool",
         publicKey,
         { poolId: poolId.toString() },
         signedTx,
         options,
       );
+      if (transactionResult.success) {
+        await this.notifyCacheInvalidated("register_known_pool", transactionResult, {
+          poolId: poolId.toString(),
+        });
+      }
+      return transactionResult;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Register known pool failed", "REGISTER_KNOWN_POOL_ERROR");
     }
@@ -958,13 +1065,19 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
-      return await this.submitTransaction(
+      const transactionResult = await this.submitTransaction(
         "unregister_known_pool",
         publicKey,
         { poolId: poolId.toString() },
         signedTx,
         options,
       );
+      if (transactionResult.success) {
+        await this.notifyCacheInvalidated("unregister_known_pool", transactionResult, {
+          poolId: poolId.toString(),
+        });
+      }
+      return transactionResult;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Unregister known pool failed", "UNREGISTER_KNOWN_POOL_ERROR");
     }
@@ -1052,13 +1165,19 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
-      return await this.submitTransaction(
+      const transactionResult = await this.submitTransaction(
         "set_max_apy_age",
         publicKey,
         { maxAge },
         signedTx,
         options,
       );
+      if (transactionResult.success) {
+        await this.notifyCacheInvalidated("set_max_apy_age", transactionResult, {
+          maxAge,
+        });
+      }
+      return transactionResult;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Set max APY age failed", "SET_MAX_APY_AGE_ERROR");
     }
@@ -1118,7 +1237,12 @@ export class RebalancerClient extends EventEmitter {
         throw new Error(`Failed to check APY freshness: ${result.error}`);
       }
 
-      return Boolean(scValToNative(simulationReturnValue(result)));
+      const returnValue =
+        (result as any).result?.returnValue ?? (result as any).result?.retval;
+      if (returnValue === undefined) {
+        throw new Error("Failed to check APY freshness");
+      }
+      return Boolean(scValToNative(returnValue));
     } catch (error: any) {
       throw wrapRebalanceFailure(
         error,
@@ -1126,6 +1250,21 @@ export class RebalancerClient extends EventEmitter {
         "FRESHNESS_CHECK_ERROR",
       );
     }
+  }
+
+  private async notifyCacheInvalidated(
+    operation: string,
+    result: TransactionResult,
+    metadata?: Record<string, unknown>,
+  ): Promise<void> {
+    await this.cacheInvalidation.notify(
+      createCacheInvalidationEvent("rebalancer", operation, {
+        contractId: this.rebalanceContractId,
+        transactionHash: result.hash,
+        ledger: (result as { ledger?: number }).ledger,
+        metadata,
+      }),
+    );
   }
 
   /**

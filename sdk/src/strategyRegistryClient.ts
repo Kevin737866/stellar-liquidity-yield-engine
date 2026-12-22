@@ -23,6 +23,17 @@ import {
 } from 'stellar-sdk';
 import { simulationReturnValue } from './utils/soroban';
 import { NetworkConfig, YieldStrategy, StrategyError } from './types';
+import {
+  isResolvedNetworkConfig,
+  resolveClientOptions,
+  type SdkClientOptions,
+} from './clientOptions';
+import { assertValidContractId } from './networkConfig';
+import {
+  getSupportedContractMethodVersions,
+  supportsContractMethodVersion,
+  type SupportedMethodVersions,
+} from './methodVersions';
 
 /** Valid address used by the built-in fallback strategies. */
 const DEFAULT_CREATOR = Address.fromString(
@@ -33,9 +44,26 @@ export class StrategyRegistryClient {
   private server: SorobanRpc.Server;
   private networkConfig: NetworkConfig;
 
-  constructor(networkConfig: NetworkConfig) {
+  constructor(networkConfigOrOptions: NetworkConfig | SdkClientOptions) {
+    const networkConfig = isResolvedNetworkConfig(networkConfigOrOptions)
+      ? (networkConfigOrOptions as NetworkConfig)
+      : resolveClientOptions(networkConfigOrOptions as SdkClientOptions).networkConfig;
+    const configuredRegistry = networkConfig.contracts?.strategyRegistry?.trim();
+    if (configuredRegistry) {
+      assertValidContractId(configuredRegistry, 'strategyRegistry contract ID');
+    }
     this.server = new SorobanRpc.Server(networkConfig.sorobanRpcUrl);
     this.networkConfig = networkConfig;
+  }
+
+  /** Contract method versions understood by this client build. */
+  getSupportedMethodVersions(): SupportedMethodVersions {
+    return getSupportedContractMethodVersions('strategyRegistry');
+  }
+
+  /** Whether this client supports a contract method at the requested version. */
+  supportsMethodVersion(method: string, version: number = 1): boolean {
+    return supportsContractMethodVersion('strategyRegistry', method, version);
   }
 
   // ---------------------------------------------------------------------------

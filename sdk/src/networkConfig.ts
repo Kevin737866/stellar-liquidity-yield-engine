@@ -1,4 +1,4 @@
-import { Networks } from 'stellar-sdk';
+import { Networks, StrKey } from 'stellar-sdk';
 import { NetworkConfig } from './types';
 
 export type SupportedNetwork = NetworkConfig['network'];
@@ -6,7 +6,8 @@ export type SupportedNetwork = NetworkConfig['network'];
 export type NetworkConfigErrorCode =
   | 'INVALID_NETWORK'
   | 'INVALID_ENDPOINT_URL'
-  | 'MISSING_CONTRACT_ID';
+  | 'MISSING_CONTRACT_ID'
+  | 'INVALID_CONTRACT_ID';
 
 export class NetworkConfigError extends Error {
   constructor(
@@ -53,7 +54,7 @@ export interface OptionalNetworkConfig {
   contracts?: Partial<NetworkConfig['contracts']>;
 }
 
-type EnvRecord = Readonly<Record<string, string | undefined>>;
+export type EnvRecord = Readonly<Record<string, string | undefined>>;
 
 const ENDPOINT_ENV_KEYS: Readonly<
   Record<SupportedNetwork, { horizon: string; sorobanRpc: string }>
@@ -75,6 +76,59 @@ function normalizeOptionalString(value: string | undefined): string | undefined 
   if (typeof value !== 'string') return undefined;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** True when `value` is a syntactically valid Stellar contract (C...) ID. */
+export function isValidContractId(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && StrKey.isValidContract(trimmed);
+}
+
+/**
+ * Validate a configured contract ID before it reaches a Stellar SDK client.
+ * Empty values remain "not configured" for callers that support optional
+ * contracts; any non-empty value must be a valid C-address.
+ */
+export function assertValidContractId(value: string | undefined | null, label = 'contract ID'): string {
+  const normalized = normalizeOptionalString(value ?? undefined);
+  if (!normalized) {
+    throw new NetworkConfigError(
+      `Missing ${label}: expected a Stellar contract ID (C...).`,
+      'MISSING_CONTRACT_ID',
+    );
+  }
+  if (!isValidContractId(normalized)) {
+    throw new NetworkConfigError(
+      `Invalid ${label} "${normalized}": expected a valid Stellar contract ID (C...).`,
+      'INVALID_CONTRACT_ID',
+    );
+  }
+  return normalized;
+}
+
+function optionalValidatedContractId(value: string | undefined, label: string): string {
+  const normalized = normalizeOptionalString(value);
+  return normalized ? assertValidContractId(normalized, label) : '';
+}
+
+/**
+ * Validate every configured contract ID in a network config while preserving
+ * empty strings for optional roles.
+ */
+export function assertValidNetworkConfigContracts(
+  config: Pick<NetworkConfig, 'contracts'>,
+): void {
+  optionalValidatedContractId(config.contracts.yieldEngine, 'yieldEngine contract ID');
+  optionalValidatedContractId(
+    config.contracts.rewardDistributor,
+    'rewardDistributor contract ID',
+  );
+  optionalValidatedContractId(config.contracts.rebalanceEngine, 'rebalanceEngine contract ID');
+  optionalValidatedContractId(
+    config.contracts.strategyRegistry,
+    'strategyRegistry contract ID',
+  );
 }
 
 function assertSupportedNetwork(network: unknown): asserts network is SupportedNetwork {
@@ -133,6 +187,12 @@ export function requiredEnvContract(name: string, env?: EnvRecord): string {
     throw new NetworkConfigError(
       `Missing required environment variable ${name}: set it to a real deployed contract ID before using this network config.`,
       'MISSING_CONTRACT_ID',
+    );
+  }
+  if (!isValidContractId(value)) {
+    throw new NetworkConfigError(
+      `Invalid contract ID in ${name} ("${value}"): expected a valid Stellar contract ID (C...).`,
+      'INVALID_CONTRACT_ID',
     );
   }
   return value;
@@ -207,16 +267,26 @@ export function resolveNetworkConfig(
   const sorobanRpcUrl = assertValidEndpointUrl('sorobanRpcUrl', rawSorobanRpc);
 
   const contracts = config?.contracts;
+  const validatedContracts = {
+    yieldEngine: optionalValidatedContractId(contracts?.yieldEngine, 'yieldEngine contract ID'),
+    rewardDistributor: optionalValidatedContractId(
+      contracts?.rewardDistributor,
+      'rewardDistributor contract ID',
+    ),
+    rebalanceEngine: optionalValidatedContractId(
+      contracts?.rebalanceEngine,
+      'rebalanceEngine contract ID',
+    ),
+    strategyRegistry: optionalValidatedContractId(
+      contracts?.strategyRegistry,
+      'strategyRegistry contract ID',
+    ),
+  };
   return {
     network: resolvedNetwork,
     horizonUrl,
     sorobanRpcUrl,
-    contracts: {
-      yieldEngine: normalizeOptionalString(contracts?.yieldEngine) ?? '',
-      rewardDistributor: normalizeOptionalString(contracts?.rewardDistributor) ?? '',
-      rebalanceEngine: normalizeOptionalString(contracts?.rebalanceEngine) ?? '',
-      strategyRegistry: normalizeOptionalString(contracts?.strategyRegistry) ?? '',
-    },
+    contracts: validatedContracts,
   };
 }
 
