@@ -31,6 +31,7 @@
     "src/components/ui/**/*.tsx",
     "src/features/**/*.ts",
     "src/features/**/*.tsx",
+    "src/lib/chartSummary.ts",
     "src/lib/depositReview.ts",
     "src/lib/sampleTransactions.ts",
     "src/lib/transactionConfirmation.ts",

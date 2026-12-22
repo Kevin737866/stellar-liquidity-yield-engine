@@ -376,3 +376,50 @@ End-to-end tests should verify:
 - Yield Vault: `src/yield_vault.rs` (lines 159, 198, 231-232, 303-308)
 - Swap Router: `src/swap_router.rs` (lines 9-10, 16, 212-217, 228-229, 313-316, 469-473, 909-913)
 - Reward Distributor: `src/reward_distributor.rs` (lines 15-16, 10, 152, 1081-1091)
+
+## Per-Pair Default Slippage (Issue #248)
+
+**Decision:** the swap router supports an optional default slippage per token
+pair, layered on top of the single global default. Admins can give a deep,
+stable pair a tighter default (or a volatile pair the maximum) without changing
+the protocol-wide value.
+
+**Precedence** when a quote picks its tolerance:
+
+1. A `max_slippage_bps` passed explicitly to `get_quote()`.
+2. The pair override set with `set_pair_slippage()`.
+3. The global default set with `update_default_slippage()`.
+
+`get_direct_quote()` takes no tolerance argument, so it uses (2) and then (3).
+
+**Entry points** (all in `src/swap_router.rs`):
+
+| Function | Access | Behaviour |
+| --- | --- | --- |
+| `set_pair_slippage(admin, token_a, token_b, slippage_bps)` | Admin | Stores the override; emits `pair_slippage_set`. |
+| `remove_pair_slippage(admin, token_a, token_b)` | Admin | Drops the override so the pair falls back to the global default; emits `pair_slippage_removed`. A missing override is a no-op. |
+| `get_pair_slippage(token_a, token_b)` | Public | The override, or `None`. |
+| `get_effective_slippage(token_a, token_b)` | Public | The tolerance a quote uses when the caller does not pass one. |
+
+**Rules:**
+
+- Overrides are order-insensitive: `(A, B)` and `(B, A)` share one entry, so a
+  pair cannot have different tolerances depending on swap direction.
+- Overrides are bounded by the same `MAX_SLIPPAGE_BPS` ceiling (100 bps) as the
+  global default. Zero is allowed and means the quote's minimum equals its
+  expected output.
+- A pair whose tokens are identical is rejected with `InvalidToken`.
+- An override stays in force when the global default changes; after removal the
+  pair follows the global default in effect at that time.
+- Execution-time enforcement is unchanged: `swap()` still checks the caller's
+  `min_output`. The pair setting only affects how quotes derive that bound.
+
+**Why not global-only:** a single default forces one tolerance onto pairs with
+very different liquidity and volatility, which is either too loose for stable
+pairs (more value exposed to sandwiching) or too tight for volatile ones (more
+failed swaps). Keeping the global default as the fallback means nothing changes
+for pairs nobody has configured.
+
+**Storage compatibility:** overrides live under new instance-storage keys
+(`pair_slip`, ordered token A, ordered token B). Existing deployments need no
+migration; with no overrides set, every quote behaves exactly as before.

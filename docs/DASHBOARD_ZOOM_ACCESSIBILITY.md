@@ -15,6 +15,7 @@ This document describes how the Stellar Liquidity Yield Engine dashboard (`ui/`)
 - **Responsive Charts**: `ImpermanentLossChart.tsx` and `RewardDashboard.tsx` wrap Recharts visualizations in `<ResponsiveContainer width="100%" ...>` so charts scale smoothly at 200% zoom.
 - **Scrollable Tables**: `FeeShareClaim.tsx` wraps its 6-column weekly fee-distribution table in `overflow-x-auto` rather than `overflow-hidden`, ensuring the `Status` and `Action` (Claim) columns remain reachable at 200% zoom.
 - **Scrollable Modals**: `StakingModal.tsx` constrains modal height with `max-h-[90vh] overflow-y-auto` so form controls and submit buttons remain reachable when zoomed to 200%.
+- **Chart Summaries**: charts also give a visible text summary and a data table, so they do not rely on color. See [CHART_SUMMARIES.md](CHART_SUMMARIES.md).
 - **No Zoom Lockouts**: No viewport directives disable pinch or browser zoom (`user-scalable=no` / `maximum-scale=1`).
 
 ## Automated Verification

@@ -630,3 +630,27 @@ A keeper that keeps failing (for example during an RPC outage) backs off instead
 See `sdk/src/keeperBackoff.ts` (`KeeperBackoff`, `BackoffPolicy`).
 
 See `sdk/src/keeperBackoff.ts` (`KeeperBackoff`, `BackoffPolicy`).
+
+## Duplicate Harvest Calls (Issue #269)
+
+Keepers retry submissions they could not confirm, and several keepers may race
+for the same harvest slot. The yield vault's `harvest` is idempotent within a
+ledger, so these retries are harmless:
+
+- The first `harvest` in a ledger compounds rewards, charges the harvest fee,
+  updates the APY snapshot and records the ledger (sequence number and close
+  time) under the `harvest_ledger` instance-storage key.
+- Any further `harvest` in the same ledger succeeds without changing vault
+  accounting, fees, the APY snapshot or any user position. It emits
+  `harvest_skipped` with `(caller, ledger_sequence, ledger_timestamp)` so
+  monitoring can still count retries.
+- A harvest in a later ledger compounds normally, subject to the vault's
+  optional harvest interval (`set_harvest_interval`).
+- The pause check still runs first, so a paused vault rejects duplicates too.
+
+Keepers can call `harvested_this_ledger()` to see whether the work is already
+done, and `can_harvest()` now returns `false` in that case as well as when the
+harvest interval has not elapsed.
+
+Existing vaults need no migration: the `harvest_ledger` key is written on the
+first harvest after the upgrade.
