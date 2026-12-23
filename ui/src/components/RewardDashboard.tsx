@@ -168,6 +168,14 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
         return pendingRewards.reduce((sum, reward) => sum + reward.usdValue, 0);
     }, [pendingRewards]);
 
+    // An empty list means "no rewards" only after a successful load.
+    const rewardsUnknown = pendingRewards.length === 0 && (Boolean(rewardsError) || rewardsLoading);
+    const noRewardsText = rewardsError
+        ? 'Rewards unavailable'
+        : rewardsLoading
+            ? 'Loading rewards...'
+            : 'No pending rewards';
+
     // Prepare pie chart data
     const pieChartData = useMemo(() => {
         return pendingRewards
@@ -464,12 +472,12 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                     </div>
                     <div className="summary-item">
                         <span className="summary-label">Pending rewards (USD)</span>
-                        <strong>{formatUsd(totalPendingRewards)}</strong>
+                        <strong>{rewardsUnknown ? noRewardsText : formatUsd(totalUsdValue)}</strong>
                     </div>
                 </div>
                 <h4>Pending rewards by token</h4>
                 {pendingRewards.length === 0 ? (
-                    <p className="no-rewards" role="status">No pending rewards for this vault.</p>
+                    <p className="no-rewards">{noRewardsText}</p>
                 ) : (
                     <div className="rewards-table-container">
                         <table className="rewards-table">
@@ -572,7 +580,7 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                             ) : (
                                 <div className="no-rewards">
                                     <FaCoins aria-hidden="true" />
-                                    <p>{rewardsLoading ? 'Loading rewards...' : 'No pending rewards'}</p>
+                                    <p>{noRewardsText}</p>
                                 </div>
                             )}
                         </div>
@@ -586,10 +594,12 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                         </div>
                         <div className="summary-content">
                             <div className="total-usd">
-                                {formatUsd(totalUsdValue)}
+                                {rewardsUnknown ? '—' : formatUsd(totalUsdValue)}
                             </div>
                             <div className="reward-count">
-                                {pendingRewards.length} active stream{pendingRewards.length !== 1 ? 's' : ''}
+                                {rewardsUnknown
+                                    ? noRewardsText
+                                    : `${pendingRewards.length} active stream${pendingRewards.length !== 1 ? 's' : ''}`}
                             </div>
                         </div>
                     </div>
@@ -605,7 +615,7 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                                 <button
                                     className="btn btn-small"
                                     onClick={handleSelectAll}
-                                    disabled={pendingRewards.length === 0}
+                                    disabled={pendingRewards.length === 0 || Boolean(rewardsError)}
                                 >
                                     {selectedStreams.size === pendingRewards.length ? 'Deselect All' : 'Select All'}
                                 </button>
@@ -709,8 +719,8 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                         </div>
                         )}
 
-                        {/* Claim Actions */}
-                        {selectedStreams.size > 0 && (
+                        {/* Claim Actions: hidden with the list, so nothing is claimed unseen */}
+                        {selectedStreams.size > 0 && !rewardsError && (
                             <div className="claim-actions">
                                 <div className="selected-summary">
                                     {selectedStreams.size} stream{selectedStreams.size !== 1 ? 's' : ''} selected

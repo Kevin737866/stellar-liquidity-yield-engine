@@ -31,7 +31,7 @@ describe('getVaultActionDisabledReason', () => {
   it('explains common vault action blockers', () => {
     expect(getVaultActionDisabledReason('deposit', { ...available, paused: true })).toMatch(/paused/i);
     expect(getVaultActionDisabledReason('harvest', { ...available, walletAvailable: false })).toMatch(/connect/i);
-    expect(getVaultActionDisabledReason('withdraw', { ...available, transactionInFlight: true })).toMatch(/processing/i);
+    expect(getVaultActionDisabledReason('withdraw', { ...available, transactionInFlight: true })).toMatch(/being processed/i);
     expect(getVaultActionDisabledReason('deposit', { ...available, depositAmountA: '0' })).toMatch(/greater than zero/i);
     expect(getVaultActionDisabledReason('withdraw', { ...available, withdrawShares: '11' })).toMatch(/exceeds/i);
     expect(getVaultActionDisabledReason('withdraw', { ...available, userShares: 0n })).toMatch(/no shares/i);

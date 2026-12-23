@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -83,7 +83,27 @@ export const YieldVaultSkeleton: React.FC = () => {
   );
 };
 
-export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
+/** Shows an empty state until a vault is chosen. The vault hooks need a valid address, so they only run after that. */
+export const YieldVaultCard: React.FC<YieldVaultCardProps> = (props) => {
+  if (props.vaultAddress?.trim()) return <SelectedVaultCard {...props} />;
+
+  return (
+    <Card className="w-full max-w-2xl mx-auto">
+      <CardHeader>
+        <CardTitle className="text-xl font-bold text-gray-800">Yield Vault</CardTitle>
+      </CardHeader>
+      <CardContent className="p-6">
+        <EmptyState
+          icon={<Wallet className="h-8 w-8" />}
+          title="No vault selected"
+          description="Choose a vault to see its metrics and your position."
+        />
+      </CardContent>
+    </Card>
+  );
+};
+
+const SelectedVaultCard: React.FC<YieldVaultCardProps> = ({
   vaultAddress,
   userAddress,
   network = 'testnet',
@@ -261,23 +281,6 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
     if (lastTxAction === 'harvest') void handleHarvest();
   };
 
-  if (!vaultAddress?.trim()) {
-    return (
-      <Card className="w-full max-w-2xl mx-auto">
-        <CardHeader>
-          <CardTitle className="text-xl font-bold text-gray-800">Yield Vault</CardTitle>
-        </CardHeader>
-        <CardContent className="p-6">
-          <EmptyState
-            icon={<Wallet className="h-8 w-8" />}
-            title="No vault selected"
-            description="Choose a vault to see its metrics and your position."
-          />
-        </CardContent>
-      </Card>
-    );
-  }
-
   if (loading && !vaultInfo && !vaultMetrics) {
     return <YieldVaultSkeleton />;
   }
@@ -312,6 +315,12 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
 
   const isTxInFlight = txStatus === 'submitting' || txStatus === 'pending';
   const hasKeypair = Boolean(keypair);
+  // Estimate from the live vault data, so the 30 s auto-refresh is reflected.
+  const liveEstimate =
+    review && vaultMetrics
+      ? estimateShares(review.amountA, review.amountB, vaultMetrics)
+      : null;
+  const confirmDisabledReason = getConfirmBlockReason();
   const actionAvailability = {
     paused: isPaused,
     walletAvailable: walletConnected || hasKeypair,

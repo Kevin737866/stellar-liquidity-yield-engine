@@ -49,7 +49,15 @@ jest.mock('../src/hooks/useTxStatus', () => {
     },
   };
 });
-jest.mock('../src/hooks/useYieldVault', () => ({ useYieldVault: jest.fn() }));
+jest.mock('../src/hooks/useYieldVault', () => ({
+  useYieldVault: jest.fn(),
+  useVaultPerformance: () => ({
+    performanceData: { apyHistory: [], tvlHistory: [], timestamps: [] },
+    loading: false,
+    error: null,
+    trackPerformance: jest.fn(),
+  }),
+}));
 
 const mockedHook = useYieldVault as jest.Mock;
 const deposit = jest.fn();
@@ -242,8 +250,9 @@ describe('deposit review step', () => {
     mockedHook.mockReturnValue(hookValue({ isPaused: true }));
     rerender(<YieldVaultCard vaultAddress="CVAULT" userAddress="GUSER" network="testnet" />);
 
-    expect(screen.getByRole('button', { name: 'Confirm deposit' })).toBeDisabled();
-    expect(screen.getByText(/vault is paused/i)).toBeInTheDocument();
+    const confirm = screen.getByRole('button', { name: 'Confirm deposit' });
+    expect(confirm).toBeDisabled();
+    expect(confirm).toHaveAccessibleDescription(/vault is paused/i);
     expect(deposit).not.toHaveBeenCalled();
   });
 
