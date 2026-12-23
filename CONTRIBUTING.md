@@ -98,6 +98,29 @@ For SDK releases, follow
 [docs/SDK_RELEASE_AND_SEMVER.md](docs/SDK_RELEASE_AND_SEMVER.md). Do not publish
 or create a release tag from a feature branch.
 
+## Contract Change Checklist
+
+Changes to `src/` contracts or contract-facing SDK and deployment code require the
+[contract change checklist](docs/CONTRACT_CHANGE_CHECKLIST.md). Use it when
+changing entrypoints, storage, authorization, upgrade behavior, events, fees,
+token transfers, or WASM build/deployment configuration.
+
+The pull request template includes the minimum contract-change sign-off:
+
+- [ ] Normal behavior and success paths are covered by tests.
+- [ ] Boundary values (zero, maximum, overflow, cooldown, and limit cases) are
+      covered explicitly.
+- [ ] Failure behavior (invalid inputs, unauthorized callers, pause state, and
+      migration/upgrade failures) is covered explicitly.
+- [ ] Storage compatibility and migration behavior are documented.
+- [ ] Authorization, pause, fee, and event changes are reflected in
+      `docs/SECURITY_CHECKLIST.md`.
+- [ ] Every affected contract is built as a separate WASM artifact.
+- [ ] User-facing behavior and deployment or migration steps are documented.
+
+If a contract change is not applicable to an item, explain why in the PR rather
+than leaving the checkbox unexplained.
+
 ## Code Standards
 
 ### Rust (Smart Contracts)
@@ -145,10 +168,11 @@ or create a release tag from a feature branch.
 
 1. **Title**: Keep it under 70 characters and use the conventional commit format (e.g. `feat: add governance voting UI`)
 2. **Description**: Fill out the PR template — summary of changes, what was tested, any known limitations
-3. **Linked Issues**: Reference the issue(s) your PR closes with `Closes #123`
-4. **CI Checks**: All CI checks must pass before merge
-5. **Review**: At least one approving review is required
-6. **Squash & Merge**: PRs are merged using squash commits to keep history clean
+3. **Release Notes**: If the PR changes contract source (`src/**/*.rs`, `Cargo.toml`) or SDK source (`sdk/src/**`, `package.json`), add a `## Release notes` section to the description. CI checks it. See [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md) for the fields
+4. **Linked Issues**: Reference the issue(s) your PR closes with `Closes #123`
+5. **CI Checks**: All CI checks must pass before merge
+6. **Review**: At least one approving review is required
+7. **Squash & Merge**: PRs are merged using squash commits to keep history clean
 
 ### PR Checklist
 - [ ] Code follows the project style guidelines
@@ -157,6 +181,8 @@ or create a release tag from a feature branch.
 - [ ] New and existing tests pass
 - [ ] Documentation updated where needed
 - [ ] No unrelated files included in the PR
+- [ ] `## Release notes` section filled in, if contract or SDK source changed ([docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md))
+- [ ] `npm run check:secrets` passes: no `.env` files, keys, or seeds committed (see [docs/SECRET_SCANNING.md](docs/SECRET_SCANNING.md))
 
 ## Issue Reporting
 

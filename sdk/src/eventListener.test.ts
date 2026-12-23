@@ -24,7 +24,13 @@ import {
   type RawContractEvent,
   type ListenerErrorEvent,
 } from './eventListener';
-import { MemoryCheckpointStore } from './persistence';
+import {
+  CHECKPOINT_VERSION,
+  CheckpointError,
+  MemoryCheckpointStore,
+  createCheckpoint,
+  type KeeperCheckpoint,
+} from './persistence';
 
 // ---------------------------------------------------------------------------
 // Helpers

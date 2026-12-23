@@ -1,4 +1,5 @@
 import { Address, Transaction } from "stellar-sdk";
+import type { RpcHealthCheckOptions } from './utils/transaction';
 
 // Vault Types
 export interface VaultInfo {
@@ -69,6 +70,12 @@ export interface RebalanceProposal {
   expectedApyImprovement: number; // Basis points
   estimatedGasCost: bigint;
   timestamp: number;
+  /**
+   * Human-readable explanation of why this target vault was selected.
+   * Issue #277: set by the analyser when it builds the proposal so callers
+   * can surface the rationale in a UI without re-deriving it.
+   */
+  selectionReason?: string;
   // Projected IL exposure of the strategy after the move, in basis points.
   postRebalanceIlBps: number;
 }
@@ -81,6 +88,11 @@ export interface RebalanceHistory {
   apyBefore: number;
   apyAfter: number;
   success: boolean;
+  /**
+   * When success is false, the reason the proposal was rejected.
+   * Issue #275: recorded so operators can audit why a rebalance was skipped.
+   */
+  rejectionReason?: string;
 }
 
 export interface PoolApyRecord {
@@ -250,6 +262,11 @@ export interface ArbitrageOpportunity {
   netProfit: bigint; // In native token units
   apyDelta: number; // Difference in basis points
   recommended: boolean;
+  /**
+   * Human-readable explanation of why this vault was selected as the target.
+   * Issue #277.
+   */
+  selectionReason?: string;
 }
 
 export interface RebalanceResult {
@@ -258,24 +275,102 @@ export interface RebalanceResult {
   opportunity?: ArbitrageOpportunity;
   profit?: bigint;
   message: string;
+  /**
+   * When success is false, the reason the proposal was rejected or skipped.
+   * Issue #275: persisted alongside the execution record for auditability.
+   */
+  rejectionReason?: string;
 }
 
 // Transaction Types
 export interface TransactionOptions {
   gasLimit?: number;
   gasPrice?: number;
+  /** Transaction validity window in seconds (passed to `TransactionBuilder.setTimeout`). */
   timeout?: number;
   skipConfirmation?: boolean;
+  /**
+   * Opt in to checking the Soroban RPC endpoint before submitting. If the
+   * endpoint is unhealthy or does not respond before the timeout, submission
+   * is aborted. Omitting this option preserves the existing behavior.
+   */
+  rpcHealthCheck?: RpcHealthCheckOptions;
+  /** Cancels waiting for confirmation (#398). Does not cancel a transaction already submitted. */
+  signal?: AbortSignal;
+  /** Maximum time in milliseconds to poll RPC for transaction confirmation. */
+  confirmationTimeoutMs?: number;
+  /** Delay in milliseconds between `getTransaction` confirmation polls. */
+  confirmationPollIntervalMs?: number;
 }
 
 // Vault Client Options
 export interface VaultClientOptions {
+  /**
+   * Cancels this client's RPC calls (#398). Once aborted, new RPC calls and confirmation waits
+   * throw an AbortError. Calls already in flight are not cancelled.
+   */
+  signal?: AbortSignal;
   /**
    * Public key of the account used as the source for read-only
    * `simulateTransaction` queries (e.g. the caller's own address).
    * Defaults to a freshly generated test account.
    */
   simulationSource?: string;
+  /** Default confirmation polling timeout in milliseconds for write calls (default: 30,000 ms). */
+  confirmationTimeoutMs?: number;
+  /** Default delay in milliseconds between confirmation polls (default: 1,000 ms). */
+  confirmationPollIntervalMs?: number;
+  /** Called once per Soroban RPC call with its timing and outcome (#415). */
+  telemetry?: import('./rpcTelemetry').RpcTelemetryHook;
+}
+
+/** Client-wide defaults for RebalancerClient write operations. */
+export interface RebalancerClientOptions {
+  /** Default confirmation polling timeout in milliseconds (default: 30,000 ms). */
+  confirmationTimeoutMs?: number;
+  /** Default delay in milliseconds between confirmation polls (default: 1,000 ms). */
+  confirmationPollIntervalMs?: number;
+  /** Opt in to checking the RPC endpoint before every submission. */
+  rpcHealthCheck?: RpcHealthCheckOptions;
+}
+
+/** Canonical transaction lifecycle states surfaced by SDK write methods. */
+export type TransactionStatus =
+  | 'SUCCESS'
+  | 'FAILED'
+  | 'NOT_FOUND'
+  | 'PENDING'
+  | 'DUPLICATE'
+  | 'TRY_AGAIN_LATER'
+  | 'ERROR'
+  | 'TIMEOUT';
+
+/**
+ * Metadata extracted from Soroban send/get-transaction RPC responses.
+ *
+ * Every field is optional because not every RPC response includes every value
+ * (for example send responses do not carry an inclusion ledger). XDR fields
+ * are base64 strings so they remain JSON-safe for logs and telemetry.
+ */
+export interface TransactionMetadata {
+  status?: string;
+  ledger?: number;
+  createdAt?: number;
+  applicationOrder?: number;
+  feeBump?: boolean;
+  fee?: string;
+  feeCharged?: string;
+  baseFee?: string;
+  maxFee?: string;
+  envelopeXdr?: string;
+  resultXdr?: string;
+  resultMetaXdr?: string;
+  errorResultXdr?: string;
+  returnValueXdr?: string;
+  latestLedger?: number;
+  latestLedgerCloseTime?: number;
+  diagnostics?: unknown[];
+  [key: string]: unknown;
 }
 
 export interface TransactionResult {
@@ -284,6 +379,40 @@ export interface TransactionResult {
   gasUsed: number;
   error?: string;
   events?: any[];
+  /** Ledger that included the transaction, when confirmation was awaited. */
+  ledger?: number;
+  /** Final or submission status reported by the RPC. */
+  status?: TransactionStatus | string;
+  /** Total fee charged in stroops, when available. */
+  fee?: string;
+  feeCharged?: string;
+  /** Base fee declared by the network, when available. */
+  baseFee?: string;
+  /** Maximum fee declared by the transaction envelope, when available. */
+  maxFee?: string;
+  /** True when the submitted transaction is a fee-bump envelope. */
+  feeBump?: boolean;
+  /** Source account paying the fee for a fee-bump transaction. */
+  feeSource?: string;
+  /** Fee paid by the inner transaction in a fee-bump envelope. */
+  innerFee?: string;
+  envelopeXdr?: string;
+  resultXdr?: string;
+  resultMetaXdr?: string;
+  /** Raw contract return value and its base64 XDR representation. */
+  returnValue?: unknown;
+  returnValueXdr?: string;
+  /** Explicit timeout metadata for bounded confirmation polling. */
+  timedOut?: boolean;
+  timeoutMs?: number;
+  /** Ledger close time and application order reported by RPC, when available. */
+  createdAt?: number;
+  applicationOrder?: number;
+  latestLedger?: number;
+  /** Machine-readable failure code (e.g. CONFIRMATION_TIMEOUT). */
+  code?: string;
+  /** Normalized transaction metadata for logging and telemetry. */
+  metadata?: TransactionMetadata;
 }
 
 // Configuration Types
@@ -319,6 +448,15 @@ export interface NetworkConfig {
 export interface TransactionSigner {
   /** Resolve the signer's account address. */
   getPublicKey(): Promise<string>;
+  /**
+   * Optional: report the network passphrase the wallet is configured for.
+   *
+   * When present, `VaultClient`/`RebalancerClient` and `guardWalletSigner`
+   * compare it with the passphrase they are about to sign for and refuse to
+   * request a signature on a mismatch. Wallets that cannot report their
+   * network simply omit this method.
+   */
+  getNetworkPassphrase?(): Promise<string | null | undefined>;
   /** Sign `transaction` for `networkPassphrase` and return the signed tx. */
   signTransaction(
     transaction: Transaction,
@@ -341,33 +479,73 @@ export interface VaultConfig {
 }
 
 // Error Types
+export interface DomainErrorDetails {
+  cause?: unknown;
+  contract?: string;
+  contractErrorCode?: number;
+  contractErrorName?: string;
+}
+
 export class VaultError extends Error {
+  readonly cause?: unknown;
+  readonly contract?: string;
+  readonly contractErrorCode?: number;
+  readonly contractErrorName?: string;
+
   constructor(
     message: string,
     public code?: string,
+    details: DomainErrorDetails = {},
   ) {
     super(message);
     this.name = "VaultError";
+    this.cause = details.cause;
+    this.contract = details.contract;
+    this.contractErrorCode = details.contractErrorCode;
+    this.contractErrorName = details.contractErrorName;
+    Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 
 export class RebalanceError extends Error {
+  readonly cause?: unknown;
+  readonly contract?: string;
+  readonly contractErrorCode?: number;
+  readonly contractErrorName?: string;
+
   constructor(
     message: string,
     public code?: string,
+    details: DomainErrorDetails = {},
   ) {
     super(message);
     this.name = "RebalanceError";
+    this.cause = details.cause;
+    this.contract = details.contract;
+    this.contractErrorCode = details.contractErrorCode;
+    this.contractErrorName = details.contractErrorName;
+    Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 
 export class RewardError extends Error {
+  readonly cause?: unknown;
+  readonly contract?: string;
+  readonly contractErrorCode?: number;
+  readonly contractErrorName?: string;
+
   constructor(
     message: string,
     public code?: string,
+    details: DomainErrorDetails = {},
   ) {
     super(message);
     this.name = "RewardError";
+    this.cause = details.cause;
+    this.contract = details.contract;
+    this.contractErrorCode = details.contractErrorCode;
+    this.contractErrorName = details.contractErrorName;
+    Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 

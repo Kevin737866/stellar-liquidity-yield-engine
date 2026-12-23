@@ -185,6 +185,41 @@ export function getNetworkPassphrase(network: UiNetwork = getNetwork()): string 
 }
 
 /**
+ * Public transaction explorer bases used when the matching environment
+ * variable is unset. Override them in `ui/.env.local` for a custom explorer.
+ */
+const EXPLORER_TX_BASE_DEFAULTS: Record<UiNetwork, string> = {
+  testnet: 'https://stellar.expert/explorer/testnet',
+  mainnet: 'https://stellar.expert/explorer/public',
+};
+
+function readExplorerTxBaseUrl(network: UiNetwork): string {
+  const custom = readEnv(
+    network === 'mainnet' ? 'NEXT_PUBLIC_MAINNET_EXPLORER_URL' : 'NEXT_PUBLIC_TESTNET_EXPLORER_URL',
+  );
+  return (custom ?? EXPLORER_TX_BASE_DEFAULTS[network]).replace(/\/+$/, '');
+}
+
+const STELLAR_TX_HASH_PATTERN = /^[0-9a-fA-F]{64}$/;
+
+/** Validate a Stellar transaction hash (64 hex characters, no 0x prefix). */
+export function isValidTransactionHash(txHash: string | null | undefined): txHash is string {
+  return typeof txHash === 'string' && STELLAR_TX_HASH_PATTERN.test(txHash.trim());
+}
+
+/**
+ * Public explorer URL for a transaction hash, or null when the hash is missing
+ * or malformed. Returning null keeps callers from rendering a broken link.
+ */
+export function getExplorerTxUrl(
+  txHash: string | null | undefined,
+  network: UiNetwork = getNetwork(),
+): string | null {
+  if (!isValidTransactionHash(txHash)) return null;
+  return `${readExplorerTxBaseUrl(network)}/tx/${encodeURIComponent(txHash.trim())}`;
+}
+
+/**
  * Shape accepted by the SDK clients (`VaultClient`, `RebalancerClient`,
  * `StrategyRegistryClient`).
  *

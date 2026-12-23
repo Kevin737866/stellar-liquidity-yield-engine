@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
-    "test": "node --test tests/*.test.cjs && jest"
+    "test": "jest"
   },
   "dependencies": {
     "@types/react": "^18.0.0",

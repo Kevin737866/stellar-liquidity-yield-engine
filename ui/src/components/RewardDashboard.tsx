@@ -1,3 +1,5 @@
+'use client';
+
 import React, { useState, useEffect, useMemo, useCallback, useId } from 'react';
 import {
     PieChart,
@@ -26,6 +28,8 @@ import {
 } from 'react-icons/fa';
 import { EmptyState } from './EmptyState';
 import { isTimestampInDateRange } from '../lib/dateRange';
+import { buildTokenShareView } from '../lib/chartSummary';
+import { ChartSummary } from './ui/chart-summary';
 
 // Types
 interface RewardStream {
@@ -124,6 +128,8 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
     horizonServer,
     networkPassphrase,
     onGetQuote,
+    vaultFeeRateBps,
+    vaultFeesEarnedUsd,
 }) => {
     // State
     const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -137,6 +143,7 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
     const [historyStartDate, setHistoryStartDate] = useState('');
     const [historyEndDate, setHistoryEndDate] = useState('');
     const historyId = useId();
+    const pieSummaryId = useId();
     const [error, setError] = useState<string | null>(null);
     const [success, setSuccess] = useState<string | null>(null);
     const [swapQuote, setSwapQuote] = useState<SwapQuote | null>(null);
@@ -173,6 +180,17 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                 fill: TOKEN_COLORS[reward.tokenSymbol] || TOKEN_COLORS.default
             }));
     }, [pendingRewards]);
+
+    // Text summary and percent per token, from the same values the pie draws
+    const pieView = useMemo(
+        () => buildTokenShareView('Reward distribution', pieChartData),
+        [pieChartData]
+    );
+    // `sharePercent` is per entry; recharts reserves the name `percent`
+    const pieData = useMemo(
+        () => pieChartData.map((entry, index) => ({ ...entry, sharePercent: pieView.percents[index] })),
+        [pieChartData, pieView]
+    );
 
     // Handle stream selection
     const handleStreamToggle = useCallback((index: number) => {
@@ -426,6 +444,50 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                 </div>
             )}
 
+            <section className="card vault-fee-reward-report" aria-labelledby="vault-fee-reward-heading">
+                <div className="card-header">
+                    <h3 id="vault-fee-reward-heading">Vault fee &amp; reward breakdown</h3>
+                    <span className="text-muted">Vault: {vault}</span>
+                </div>
+                <div className="summary-grid">
+                    <div className="summary-item">
+                        <span className="summary-label">Vault fee rate</span>
+                        <strong>{typeof vaultFeeRateBps === 'number' && Number.isFinite(vaultFeeRateBps)
+                            ? (vaultFeeRateBps / 100).toFixed(2) + '%'
+                            : 'Unavailable'}</strong>
+                    </div>
+                    <div className="summary-item">
+                        <span className="summary-label">Fees earned (USD)</span>
+                        <strong>{typeof vaultFeesEarnedUsd === 'number' && Number.isFinite(vaultFeesEarnedUsd)
+                            ? formatUsd(vaultFeesEarnedUsd)
+                            : 'Not reported'}</strong>
+                    </div>
+                    <div className="summary-item">
+                        <span className="summary-label">Pending rewards (USD)</span>
+                        <strong>{formatUsd(totalPendingRewards)}</strong>
+                    </div>
+                </div>
+                <h4>Pending rewards by token</h4>
+                {pendingRewards.length === 0 ? (
+                    <p className="no-rewards" role="status">No pending rewards for this vault.</p>
+                ) : (
+                    <div className="rewards-table-container">
+                        <table className="rewards-table">
+                            <thead><tr><th scope="col">Token</th><th scope="col">Amount</th><th scope="col">USD value</th></tr></thead>
+                            <tbody>
+                                {pendingRewards.map((reward) => (
+                                    <tr key={reward.token}>
+                                        <td>{reward.tokenSymbol}</td>
+                                        <td>{formatAmount(reward.amountNormalized)}</td>
+                                        <td>{formatUsd(reward.usdValue)}</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                )}
+            </section>
+
             <div className="dashboard-content">
                 {/* Left Column - Pie Chart and Summary */}
                 <div className="dashboard-left">
@@ -437,18 +499,27 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                         </div>
                         <div className="chart-container">
                             {pieChartData.length > 0 ? (
+                                <>
+                                <div
+                                    role="img"
+                                    aria-label="Donut chart of pending rewards by token."
+                                    aria-describedby={pieSummaryId}
+                                >
                                 <ResponsiveContainer width="100%" height={250}>
                                     <PieChart>
                                         <Pie
-                                            data={pieChartData}
+                                            data={pieData}
                                             cx="50%"
                                             cy="50%"
                                             innerRadius={CHART_CONFIG.innerRadius}
                                             outerRadius={CHART_CONFIG.outerRadius}
                                             paddingAngle={CHART_CONFIG.paddingAngle}
                                             dataKey="value"
+                                            label={({ payload }: { payload: { name: string; sharePercent: number } }) =>
+                                                `${payload.name} ${payload.sharePercent}%`
+                                            }
                                         >
-                                            {pieChartData.map((entry, index) => (
+                                            {pieData.map((entry, index) => (
                                                 <Cell
                                                     key={`cell-${index}`}
                                                     fill={entry.fill}
@@ -473,12 +544,31 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                                             height={36}
                                             formatter={(value, entry: any) => (
                                                 <span style={{ color: '#fff' }}>
-                                                    {value} ({formatUsd(entry.payload.usdValue)})
+                                                    {value} {entry.payload.sharePercent}% ({formatUsd(entry.payload.usdValue)})
                                                 </span>
                                             )}
                                         />
                                     </PieChart>
                                 </ResponsiveContainer>
+                                </div>
+                                <ChartSummary
+                                    id={pieSummaryId}
+                                    summary={pieView.summary}
+                                    style={{ color: 'inherit' }}
+                                    table={{
+                                        caption: 'Pending rewards by token',
+                                        headers: ['Token', 'Share', 'Amount', 'Value'],
+                                        rows: pieView.rows.map(row => ({
+                                            header: row.name,
+                                            cells: [
+                                                `${row.percent}%`,
+                                                `${formatAmount(row.value)} ${row.name}`,
+                                                formatUsd(row.usdValue)
+                                            ]
+                                        }))
+                                    }}
+                                />
+                                </>
                             ) : (
                                 <div className="no-rewards">
                                     <FaCoins aria-hidden="true" />
@@ -1609,6 +1699,10 @@ export interface RewardDashboardProps {
      * estimates instead of displaying fabricated 1:1 conversions.
      */
     onGetQuote?: (input: SwapQuoteInput[], targetToken: string) => Promise<SwapQuote>;
+    /** Vault fee rate in basis points, supplied from on-chain vault info. */
+    vaultFeeRateBps?: number;
+    /** Realized fee revenue in USD; omitted when the data source cannot report it. */
+    vaultFeesEarnedUsd?: number;
 }
 
 export default RewardDashboard;

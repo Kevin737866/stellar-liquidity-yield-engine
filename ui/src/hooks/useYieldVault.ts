@@ -80,7 +80,7 @@ export const useYieldVault = ({
   const activeSigner = useMemo(() => {
     if (signer) return signer;
     if (keypair) return keypair;
-    if (walletAddress) return createFreighterSigner(network);
+    if (walletAddress) return createFreighterSigner(network, { expectedPublicKey: walletAddress });
     return null;
   }, [signer, keypair, walletAddress, network]);
 
@@ -537,7 +537,9 @@ export const useVaultPerformance = (vaultAddress: string, network?: UiNetwork) =
       }
 
       if (errors.length > 0) {
+        // Never turn a failed RPC read into a plausible-looking zero snapshot.
         setError(errors.join('. '));
+        return;
       }
 
       const timestamp = Date.now();

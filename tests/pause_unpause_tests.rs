@@ -11,9 +11,7 @@
 //!   reset, and intentionally exempt safety/governance entrypoints.
 
 use soroban_sdk::{
-    testutils::Address as _,
-    token::StellarAssetClient,
-    Address, Env, Symbol, Vec as SorobanVec,
+    testutils::Address as _, token::StellarAssetClient, Address, Env, Symbol, Vec as SorobanVec,
 };
 use stellar_liquidity_yield_engine::{
     ArbitrageOpportunity, FeeStructure, MultiRewardDistributor, MultiRewardDistributorClient,
@@ -395,12 +393,8 @@ mod pause_unpause_tests {
             .is_err());
         assert!(client.try_execute_rebalance(&caller, &proposal).is_err());
         assert!(client.try_update_pool_apy(&admin, &pool_a, &1500).is_err());
-        assert!(client
-            .try_record_feed_validation_failure(&pool_a)
-            .is_err());
-        assert!(client
-            .try_record_feed_validation_success(&pool_a)
-            .is_err());
+        assert!(client.try_record_feed_validation_failure(&pool_a).is_err());
+        assert!(client.try_record_feed_validation_success(&pool_a).is_err());
         assert!(client
             .try_scan_opportunities(&pool_a, &1000, &allocations)
             .is_err());

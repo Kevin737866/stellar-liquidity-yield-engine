@@ -21,6 +21,10 @@ import {
   type SupportedNetwork,
 } from './networkConfig';
 export * from './keeperBackoff';
+export * from './compatibility';
+export * from './rpcTelemetry';
+export * from './logRedaction';
+export * from './errors';
 export * from './types';
 export { VaultClient } from './vaultClient';
 export { RebalancerClient } from './rebalancer';
@@ -51,6 +55,7 @@ export {
   ArbitrageOptimizer,
   HorizonVolatilitySource,
   realizedVolatilityBp,
+  DEFAULT_POOL_CACHE_CAPACITY,
 } from './arbitrage';
 export type {
   VolatilitySource,
@@ -84,6 +89,7 @@ export {
   DEFAULT_CRITICAL_LEDGERS,
   LEDGER_CLOSE_TIME_SECONDS,
 } from './rpcSync';
+export type { RpcLagReport, RpcLagOptions, RpcLagThresholds, LagSeverity, LedgerHeadSource, RpcLagMonitorOptions } from './rpcSync';
 export type { RpcLagReport, RpcLagOptions, RpcLagThresholds, LagSeverity, LedgerHeadSource } from './rpcSync';
 
 // Address-filtered contract event listener for off-chain keepers.
@@ -93,7 +99,12 @@ export type { RpcLagReport, RpcLagOptions, RpcLagThresholds, LagSeverity, Ledger
 export {
   ContractEventListener,
   DEFAULT_PAGE_SIZE,
+  EVENT_CURSOR_KEY,
+  DEFAULT_MAX_EVENT_PAYLOAD_BYTES,
+  MAX_REPLAY_LEDGERS,
   CursorExpiredError,
+  ReplayRangeError,
+  eventPayloadSizeBytes,
   isCursorExpiredError,
   classifyCursorExpiration,
   validateTopicPrefixes,
@@ -103,6 +114,11 @@ export {
 export type {
   PollResult,
   CursorExpirationReason,
+  ReplayErrorCode,
+  ReplayOptions,
+  ReplayResult,
+  EventSubscriptionHealth,
+  SubscriptionHealthStatus,
   ListenerConfig,
   EventSource,
   GetEventsFilter,
@@ -117,6 +133,7 @@ export type {
   EventHandlerMap,
   EventHandler,
   RawEventHandler,
+  CheckpointHandler,
   ListenerErrorEvent,
   ListenerState,
   ListenerStateTransitionReason,
@@ -174,7 +191,7 @@ export type {
   StoredEntry,
 } from './storageMigrationCompat';
 
-// TEMP-VERIFY-DISABLED (pre-existing syntax error unrelated to this change, restored after check): export { AutoRebalancer, runScheduledRebalancer } from './bots/autoRebalancer';
+export { AutoRebalancer, runScheduledRebalancer } from './bots/autoRebalancer';
 
 // Governance SDK exports
 export {
@@ -185,7 +202,8 @@ export {
   paginateProposals,
   summarizeGovernanceParticipation,
   type GovernanceProposal,
-  type GovernanceParticipationSummary,
+  type SubmitTransactionOptions,
+  type SubmittedTransaction,
   type ProposalPage,
   type CallData,
   type LockInfo,
@@ -223,52 +241,6 @@ export type {
   ProtocolConfigChangeRequest,
   ProtocolConfigField,
 } from './configMigration';
-
-// Required contract IDs are read from the environment rather than hardcoded,
-// since a hardcoded placeholder address is not a usable/deployed contract.
-// Set these to the real contract IDs from your deployment before using a
-// network config - see the README / examples for the full variable list.
-function requiredEnvContract(name: string): string {
-  const value = process.env[name];
-  if (!value) {
-    throw new Error(
-      `Missing required environment variable ${name}: set it to a real deployed contract ID before using this network config.`
-    );
-  }
-  return value;
-}
-
-function contractsFromEnv() {
-  return {
-    get yieldEngine() { return requiredEnvContract('YIELD_ENGINE_CONTRACT_ID'); },
-    get rewardDistributor() { return requiredEnvContract('REWARD_DISTRIBUTOR_CONTRACT_ID'); },
-    get rebalanceEngine() { return requiredEnvContract('REBALANCE_ENGINE_CONTRACT_ID'); },
-    get strategyRegistry() { return requiredEnvContract('STRATEGY_REGISTRY_CONTRACT_ID'); },
-    get governanceToken() { return requiredEnvContract('GOVERNANCE_TOKEN_CONTRACT_ID'); },
-    get votingEscrow() { return requiredEnvContract('VOTING_ESCROW_CONTRACT_ID'); },
-    get stakingContract() { return requiredEnvContract('STAKING_CONTRACT_ID'); },
-    get feeDistributor() { return requiredEnvContract('FEE_DISTRIBUTOR_CONTRACT_ID'); }
-  };
-}
-
-// Network configurations
-//
-// Public endpoints are only defaults: every one of them can be pointed at a
-// custom RPC via the environment, which is what `Soroban_RPC_URL` /
-// `HORIZON_URL` in `.env.example` are for. See `.emdfile` for the convention.
-export const TESTNET_CONFIG = {
-  network: 'testnet' as const,
-  horizonUrl: process.env.HORIZON_URL || 'https://horizon-testnet.stellar.org',
-  sorobanRpcUrl: process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org',
-  contracts: contractsFromEnv()
-};
-
-export const MAINNET_CONFIG = {
-  network: 'mainnet' as const,
-  horizonUrl: process.env.MAINNET_HORIZON_URL || 'https://horizon.stellar.org',
-  sorobanRpcUrl: process.env.MAINNET_SOROBAN_RPC_URL || 'https://soroban.stellar.org',
-  contracts: contractsFromEnv()
-};
 
 // Utility functions
 export function createVaultClient(
@@ -369,3 +341,5 @@ export type {
   StagedUpgradeStageId,
   StagedUpgradeStageStatus,
 } from './stagedUpgrade';
+export * from './networkPassphrase';
+export * from './abort';

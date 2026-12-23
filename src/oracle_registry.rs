@@ -55,7 +55,7 @@ pub enum OracleError {
     FeederAlreadyAuthorised = 6,
     /// The feeder address is not in the authorised set.
     FeederNotFound = 7,
-    /// An oracle price must be greater than zero.
+    /// The published price observation is out of range (must be > 0).
     InvalidPrice = 8,
 }
 
@@ -345,6 +345,11 @@ impl OracleRegistry {
         if !authorised {
             panic_with_error!(&env, OracleError::NotAuthorisedFeeder);
         }
+        if price <= 0 {
+            panic_with_error!(&env, OracleError::InvalidPrice);
+        }
+
+        // Reject obviously impossible observations before storing (Issue #282).
         if price <= 0 {
             panic_with_error!(&env, OracleError::InvalidPrice);
         }
@@ -737,10 +742,11 @@ mod tests {
         // Alternate between feeders to fill the window beyond MAX_OBSERVATIONS.
         for i in 0..(MAX_OBSERVATIONS + 2) {
             set_timestamp(&env, 1_000 + i as u64 * 5);
+            let price = (i as i128 + 1) * 10;
             if i % 2 == 0 {
-                client.publish_price(&feeder_a, &pool, &((i as i128 + 1) * 10));
+                client.publish_price(&feeder_a, &pool, &price);
             } else {
-                client.publish_price(&feeder_b, &pool, &((i as i128 + 1) * 10));
+                client.publish_price(&feeder_b, &pool, &price);
             }
         }
 
@@ -827,5 +833,53 @@ mod tests {
 
         set_timestamp(&env, 1200);
         assert_eq!(client.get_price(&pool_primary), 200);
+    }
+
+    #[test]
+    fn test_publish_price_rejects_impossible_observations() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, client) = deploy(&env);
+
+        let feeder = Address::generate(&env);
+        let pool = Address::generate(&env);
+        let feeders = soroban_sdk::vec![&env, feeder.clone()];
+
+        client.register_feed(&admin, &pool, &feeders, &300_u64, &pool, &false);
+
+        let invalid_prices = [0_i128, -1_i128, i128::MIN];
+        for bad_price in invalid_prices {
+            let err = client
+                .try_publish_price(&feeder, &pool, &bad_price)
+                .unwrap_err()
+                .unwrap();
+            assert_eq!(
+                err,
+                soroban_sdk::Error::from_contract_error(OracleError::InvalidPrice as u32)
+            );
+        }
+
+        assert!(client.get_observations(&pool).is_empty());
+    }
+
+    #[test]
+    fn test_publish_price_accepts_valid_boundary_observations() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (admin, client) = deploy(&env);
+
+        let feeder = Address::generate(&env);
+        let pool = Address::generate(&env);
+        let feeders = soroban_sdk::vec![&env, feeder.clone()];
+
+        client.register_feed(&admin, &pool, &feeders, &300_u64, &pool, &false);
+        set_timestamp(&env, 1000);
+
+        client.publish_price(&feeder, &pool, &1_i128);
+        assert_eq!(client.get_price(&pool), 1);
+
+        client.publish_price(&feeder, &pool, &i128::MAX);
+        assert_eq!(client.get_price(&pool), i128::MAX);
+        assert_eq!(client.get_observations(&pool).len(), 2);
     }
 }

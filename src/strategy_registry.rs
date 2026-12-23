@@ -168,6 +168,32 @@ impl StrategyRegistry {
         crate::upgrade::mark_migrated(&env, &admin)
     }
 
+    /// Record the checksum and provenance of the release artifact this
+    /// contract runs (admin only). See [crate::upgrade::ReleaseRecord].
+    pub fn record_release(
+        env: Env,
+        admin: Address,
+        wasm_hash: soroban_sdk::BytesN<32>,
+        artifact_checksum: soroban_sdk::BytesN<32>,
+        release_version: soroban_sdk::String,
+        source_commit: soroban_sdk::String,
+    ) -> crate::upgrade::ReleaseRecord {
+        Self::require_admin(&env, admin.clone());
+        crate::upgrade::record_release(
+            &env,
+            &admin,
+            wasm_hash,
+            artifact_checksum,
+            release_version,
+            source_commit,
+        )
+    }
+
+    /// The release record written by `record_release`, if one exists.
+    pub fn get_release_record(env: Env) -> Option<crate::upgrade::ReleaseRecord> {
+        crate::upgrade::release_record(&env)
+    }
+
     /// Stage a new version of an existing strategy for a gradual rollout.
     ///
     /// Only the creator may stage a version. The rollout starts at `start_bps`
@@ -247,10 +273,8 @@ impl StrategyRegistry {
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "rollouts"), &rollouts);
-        env.events().publish(
-            (Symbol::new(&env, "rollout_aborted"), strategy_id),
-            admin,
-        );
+        env.events()
+            .publish((Symbol::new(&env, "rollout_aborted"), strategy_id), admin);
     }
 
     /// Current rollout exposure in basis points, or `None` if no rollout is active.
@@ -744,18 +768,6 @@ impl StrategyRegistry {
             .instance()
             .get(&Symbol::new(env, "rollouts"))
             .unwrap_or_else(|| Map::new(env))
-    }
-
-    fn get_next_strategy_id_unused(env: &Env) -> u32 {
-        let id: u32 = env
-            .storage()
-            .instance()
-            .get(&Symbol::new(env, "next_strategy_id"))
-            .unwrap_or_else(|| env.panic_with_error(RegistryError::NotInitialized));
-        env.storage()
-            .instance()
-            .set(&Symbol::new(env, "next_strategy_id"), &(id + 1));
-        id
     }
 
     fn get_strategies_map(env: &Env) -> Map<u32, YieldStrategy> {

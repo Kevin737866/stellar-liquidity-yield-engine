@@ -162,6 +162,27 @@ autoCompoundManager.startMonitoring(userKeyPair, 60);
 - **Max IL Risk**: 30%
 - **Suitable For**: High risk tolerance, volatile assets
 
+### Per-vault harvest cadence
+
+Vault admins can tune harvest timing without redeploying via
+`set_harvest_interval(admin, interval_seconds)`. A zero interval (the default)
+keeps harvesting permissionless; a positive interval rejects early harvests with
+`HarvestTooEarly`. `get_harvest_interval`, `get_seconds_until_next_harvest` and
+`can_harvest` expose the configuration to keepers, with matching SDK methods on
+`VaultClient`.
+
+### Share accounting and governance limits
+
+Share minting and redemption truncate towards zero, so rounding remainders stay
+in the vault. The performance fee supports two cost-basis methods
+(`AverageCost`, the default, and `Fifo`), selectable through the timelock with
+`propose_set_cost_basis_method`, and each deposit leg can be capped for
+concentration control with `propose_set_max_deposit_amounts` (zero means no cap).
+Read-only queries are safe before the first deposit and return zeroed defaults.
+See [docs/VAULT_SHARE_ACCOUNTING.md](docs/VAULT_SHARE_ACCOUNTING.md) for the
+rounding policy, the storage impact of each cost-basis method, and the
+cold-start behaviour.
+
 ## 🔄 Rebalancing System
 
 The rebalancing engine automatically optimizes liquidity allocation:
@@ -335,10 +356,52 @@ model and `examples/restart-during-outage.ts` for a runnable demonstration:
 npx ts-node examples/restart-during-outage.ts
 ```
 
+### SDK hardening for keepers and wallets
+The SDK ships the safety rails long-running bots and browser flows need:
+
+- [Safe ledger sequence parsing](docs/LEDGER_SEQUENCE_PARSING.md) —
+  `parseLedgerSequence` rejects `NaN`, fractions, precision loss, and
+  out-of-range values instead of coercing them.
+- [Bounded SDK caches](docs/BOUNDED_CACHES.md) — `BoundedCache` caps the
+  scanner pool cache and the rewards per-vault client cache, with configurable
+  capacity and TTL.
+- [Wallet account and network guards](docs/WALLET_GUARDS.md) —
+  `guardWalletSigner` checks the connected account and network before the
+  wallet prompt opens.
+- [Contract event schema versioning](docs/EVENT_SCHEMA_VERSIONING.md) —
+  every delivered event carries a `schemaVersion`, with strict or lenient
+  handling of unknown versions.
 For on-call recovery steps, checkpoint inspection, and failure handling, see
 the [indexer checkpoint recovery runbook](docs/INDEXER_CHECKPOINT_RECOVERY.md).
 
+### Event Listener Operations
+
+The event listener also exposes operational APIs for running a keeper:
+
+- **Payload validation** — `maxEventPayloadBytes` (default 64 KiB) drops
+  oversized events before they are decoded or dispatched.
+- **Bounded replay** — `listener.replay({ fromLedger, toLedger })` re-delivers
+  a closed ledger range without moving the live cursor or checkpoint.
+- **Health status** — `listener.getHealth()` returns the subscription status,
+  cursor, recent errors, and poll/event counters for `/health` endpoints and
+  dashboards.
+
+```typescript
+const health = listener.getHealth();
+console.log(health.status, health.events.processed, health.lastError);
+```
+
+See [docs/EVENT_LISTENER_OPERATIONS.md](docs/EVENT_LISTENER_OPERATIONS.md) for
+the full behaviour and boundary rules, and
+[docs/EVENT_ORDERING_GUARANTEES.md](docs/EVENT_ORDERING_GUARANTEES.md) for the
+event delivery order and at-least-once model.
+
 ## 🎛️ React Components
+
+Selection controls are keyboard operable: `Tab` enters a selection group,
+arrow keys move between options (selection follows focus), `Home`/`End` jump
+to the first/last option, and `Enter`/`Space` selects. This applies to the
+dashboard's vault rows, the strategy selector, and shared radio groups.
 
 ### YieldVaultCard
 Complete vault interface with deposit/withdraw functionality:
@@ -375,12 +438,24 @@ import { ImpermanentLossChart } from '@/components/ImpermanentLossChart';
 />
 ```
 
+### Persistent transaction status
+
+`useTxStatus` mirrors the current lifecycle snapshot to `localStorage` under
+`stellar-liquidity-yield:pending-tx`, so navigating between dashboard views (or
+refreshing) restores the hash and status instead of showing an idle state.
+Stale `submitting` entries are normalized on read and `resetTx()` returns the
+snapshot to idle. The serialization helpers live in
+`sdk/src/txStatusStorage.ts` and are covered by SDK tests.
+
 ## 🔒 Security Features
 
 ### Contract Security
 - **In-place Upgrades**: Every contract exposes admin-only `upgrade(admin, new_wasm_hash)`,
   `migrate(admin)` and `get_storage_version()` so deployed state can be fixed
   without changing the contract address — see [docs/UPGRADING.md](docs/UPGRADING.md)
+- **Release Provenance**: Admin-only `record_release(...)` stores the published
+  artifact's SHA-256 checksum, release version and source commit on-chain; anyone
+  can read it back with `get_release_record()`
 - **Failed-Upgrade Recovery**: A triage runbook for an upgrade that did not
   land, landed on the wrong schema, or needs a rollback — see
   [docs/RUNBOOK_FAILED_UPGRADE.md](docs/RUNBOOK_FAILED_UPGRADE.md) and
@@ -391,8 +466,8 @@ import { ImpermanentLossChart } from '@/components/ImpermanentLossChart';
   see [docs/STORAGE_MIGRATION_COMPATIBILITY.md](docs/STORAGE_MIGRATION_COMPATIBILITY.md)
 - **Staged Upgrade Validation**: `planStagedUpgrade()` gates a promotion on
   installed wasm, simulation, a verified staging copy, approvals and a written
-  rollback plan, and refuses to advance until each stage is complete — see
-  [docs/STAGED_UPGRADE_VALIDATION.md](docs/STAGED_UPGRADE_VALIDATION.md)
+  rollback plan, and refuses to advance until each stage is complete —   see [docs/STAGED_UPGRADE_VALIDATION.md](docs/STAGED_UPGRADE_VALIDATION.md)
+
 - **Emergency Pause**: Admin can pause all operations
 - **Access Control**: Role-based permissions
 - **Input Validation**: Comprehensive parameter checks
@@ -628,6 +703,9 @@ Save the resulting `CONTRACT_ID` into your `.env` file as
 need, such as `STRATEGY_REGISTRY_ADDRESS` and `REWARD_DISTRIBUTOR_ADDRESS`,
 before running step 4 above).
 
+Deployed instances, Wasm code and persistent entries also need periodic TTL
+renewal; see [Soroban TTL renewal operations](docs/SOROBAN_TTL_RENEWAL.md).
+
 ## 🧪 Testing
 
 For reproducible randomized swap path and quote tests, including seed replay
@@ -645,6 +723,8 @@ cargo test --test vault_share_model_tests
 # Run contract tests (run from the repository root)
 cargo test
 
+# Run focused authorization role-change integration tests
+cargo test --test authorization_role_change_tests
 # Run token amount boundary tests (zero, minimum, maximum)
 cargo test --test token_amount_boundary_tests
 
@@ -674,10 +754,12 @@ npm run test:performance
 ### VaultClient
 ```typescript
 class VaultClient {
+  constructor(vaultAddress: Address, networkConfig: NetworkConfig, options?: VaultClientOptions)
+
   // Core operations
-  deposit(keypair: any, params: DepositParams): Promise<TransactionResult>
-  withdraw(keypair: any, params: WithdrawParams): Promise<TransactionResult>
-  harvest(keypair: any): Promise<TransactionResult>
+  deposit(keypair: any, params: DepositParams, options?: TransactionOptions): Promise<TransactionResult>
+  withdraw(keypair: any, params: WithdrawParams, options?: TransactionOptions): Promise<TransactionResult>
+  harvest(keypair: any, options?: TransactionOptions): Promise<TransactionResult>
   
   // Queries
   getVaultInfo(): Promise<VaultInfo>
@@ -687,10 +769,20 @@ class VaultClient {
   getTVL(): Promise<bigint>
   
   // Admin functions
-  pause(keypair: any): Promise<TransactionResult>
-  unpause(keypair: any): Promise<TransactionResult>
+  pause(keypair: any, reason?: PauseReason, reasonDetails?: string, options?: TransactionOptions): Promise<TransactionResult>
+  unpause(keypair: any, options?: TransactionOptions): Promise<TransactionResult>
 }
 ```
+Write calls (`VaultClient`, `RebalancerClient`, and
+`GovernanceSDK.submitTransaction`) coordinate duplicate in-flight submissions by
+semantic transaction intent and accept configurable confirmation polling
+timeouts via `confirmationTimeoutMs` / `confirmationPollIntervalMs` (or
+`timeoutMs` / `pollIntervalMs` on `GovernanceSDK.submitTransaction`). Values
+must be positive finite numbers. Submission results include the inclusion
+ledger, fee details, fee-bump information, XDRs, return values, and normalized
+metadata when the RPC provides them. See
+[Transaction lifecycle](docs/TRANSACTION_LIFECYCLE.md) for the full behavior and
+explicit timeout result shapes.
 
 ### RebalancerClient
 ```typescript

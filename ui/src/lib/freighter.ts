@@ -1,5 +1,19 @@
 import { Transaction, TransactionBuilder, Networks } from 'stellar-sdk';
-import type { TransactionSigner } from 'stellar-liquidity-yield-engine-sdk';
+import {
+  guardWalletSigner,
+  WalletMismatchError,
+  type TransactionSigner,
+} from 'stellar-liquidity-yield-engine-sdk';
+
+/**
+ * Structural copy of the SDK's wallet signer shape. Keeping it local stops the
+ * UI type-check from pulling the whole SDK entrypoint (and its unrelated
+ * source files) into the Next.js build.
+ */
+export interface FreighterTransactionSigner {
+  getPublicKey(): Promise<string>;
+  signTransaction(transaction: Transaction, networkPassphrase: string): Promise<Transaction>;
+}
 
 /**
  * Minimal typings for the Freighter browser extension's injected API
@@ -23,6 +37,11 @@ declare global {
     freighterApi?: {
       isConnected: () => Promise<{ isConnected: boolean }>;
       getPublicKey: () => Promise<string>;
+      getNetworkDetails?: () => Promise<{
+        networkPassphrase?: string;
+        network?: string;
+      }>;
+      getNetwork?: () => Promise<string>;
       signTransaction: (
         txXdr: string,
         opts?: { networkPassphrase?: string; network?: string }
@@ -59,18 +78,100 @@ export const getFreighterPublicKey = async (): Promise<string> => {
 export const getNetworkPassphrase = (network: FreighterNetwork): string =>
   network === 'mainnet' ? Networks.PUBLIC : Networks.TESTNET;
 
+const networkPassphraseForName = (name: string): string | undefined => {
+  switch (name.trim().toLowerCase()) {
+    case 'testnet':
+      return Networks.TESTNET;
+    case 'mainnet':
+    case 'public':
+      return Networks.PUBLIC;
+    default:
+      return undefined;
+  }
+};
+
+/**
+ * Ask the wallet which network it is connected to. Returns `undefined` when
+ * the installed Freighter version does not expose the network, in which case
+ * the SDK guard skips the network comparison instead of guessing.
+ */
+export const getFreighterNetworkPassphrase = async (): Promise<string | undefined> => {
+  if (!isFreighterAvailable()) return undefined;
+  try {
+    const details = await window.freighterApi!.getNetworkDetails?.();
+    if (details?.networkPassphrase) return details.networkPassphrase;
+    const name = await window.freighterApi!.getNetwork?.();
+    return name ? networkPassphraseForName(name) : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+export interface FreighterSignerOptions {
+  /**
+   * Account the transaction must be signed by. When omitted, the SDK guard
+   * still compares the connected wallet with the transaction source account.
+   */
+  expectedPublicKey?: string;
+}
+
 /**
  * Build a `TransactionSigner` backed by Freighter. It can be passed straight
  * into `VaultClient.deposit/withdraw/harvest` as the `userKeyPair` argument —
  * the client detects the async `getPublicKey`/`signTransaction` shape and
  * signs real transactions through the wallet.
  *
+ * The signer is wrapped by the SDK's wallet guard, so a wallet connected to a
+ * different account or network is reported before Freighter opens its signing
+ * prompt.
+ */
+export const createFreighterSigner = (
+  network: FreighterNetwork,
+  options: FreighterSignerOptions = {}
+): TransactionSigner => {
+  const expectedNetworkPassphrase = getNetworkPassphrase(network);
+
+  const signer: TransactionSigner = {
+    async getPublicKey() {
+      return getFreighterPublicKey();
+    },
+    async getNetworkPassphrase() {
+      return getFreighterNetworkPassphrase();
+    },
+    async signTransaction(tx: Transaction, networkPassphrase: string) {
+      if (!isFreighterAvailable()) {
+        throw new Error('Freighter is not installed. Add the Freighter extension to your browser.');
+      }
+      if (networkPassphrase !== expectedNetworkPassphrase) {
+        throw new WalletMismatchError([
+          {
+            kind: 'network',
+            expected: expectedNetworkPassphrase,
+            actual: networkPassphrase,
+            message:
+              `The transaction targets "${networkPassphrase}" but this signer is ` +
+              `configured for "${expectedNetworkPassphrase}".`,
+          },
+        ]);
+      }
+      const signedXdr = await window.freighterApi!.signTransaction(tx.toXDR(), {
+        networkPassphrase
+      });
+      return TransactionBuilder.fromXDR(signedXdr, networkPassphrase);
+    }
+  };
+
+  return guardWalletSigner(signer, {
+    expectedPublicKey: options.expectedPublicKey,
+    expectedNetworkPassphrase
+  });
+};
  * Failure behavior: if Freighter is missing, both `getPublicKey` and
  * `signTransaction` reject with `FREIGHTER_NOT_INSTALLED_MESSAGE`. Errors
  * thrown by the wallet (for example, the user rejecting the request) propagate
  * unchanged to the caller.
  */
-export const createFreighterSigner = (network: FreighterNetwork): TransactionSigner => ({
+export const createFreighterSigner = (network: FreighterNetwork): FreighterTransactionSigner => ({
   async getPublicKey() {
     return getFreighterPublicKey();
   },
@@ -82,7 +183,7 @@ export const createFreighterSigner = (network: FreighterNetwork): TransactionSig
       networkPassphrase,
       network: network === 'mainnet' ? 'PUBLIC' : 'TESTNET'
     });
-    return TransactionBuilder.fromXDR(signedXdr, networkPassphrase);
+    return TransactionBuilder.fromXDR(signedXdr, networkPassphrase) as Transaction;
   }
 });
 
