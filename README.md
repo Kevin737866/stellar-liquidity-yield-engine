@@ -773,7 +773,16 @@ class VaultClient {
   unpause(keypair: any, options?: TransactionOptions): Promise<TransactionResult>
 }
 ```
-Write calls (`VaultClient` and `GovernanceSDK.submitTransaction`) accept configurable confirmation polling timeouts via `confirmationTimeoutMs` / `confirmationPollIntervalMs` (or `timeoutMs` / `pollIntervalMs` on `GovernanceSDK.submitTransaction`). Values must be positive finite numbers.
+Write calls (`VaultClient`, `RebalancerClient`, and
+`GovernanceSDK.submitTransaction`) coordinate duplicate in-flight submissions by
+semantic transaction intent and accept configurable confirmation polling
+timeouts via `confirmationTimeoutMs` / `confirmationPollIntervalMs` (or
+`timeoutMs` / `pollIntervalMs` on `GovernanceSDK.submitTransaction`). Values
+must be positive finite numbers. Submission results include the inclusion
+ledger, fee details, fee-bump information, XDRs, return values, and normalized
+metadata when the RPC provides them. See
+[Transaction lifecycle](docs/TRANSACTION_LIFECYCLE.md) for the full behavior and
+explicit timeout result shapes.
 
 ### RebalancerClient
 ```typescript

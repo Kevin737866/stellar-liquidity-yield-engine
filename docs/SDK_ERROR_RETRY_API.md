@@ -9,11 +9,20 @@ This reference describes SDK error types, transient retry behavior, and operator
 | `VaultError` | Vault deposit, withdrawal, harvest, reads, and pause operations | Optional stable operation code such as `DEPOSIT_ERROR` or `GET_APY_ERROR` |
 | `RebalanceError` | Rebalance, history, strategy, APY, and pause operations | Optional stable code such as `INVALID_PAGINATION` or `FRESHNESS_CHECK_ERROR` |
 | `RewardError` | Reward operations | Optional stable operation code |
+| `SorobanContractError` | Mapped contract enum failures from `errors.ts` | Stable contract/code pair such as `CONTRACT_VAULT_10` |
 | `StrategyError` | Strategy registry operations | Optional stable operation code |
 | `CheckpointError` | Durable keeper checkpoint validation and file operations | The checkpoint validation or persistence failure is preserved as the message and cause where available |
 | `RetryConfigurationError` | `withRetry` and retry wrappers | Raised before the operation for invalid retry settings |
 
 Domain errors extend `Error`, set a descriptive `name`, and may expose a public `code`. Callers should handle unknown future codes by matching the `name` or message, not by assuming every SDK call supplies a code.
+
+`VaultError` and `RebalanceError` also carry optional contract metadata when the
+underlying RPC failure reports a contract enum code: `contract`,
+`contractErrorCode`, and `contractErrorName`. `SorobanContractError` is the
+dedicated typed error returned by `normalizeContractError` and by boundary
+normalization when a contract context is supplied. See
+[Transaction lifecycle](TRANSACTION_LIFECYCLE.md) and
+[Error normalization](ERROR_NORMALIZATION.md) for mapping examples.
 
 ```typescript
 import { VaultError } from '@stellar/liquidity-yield-engine-sdk';

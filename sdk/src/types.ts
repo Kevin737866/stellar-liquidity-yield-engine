@@ -324,12 +324,95 @@ export interface VaultClientOptions {
   telemetry?: import('./rpcTelemetry').RpcTelemetryHook;
 }
 
+/** Client-wide defaults for RebalancerClient write operations. */
+export interface RebalancerClientOptions {
+  /** Default confirmation polling timeout in milliseconds (default: 30,000 ms). */
+  confirmationTimeoutMs?: number;
+  /** Default delay in milliseconds between confirmation polls (default: 1,000 ms). */
+  confirmationPollIntervalMs?: number;
+  /** Opt in to checking the RPC endpoint before every submission. */
+  rpcHealthCheck?: RpcHealthCheckOptions;
+}
+
+/** Canonical transaction lifecycle states surfaced by SDK write methods. */
+export type TransactionStatus =
+  | 'SUCCESS'
+  | 'FAILED'
+  | 'NOT_FOUND'
+  | 'PENDING'
+  | 'DUPLICATE'
+  | 'TRY_AGAIN_LATER'
+  | 'ERROR'
+  | 'TIMEOUT';
+
+/**
+ * Metadata extracted from Soroban send/get-transaction RPC responses.
+ *
+ * Every field is optional because not every RPC response includes every value
+ * (for example send responses do not carry an inclusion ledger). XDR fields
+ * are base64 strings so they remain JSON-safe for logs and telemetry.
+ */
+export interface TransactionMetadata {
+  status?: string;
+  ledger?: number;
+  createdAt?: number;
+  applicationOrder?: number;
+  feeBump?: boolean;
+  fee?: string;
+  feeCharged?: string;
+  baseFee?: string;
+  maxFee?: string;
+  envelopeXdr?: string;
+  resultXdr?: string;
+  resultMetaXdr?: string;
+  errorResultXdr?: string;
+  returnValueXdr?: string;
+  latestLedger?: number;
+  latestLedgerCloseTime?: number;
+  diagnostics?: unknown[];
+  [key: string]: unknown;
+}
+
 export interface TransactionResult {
   hash: string;
   success: boolean;
   gasUsed: number;
   error?: string;
   events?: any[];
+  /** Ledger that included the transaction, when confirmation was awaited. */
+  ledger?: number;
+  /** Final or submission status reported by the RPC. */
+  status?: TransactionStatus | string;
+  /** Total fee charged in stroops, when available. */
+  fee?: string;
+  feeCharged?: string;
+  /** Base fee declared by the network, when available. */
+  baseFee?: string;
+  /** Maximum fee declared by the transaction envelope, when available. */
+  maxFee?: string;
+  /** True when the submitted transaction is a fee-bump envelope. */
+  feeBump?: boolean;
+  /** Source account paying the fee for a fee-bump transaction. */
+  feeSource?: string;
+  /** Fee paid by the inner transaction in a fee-bump envelope. */
+  innerFee?: string;
+  envelopeXdr?: string;
+  resultXdr?: string;
+  resultMetaXdr?: string;
+  /** Raw contract return value and its base64 XDR representation. */
+  returnValue?: unknown;
+  returnValueXdr?: string;
+  /** Explicit timeout metadata for bounded confirmation polling. */
+  timedOut?: boolean;
+  timeoutMs?: number;
+  /** Ledger close time and application order reported by RPC, when available. */
+  createdAt?: number;
+  applicationOrder?: number;
+  latestLedger?: number;
+  /** Machine-readable failure code (e.g. CONFIRMATION_TIMEOUT). */
+  code?: string;
+  /** Normalized transaction metadata for logging and telemetry. */
+  metadata?: TransactionMetadata;
 }
 
 // Configuration Types
@@ -396,33 +479,73 @@ export interface VaultConfig {
 }
 
 // Error Types
+export interface DomainErrorDetails {
+  cause?: unknown;
+  contract?: string;
+  contractErrorCode?: number;
+  contractErrorName?: string;
+}
+
 export class VaultError extends Error {
+  readonly cause?: unknown;
+  readonly contract?: string;
+  readonly contractErrorCode?: number;
+  readonly contractErrorName?: string;
+
   constructor(
     message: string,
     public code?: string,
+    details: DomainErrorDetails = {},
   ) {
     super(message);
     this.name = "VaultError";
+    this.cause = details.cause;
+    this.contract = details.contract;
+    this.contractErrorCode = details.contractErrorCode;
+    this.contractErrorName = details.contractErrorName;
+    Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 
 export class RebalanceError extends Error {
+  readonly cause?: unknown;
+  readonly contract?: string;
+  readonly contractErrorCode?: number;
+  readonly contractErrorName?: string;
+
   constructor(
     message: string,
     public code?: string,
+    details: DomainErrorDetails = {},
   ) {
     super(message);
     this.name = "RebalanceError";
+    this.cause = details.cause;
+    this.contract = details.contract;
+    this.contractErrorCode = details.contractErrorCode;
+    this.contractErrorName = details.contractErrorName;
+    Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 
 export class RewardError extends Error {
+  readonly cause?: unknown;
+  readonly contract?: string;
+  readonly contractErrorCode?: number;
+  readonly contractErrorName?: string;
+
   constructor(
     message: string,
     public code?: string,
+    details: DomainErrorDetails = {},
   ) {
     super(message);
     this.name = "RewardError";
+    this.cause = details.cause;
+    this.contract = details.contract;
+    this.contractErrorCode = details.contractErrorCode;
+    this.contractErrorName = details.contractErrorName;
+    Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 

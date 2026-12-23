@@ -15,7 +15,7 @@ Calls crossing the SDK boundary can fail with heterogeneous error shapes:
 | Field | Type | Description |
 | --- | --- | --- |
 | `source` | `'horizon' \| 'soroban_rpc' \| 'network' \| 'unknown'` | Backend or layer that produced the error |
-| `category` | `SdkErrorCategory` | Canonical error category (`network`, `timeout`, `rate_limit`, `not_found`, `invalid_request`, `unauthorized`, `transaction_failed`, `simulation_failed`, `cursor_expired`, `server_error`, `unknown`) |
+| `category` | `SdkErrorCategory` | Canonical error category (`network`, `timeout`, `rate_limit`, `not_found`, `invalid_request`, `unauthorized`, `transaction_failed`, `simulation_failed`, `contract_error`, `cursor_expired`, `server_error`, `unknown`) |
 | `code` | `string` | Machine-readable code (e.g. `HORIZON_TX_FAILED`, `SOROBAN_RPC_SIMULATION_FAILED`, `HORIZON_RATE_LIMITED`, `NETWORK_ETIMEDOUT`) |
 | `retryable` | `boolean` | Whether the failure is transient and safe to retry |
 | `httpStatus` | `number?` | HTTP status code if available |
@@ -25,6 +25,49 @@ Calls crossing the SDK boundary can fail with heterogeneous error shapes:
 | `retryAfterMs` | `number?` | Parsed `Retry-After` delay in milliseconds |
 | `operation` | `string?` | SDK operation name (e.g. `getAccount`, `simulateTransaction`) |
 | `cause` | `unknown` | Original raw error preserved for debugging |
+| `contract` | `ContractErrorName?` | Contract enum family (`EngineError`, `VaultError`, `RebalanceError`, `RewardError`) when known |
+| `contractErrorCode` | `number?` | Numeric Soroban contract error code |
+| `contractErrorName` | `string?` | Mapped Rust enum variant name (for example `InsufficientShares`) |
+| `contractError` | `ContractErrorDetails?` | Parsed contract code/name/raw payload, including unknown variants |
+
+## Contract error mapping
+
+Soroban contract failures are reported as `Error(Contract, #N)` in simulation
+errors, RPC faults, and diagnostic text. The SDK maps those codes using the
+contract enums in `sdk/src/errors.ts`:
+
+- `EngineError` — codes 1-3
+- `VaultError` — codes 1-29
+- `RebalanceError` — codes 1-10
+- `RewardError` — codes 1-14
+
+Call `normalizeContractError(error, contract, operation?)` when the contract
+family is known. It returns a typed `SorobanContractError` with a stable
+`code` such as `CONTRACT_VAULT_10` plus `contractErrorCode` and
+`contractErrorName`. Pass `{ contract: 'VaultError' }` to `normalizeSdkError`
+or use `withNormalizedBoundaryError` with the same context to obtain the typed
+error through the normal boundary path.
+
+```typescript
+import {
+  normalizeContractError,
+  isSorobanContractError,
+} from 'stellar-liquidity-yield-engine-sdk';
+
+const mapped = normalizeContractError(
+  { error: 'HostError: Error(Contract, #10)' },
+  'VaultError',
+  'deposit',
+);
+
+if (isSorobanContractError(mapped)) {
+  console.log(mapped.code, mapped.contractErrorName); // CONTRACT_VAULT_10 InsufficientShares
+}
+```
+
+When a raw error has no contract context, `normalizeSorobanRpcError` keeps the
+existing `simulation_failed` classification instead of guessing which contract
+enum owns the numeric code.
 
 ## Usage
 

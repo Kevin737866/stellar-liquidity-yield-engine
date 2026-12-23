@@ -25,30 +25,60 @@ import {
   NetworkConfig,
   PauseReason,
   RebalanceEvent,
+  RebalancerClientOptions,
 } from "./types";
-import { waitForTransaction } from "./utils/transaction";
 import { assertWalletMatches, readWalletContext } from "./utils/walletGuard";
-import { checkRpcHealth, waitForTransaction } from "./utils/transaction";
+import {
+  checkRpcHealth,
+  confirmTransactionWithResult,
+  DEFAULT_CONFIRMATION_POLL_INTERVAL_MS,
+  DEFAULT_CONFIRMATION_TIMEOUT_MS,
+  validateConfirmationTiming,
+} from "./utils/transaction";
+import { TransactionIntentCoordinator } from "./utils/transactionIntent";
+import { buildTransactionResult, xdrToBase64 } from "./utils/transactionMetadata";
+import { parseContractError } from "./errors";
 import {
   addressArg,
   simulationReturnValue,
-  submissionError,
   u32Arg,
   u64Arg,
   i128Arg,
   vecArg,
   structArg,
   symbolArg,
-  confirmedReturnValue,
 } from "./utils/soroban";
+
+function wrapRebalanceFailure(
+  error: unknown,
+  message: string,
+  code: string,
+): RebalanceError {
+  const detail = error instanceof Error ? error.message : String(error);
+  const contractError = parseContractError(error, "RebalanceError");
+  return new RebalanceError(`${message}: ${detail}`, code, {
+    cause: error,
+    contract: contractError?.contract,
+    contractErrorCode: contractError?.code,
+    contractErrorName: contractError?.name,
+  });
+}
 
 export class RebalancerClient extends EventEmitter {
   private contract: Contract;
   private server: SorobanRpc.Server;
   private networkConfig: NetworkConfig;
   private knownPoolIds: Set<string>;
+  private confirmationTimeoutMs: number;
+  private confirmationPollIntervalMs: number;
+  private defaultRpcHealthCheck?: RebalancerClientOptions["rpcHealthCheck"];
+  private intentCoordinator = new TransactionIntentCoordinator();
 
-  constructor(networkConfig: NetworkConfig, knownPoolIds: string[] = []) {
+  constructor(
+    networkConfig: NetworkConfig,
+    knownPoolIds: string[] = [],
+    options: RebalancerClientOptions = {},
+  ) {
     super();
     const rebalanceEngineId = networkConfig.contracts?.rebalanceEngine?.trim();
     if (!rebalanceEngineId) {
@@ -61,6 +91,15 @@ export class RebalancerClient extends EventEmitter {
     this.server = new SorobanRpc.Server(networkConfig.sorobanRpcUrl);
     this.networkConfig = networkConfig;
     this.knownPoolIds = new Set(knownPoolIds);
+    this.confirmationTimeoutMs =
+      options.confirmationTimeoutMs ?? DEFAULT_CONFIRMATION_TIMEOUT_MS;
+    this.confirmationPollIntervalMs =
+      options.confirmationPollIntervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
+    this.defaultRpcHealthCheck = options.rpcHealthCheck;
+    validateConfirmationTiming(
+      this.confirmationTimeoutMs,
+      this.confirmationPollIntervalMs,
+    );
   }
 
   setKnownPoolIds(poolIds: string[]): void {
@@ -120,35 +159,20 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = adminKeyPair.sign(tx);
-      if (options?.rpcHealthCheck) {
-        await checkRpcHealth(this.server, options.rpcHealthCheck);
-      }
-      const result = await this.server.sendTransaction(signedTx);
-
-      if (result.status !== "ERROR") {
-        const txResult = await waitForTransaction(this.server, result.hash);
-        const strategyId = Number(confirmedReturnValue(txResult));
-
-        return {
-          hash: result.hash,
-          success: true,
-          gasUsed: 0,
-          strategyId,
-        };
-      } else {
-        return {
-          hash: result.hash,
-          success: false,
-          gasUsed: 0,
-          error: submissionError(result),
-          strategyId: 0,
-        };
-      }
-    } catch (error: any) {
-      throw new RebalanceError(
-        `Create strategy failed: ${error.message}`,
-        "CREATE_STRATEGY_ERROR",
+      const result = await this.submitTransaction(
+        "create_strategy",
+        adminKeyPair.publicKey(),
+        { name, riskLevel, minApyThreshold, maxIlRisk, rebalanceFrequency, allocations },
+        signedTx,
+        options,
       );
+      const strategyId =
+        result.success && result.returnValue
+          ? Number(scValToNative(result.returnValue as xdr.ScVal))
+          : 0;
+      return { ...result, strategyId };
+    } catch (error: any) {
+      throw wrapRebalanceFailure(error, "Create strategy failed", "CREATE_STRATEGY_ERROR");
     }
   }
 
@@ -192,22 +216,23 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = adminKeyPair.sign(tx);
-      if (options?.rpcHealthCheck) {
-        await checkRpcHealth(this.server, options.rpcHealthCheck);
-      }
-      const result = await this.server.sendTransaction(signedTx);
-
-      return {
-        hash: result.hash,
-        success: result.status !== "ERROR",
-        gasUsed: 0,
-        error: submissionError(result),
-      };
-    } catch (error: any) {
-      throw new RebalanceError(
-        `Update strategy failed: ${error.message}`,
-        "UPDATE_STRATEGY_ERROR",
+      return await this.submitTransaction(
+        "update_strategy",
+        adminKeyPair.publicKey(),
+        {
+          strategyId,
+          name,
+          riskLevel,
+          minApyThreshold,
+          maxIlRisk,
+          rebalanceFrequency,
+          allocations,
+        },
+        signedTx,
+        options,
       );
+    } catch (error: any) {
+      throw wrapRebalanceFailure(error, "Update strategy failed", "UPDATE_STRATEGY_ERROR");
     }
   }
 
@@ -238,15 +263,12 @@ export class RebalancerClient extends EventEmitter {
       );
 
       if (SorobanRpc.Api.isSimulationError(result)) {
-        throw new Error("Failed to analyze rebalance opportunities");
+        throw new Error(`Failed to analyze rebalance opportunities: ${result.error}`);
       }
 
       return this.parseRebalanceProposals(simulationReturnValue(result));
     } catch (error: any) {
-      throw new RebalanceError(
-        `Analysis failed: ${error.message}`,
-        "ANALYSIS_ERROR",
-      );
+      throw wrapRebalanceFailure(error, "Analysis failed", "ANALYSIS_ERROR");
     }
   }
 
@@ -305,35 +327,20 @@ export class RebalancerClient extends EventEmitter {
         signedTx = tx;
       }
 
-      if (options?.rpcHealthCheck) {
-        await checkRpcHealth(this.server, options.rpcHealthCheck);
-      }
-      const result = await this.server.sendTransaction(signedTx);
-
-      if (result.status !== "ERROR") {
-        const txResult = await waitForTransaction(this.server, result.hash);
-        const executed = Boolean(confirmedReturnValue(txResult));
-
-        return {
-          hash: result.hash,
-          success: true,
-          gasUsed: 0,
-          executed,
-        };
-      } else {
-        return {
-          hash: result.hash,
-          success: false,
-          gasUsed: 0,
-          error: submissionError(result),
-          executed: false,
-        };
-      }
-    } catch (error: any) {
-      throw new RebalanceError(
-        `Execute rebalance failed: ${error.message}`,
-        "EXECUTE_ERROR",
+      const result = await this.submitTransaction(
+        "execute_rebalance",
+        publicKey,
+        { proposal },
+        signedTx,
+        options,
       );
+      const executed =
+        result.success && result.returnValue
+          ? Boolean(scValToNative(result.returnValue as xdr.ScVal))
+          : false;
+      return { ...result, executed };
+    } catch (error: any) {
+      throw wrapRebalanceFailure(error, "Execute rebalance failed", "EXECUTE_ERROR");
     }
   }
 
@@ -357,15 +364,12 @@ export class RebalancerClient extends EventEmitter {
       );
 
       if (SorobanRpc.Api.isSimulationError(result)) {
-        throw new Error("Failed to get strategies");
+        throw new Error(`Failed to get strategies: ${result.error}`);
       }
 
       return this.parseStrategies(simulationReturnValue(result));
     } catch (error: any) {
-      throw new RebalanceError(
-        `Failed to get strategies: ${error.message}`,
-        "GET_STRATEGIES_ERROR",
-      );
+      throw wrapRebalanceFailure(error, "Failed to get strategies", "GET_STRATEGIES_ERROR");
     }
   }
 
@@ -391,15 +395,12 @@ export class RebalancerClient extends EventEmitter {
       );
 
       if (SorobanRpc.Api.isSimulationError(result)) {
-        throw new Error("Failed to get strategy");
+        throw new Error(`Failed to get strategy: ${result.error}`);
       }
 
       return this.parseStrategy(simulationReturnValue(result));
     } catch (error: any) {
-      throw new RebalanceError(
-        `Failed to get strategy: ${error.message}`,
-        "GET_STRATEGY_ERROR",
-      );
+      throw wrapRebalanceFailure(error, "Failed to get strategy", "GET_STRATEGY_ERROR");
     }
   }
 
@@ -418,21 +419,18 @@ export class RebalancerClient extends EventEmitter {
             networkPassphrase: this.getNetworkPassphrase(),
           },
         )
-          .addOperation(            this.contract.call("get_history", u32Arg(limit)))
+          .addOperation(this.contract.call("get_history", u32Arg(limit)))
           .setTimeout(30)
           .build(),
       );
 
       if (SorobanRpc.Api.isSimulationError(result)) {
-        throw new Error("Failed to get history");
+        throw new Error(`Failed to get history: ${result.error}`);
       }
 
       return this.parseHistory(simulationReturnValue(result));
     } catch (error: any) {
-      throw new RebalanceError(
-        `Failed to get history: ${error.message}`,
-        "GET_HISTORY_ERROR",
-      );
+      throw wrapRebalanceFailure(error, "Failed to get history", "GET_HISTORY_ERROR");
     }
   }
 
@@ -471,16 +469,13 @@ export class RebalancerClient extends EventEmitter {
       );
 
       if (SorobanRpc.Api.isSimulationError(result)) {
-        throw new Error('Failed to get history page');
+        throw new Error(`Failed to get history page: ${result.error}`);
       }
 
       return this.parseHistory(simulationReturnValue(result));
     } catch (error: any) {
       if (error instanceof RebalanceError && error.code === 'INVALID_PAGINATION') throw error;
-      throw new RebalanceError(
-        `Failed to get history page: ${error.message}`,
-        'GET_HISTORY_PAGE_ERROR',
-      );
+      throw wrapRebalanceFailure(error, 'Failed to get history page', 'GET_HISTORY_PAGE_ERROR');
     }
   }
 
@@ -503,7 +498,7 @@ export class RebalancerClient extends EventEmitter {
       );
 
       if (SorobanRpc.Api.isSimulationError(result)) {
-        throw new Error('Failed to get history count');
+        throw new Error(`Failed to get history count: ${result.error}`);
       }
 
       const count = Number(scValToNative(simulationReturnValue(result)));
@@ -512,10 +507,7 @@ export class RebalancerClient extends EventEmitter {
       }
       return count;
     } catch (error: any) {
-      throw new RebalanceError(
-        `Failed to get history count: ${error.message}`,
-        'GET_HISTORY_COUNT_ERROR',
-      );
+      throw wrapRebalanceFailure(error, 'Failed to get history count', 'GET_HISTORY_COUNT_ERROR');
     }
   }
 
@@ -544,15 +536,12 @@ export class RebalancerClient extends EventEmitter {
       );
 
       if (SorobanRpc.Api.isSimulationError(result)) {
-        throw new Error("Failed to get current allocations");
+        throw new Error(`Failed to get current allocations: ${result.error}`);
       }
 
       return this.parseAllocations(simulationReturnValue(result));
     } catch (error: any) {
-      throw new RebalanceError(
-        `Failed to get allocations: ${error.message}`,
-        "GET_ALLOCATIONS_ERROR",
-      );
+      throw wrapRebalanceFailure(error, "Failed to get allocations", "GET_ALLOCATIONS_ERROR");
     }
   }
 
@@ -587,15 +576,12 @@ export class RebalancerClient extends EventEmitter {
       );
 
       if (SorobanRpc.Api.isSimulationError(result)) {
-        throw new Error("Failed to calculate impermanent loss");
+        throw new Error(`Failed to calculate impermanent loss: ${result.error}`);
       }
 
       return Number(simulationReturnValue(result));
     } catch (error: any) {
-      throw new RebalanceError(
-        `IL calculation failed: ${error.message}`,
-        "IL_CALCULATION_ERROR",
-      );
+      throw wrapRebalanceFailure(error, "IL calculation failed", "IL_CALCULATION_ERROR");
     }
   }
 
@@ -629,7 +615,6 @@ export class RebalancerClient extends EventEmitter {
         amountA: (p.amountA * BigInt(shiftFraction)) / 100n,
         amountB: (p.amountB * BigInt(shiftFraction)) / 100n,
       }));
-      const proposals = await this.analyzeRebalanceOpportunities(strategyId);
 
       // Calculate expected APY improvement
       let totalApyImprovement = 0;
@@ -657,10 +642,7 @@ export class RebalancerClient extends EventEmitter {
         riskAssessment,
       };
     } catch (error: any) {
-      throw new RebalanceError(
-        `Simulation failed: ${error.message}`,
-        "SIMULATION_ERROR",
-      );
+      throw wrapRebalanceFailure(error, "Simulation failed", "SIMULATION_ERROR");
     }
   }
 
@@ -676,34 +658,29 @@ export class RebalancerClient extends EventEmitter {
     reason?: PauseReason,
     reasonDetails?: string,
     options?: TransactionOptions,
-    reason?: PauseReason,
-    reasonDetails?: string,
   ): Promise<TransactionResult> {
     try {
-      const account = await this.server.getAccount(adminKeyPair.publicKey());
+      const publicKey = await this.resolvePublicKey(adminKeyPair);
+      const account = await this.server.getAccount(publicKey);
 
       const tx = new TransactionBuilder(account, {
         fee: options?.gasLimit ? `${options.gasLimit}` : BASE_FEE,
         networkPassphrase: this.getNetworkPassphrase(),
       })
         .addOperation(
-          this.contract.call("pause", addressArg(adminKeyPair.publicKey())),
+          this.contract.call("pause", addressArg(publicKey)),
         )
         .setTimeout(options?.timeout || 30)
         .build();
 
-      const signedTx = adminKeyPair.sign(tx);
-      if (options?.rpcHealthCheck) {
-        await checkRpcHealth(this.server, options.rpcHealthCheck);
-      }
-      const result = await this.server.sendTransaction(signedTx);
-
-      const transactionResult: TransactionResult = {
-        hash: result.hash,
-        success: result.status !== "ERROR",
-        gasUsed: 0,
-        error: submissionError(result),
-      };
+      const signedTx = await this.signTransaction(adminKeyPair, tx);
+      const transactionResult = await this.submitTransaction(
+        "pause",
+        publicKey,
+        { reason, reasonDetails },
+        signedTx,
+        options,
+      );
 
       if (transactionResult.success && reason) {
         this.emitPauseEvent(reason, reasonDetails);
@@ -711,7 +688,7 @@ export class RebalancerClient extends EventEmitter {
 
       return transactionResult;
     } catch (error: any) {
-      throw new RebalanceError(`Pause failed: ${error.message}`, "PAUSE_ERROR");
+      throw wrapRebalanceFailure(error, "Pause failed", "PAUSE_ERROR");
     }
   }
 
@@ -723,35 +700,29 @@ export class RebalancerClient extends EventEmitter {
     options?: TransactionOptions,
   ): Promise<TransactionResult> {
     try {
-      const account = await this.server.getAccount(adminKeyPair.publicKey());
+      const publicKey = await this.resolvePublicKey(adminKeyPair);
+      const account = await this.server.getAccount(publicKey);
 
       const tx = new TransactionBuilder(account, {
         fee: options?.gasLimit ? `${options.gasLimit}` : BASE_FEE,
         networkPassphrase: this.getNetworkPassphrase(),
       })
         .addOperation(
-          this.contract.call("unpause", addressArg(adminKeyPair.publicKey())),
+          this.contract.call("unpause", addressArg(publicKey)),
         )
         .setTimeout(options?.timeout || 30)
         .build();
 
-      const signedTx = adminKeyPair.sign(tx);
-      if (options?.rpcHealthCheck) {
-        await checkRpcHealth(this.server, options.rpcHealthCheck);
-      }
-      const result = await this.server.sendTransaction(signedTx);
-
-      return {
-        hash: result.hash,
-        success: result.status !== "ERROR",
-        gasUsed: 0,
-        error: submissionError(result),
-      };
-    } catch (error: any) {
-      throw new RebalanceError(
-        `Unpause failed: ${error.message}`,
-        "UNPAUSE_ERROR",
+      const signedTx = await this.signTransaction(adminKeyPair, tx);
+      return await this.submitTransaction(
+        "unpause",
+        publicKey,
+        {},
+        signedTx,
+        options,
       );
+    } catch (error: any) {
+      throw wrapRebalanceFailure(error, "Unpause failed", "UNPAUSE_ERROR");
     }
   }
 
@@ -779,22 +750,15 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
-      if (options?.rpcHealthCheck) {
-        await checkRpcHealth(this.server, options.rpcHealthCheck);
-      }
-      const result = await this.server.sendTransaction(signedTx);
-
-      return {
-        hash: result.hash,
-        success: result.status !== "ERROR",
-        gasUsed: 0,
-        error: submissionError(result),
-      };
-    } catch (error: any) {
-      throw new RebalanceError(
-        `Set APY keepers failed: ${error.message}`,
-        "SET_APY_KEEPERS_ERROR",
+      return await this.submitTransaction(
+        "set_apy_keepers",
+        publicKey,
+        { keepers },
+        signedTx,
+        options,
       );
+    } catch (error: any) {
+      throw wrapRebalanceFailure(error, "Set APY keepers failed", "SET_APY_KEEPERS_ERROR");
     }
   }
 
@@ -815,16 +779,13 @@ export class RebalancerClient extends EventEmitter {
       );
 
       if (SorobanRpc.Api.isSimulationError(result)) {
-        throw new Error("Failed to get APY keepers");
+        throw new Error(`Failed to get APY keepers: ${result.error}`);
       }
 
       const data = scValToNative(simulationReturnValue(result)) as string[];
       return Array.isArray(data) ? data : [];
     } catch (error: any) {
-      throw new RebalanceError(
-        `Failed to get APY keepers: ${error.message}`,
-        "GET_APY_KEEPERS_ERROR",
-      );
+      throw wrapRebalanceFailure(error, "Failed to get APY keepers", "GET_APY_KEEPERS_ERROR");
     }
   }
 
@@ -860,22 +821,15 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(keeperKeyPair, tx);
-      if (options?.rpcHealthCheck) {
-        await checkRpcHealth(this.server, options.rpcHealthCheck);
-      }
-      const result = await this.server.sendTransaction(signedTx);
-
-      return {
-        hash: result.hash,
-        success: result.status !== "ERROR",
-        gasUsed: 0,
-        error: submissionError(result),
-      };
-    } catch (error: any) {
-      throw new RebalanceError(
-        `Update pool APY failed: ${error.message}`,
-        "UPDATE_POOL_APY_ERROR",
+      return await this.submitTransaction(
+        "update_pool_apy",
+        publicKey,
+        { poolId: poolId.toString(), apyBps },
+        signedTx,
+        options,
       );
+    } catch (error: any) {
+      throw wrapRebalanceFailure(error, "Update pool APY failed", "UPDATE_POOL_APY_ERROR");
     }
   }
 
@@ -898,15 +852,12 @@ export class RebalancerClient extends EventEmitter {
       );
 
       if (SorobanRpc.Api.isSimulationError(result)) {
-        throw new Error("Failed to get pool APY");
+        throw new Error(`Failed to get pool APY: ${result.error}`);
       }
 
       return Number(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
-      throw new RebalanceError(
-        `Failed to get pool APY: ${error.message}`,
-        "GET_POOL_APY_ERROR",
-      );
+      throw wrapRebalanceFailure(error, "Failed to get pool APY", "GET_POOL_APY_ERROR");
     }
   }
 
@@ -931,7 +882,7 @@ export class RebalancerClient extends EventEmitter {
       );
 
       if (SorobanRpc.Api.isSimulationError(result)) {
-        throw new Error("Failed to get pool APY record");
+        throw new Error(`Failed to get pool APY record: ${result.error}`);
       }
 
       const record = scValToNative(simulationReturnValue(result)) as any;
@@ -945,10 +896,7 @@ export class RebalancerClient extends EventEmitter {
         updatedBy: new Address(record.updated_by).toString(),
       };
     } catch (error: any) {
-      throw new RebalanceError(
-        `Failed to get pool APY record: ${error.message}`,
-        "GET_POOL_APY_RECORD_ERROR",
-      );
+      throw wrapRebalanceFailure(error, "Failed to get pool APY record", "GET_POOL_APY_RECORD_ERROR");
     }
   }
 
@@ -965,29 +913,25 @@ export class RebalancerClient extends EventEmitter {
         networkPassphrase: this.getNetworkPassphrase(),
       })
         .addOperation(
-          this.contract.call("register_known_pool", publicKey, poolId.toString()),
-          this.contract.call("set_max_apy_age", addressArg(publicKey), u64Arg(maxAge)),
+          this.contract.call(
+            "register_known_pool",
+            addressArg(publicKey),
+            addressArg(poolId),
+          ),
         )
         .setTimeout(options?.timeout || 30)
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
-      if (options?.rpcHealthCheck) {
-        await checkRpcHealth(this.server, options.rpcHealthCheck);
-      }
-      const result = await this.server.sendTransaction(signedTx);
-
-      return {
-        hash: result.hash,
-        success: result.status !== "ERROR",
-        gasUsed: 0,
-        error: submissionError(result),
-      };
-    } catch (error: any) {
-      throw new RebalanceError(
-        `Register known pool failed: ${error.message}`,
-        "REGISTER_KNOWN_POOL_ERROR",
+      return await this.submitTransaction(
+        "register_known_pool",
+        publicKey,
+        { poolId: poolId.toString() },
+        signedTx,
+        options,
       );
+    } catch (error: any) {
+      throw wrapRebalanceFailure(error, "Register known pool failed", "REGISTER_KNOWN_POOL_ERROR");
     }
   }
 
@@ -1004,25 +948,25 @@ export class RebalancerClient extends EventEmitter {
         networkPassphrase: this.getNetworkPassphrase(),
       })
         .addOperation(
-          this.contract.call("unregister_known_pool", publicKey, poolId.toString()),
+          this.contract.call(
+            "unregister_known_pool",
+            addressArg(publicKey),
+            addressArg(poolId),
+          ),
         )
         .setTimeout(options?.timeout || 30)
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
-      const result = await this.server.sendTransaction(signedTx);
-
-      return {
-        hash: result.hash,
-        success: result.status === "SUCCESS",
-        gasUsed: 0,
-        error: result.status === "ERROR" ? result.errorResult : undefined,
-      };
-    } catch (error: any) {
-      throw new RebalanceError(
-        `Unregister known pool failed: ${error.message}`,
-        "UNREGISTER_KNOWN_POOL_ERROR",
+      return await this.submitTransaction(
+        "unregister_known_pool",
+        publicKey,
+        { poolId: poolId.toString() },
+        signedTx,
+        options,
       );
+    } catch (error: any) {
+      throw wrapRebalanceFailure(error, "Unregister known pool failed", "UNREGISTER_KNOWN_POOL_ERROR");
     }
   }
 
@@ -1038,20 +982,20 @@ export class RebalancerClient extends EventEmitter {
             networkPassphrase: this.getNetworkPassphrase(),
           },
         )
-          .addOperation(this.contract.call("is_known_pool", poolId.toString()))
+          .addOperation(this.contract.call("is_known_pool", addressArg(poolId)))
           .build(),
       );
 
       if (result.result?.status !== "SUCCESS") {
-        throw new Error("Failed to check known pool");
+        const simulationError = (result as { error?: string }).error;
+        throw new Error(
+          `Failed to check known pool${simulationError ? `: ${simulationError}` : ''}`,
+        );
       }
 
       return Boolean(scValToNative(result.result.returnValue));
     } catch (error: any) {
-      throw new RebalanceError(
-        `Failed to check known pool: ${error.message}`,
-        "IS_KNOWN_POOL_ERROR",
-      );
+      throw wrapRebalanceFailure(error, "Failed to check known pool", "IS_KNOWN_POOL_ERROR");
     }
   }
 
@@ -1072,21 +1016,16 @@ export class RebalancerClient extends EventEmitter {
       );
 
       if (result.result?.status !== "SUCCESS") {
-        throw new Error("Failed to get known pools");
+        const simulationError = (result as { error?: string }).error;
+        throw new Error(
+          `Failed to get known pools${simulationError ? `: ${simulationError}` : ''}`,
+        );
       }
 
       const pools = scValToNative(result.result.returnValue) as any[];
       return Array.isArray(pools) ? pools.map((pool) => pool.toString()) : [];
-      if (SorobanRpc.Api.isSimulationError(result)) {
-        throw new Error("Failed to get max APY age");
-      }
-
-      return Number(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
-      throw new RebalanceError(
-        `Failed to get known pools: ${error.message}`,
-        "GET_KNOWN_POOLS_ERROR",
-      );
+      throw wrapRebalanceFailure(error, "Failed to get known pools", "GET_KNOWN_POOLS_ERROR");
     }
   }
 
@@ -1103,27 +1042,25 @@ export class RebalancerClient extends EventEmitter {
         networkPassphrase: this.getNetworkPassphrase(),
       })
         .addOperation(
-          this.contract.call("set_max_apy_age", publicKey, maxAge.toString()),
+          this.contract.call(
+            "set_max_apy_age",
+            addressArg(publicKey),
+            u64Arg(maxAge),
+          ),
         )
         .setTimeout(options?.timeout || 30)
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
-      const result = await this.server.sendTransaction(signedTx);
-
-      const transactionResult: TransactionResult = {
-        hash: result.hash,
-        success: result.status === "SUCCESS",
-        gasUsed: 0,
-        error: result.status === "ERROR" ? result.errorResult : undefined,
-      };
-
-      return transactionResult;
-    } catch (error: any) {
-      throw new RebalanceError(
-        `Set max APY age failed: ${error.message}`,
-        "SET_MAX_APY_AGE_ERROR",
+      return await this.submitTransaction(
+        "set_max_apy_age",
+        publicKey,
+        { maxAge },
+        signedTx,
+        options,
       );
+    } catch (error: any) {
+      throw wrapRebalanceFailure(error, "Set max APY age failed", "SET_MAX_APY_AGE_ERROR");
     }
   }
 
@@ -1144,27 +1081,48 @@ export class RebalancerClient extends EventEmitter {
       );
 
       if (result.result?.status !== "SUCCESS") {
-        throw new Error("Failed to get max APY age");
+        const simulationError = (result as { error?: string }).error;
+        throw new Error(
+          `Failed to get max APY age${simulationError ? `: ${simulationError}` : ''}`,
+        );
       }
 
       return Number(scValToNative(result.result.returnValue));
     } catch (error: any) {
-      throw new RebalanceError(
-        `Failed to get max APY age: ${error.message}`,
+      throw wrapRebalanceFailure(
+        error,
+        "Failed to get max APY age",
         "GET_MAX_APY_AGE_ERROR",
+      );
+    }
+  }
+
+  async isApyFresh(poolId: Address | string): Promise<boolean> {
+    try {
+      const result = await this.server.simulateTransaction(
+        new TransactionBuilder(
+          await this.server.getAccount(
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+          ),
+          {
+            fee: BASE_FEE,
+            networkPassphrase: this.getNetworkPassphrase(),
+          },
+        )
           .addOperation(this.contract.call("is_apy_fresh", addressArg(poolId)))
           .setTimeout(30)
           .build(),
       );
 
       if (SorobanRpc.Api.isSimulationError(result)) {
-        throw new Error("Failed to check APY freshness");
+        throw new Error(`Failed to check APY freshness: ${result.error}`);
       }
 
       return Boolean(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
-      throw new RebalanceError(
-        `Freshness check failed: ${error.message}`,
+      throw wrapRebalanceFailure(
+        error,
+        "Freshness check failed",
         "FRESHNESS_CHECK_ERROR",
       );
     }
@@ -1196,6 +1154,116 @@ export class RebalancerClient extends EventEmitter {
     };
     this.emit('unpause', event);
     this.emit('rebalanceEvent', event);
+  }
+
+  private async submitTransaction(
+    operation: string,
+    signer: string,
+    args: unknown,
+    transaction: Transaction,
+    options?: TransactionOptions,
+  ): Promise<TransactionResult> {
+    const timeoutMs = options?.confirmationTimeoutMs ?? this.confirmationTimeoutMs;
+    const pollIntervalMs =
+      options?.confirmationPollIntervalMs ?? this.confirmationPollIntervalMs;
+    validateConfirmationTiming(timeoutMs, pollIntervalMs);
+
+    const intent = {
+      contractId: this.contract.address().toString(),
+      operation,
+      signer,
+      args,
+    };
+
+    return this.intentCoordinator.run(intent, async () => {
+      const healthCheck = options?.rpcHealthCheck ?? this.defaultRpcHealthCheck;
+      if (healthCheck) {
+        await checkRpcHealth(this.server, healthCheck);
+      }
+
+      const sendResult = await this.server.sendTransaction(transaction);
+      const status = sendResult.status as string;
+
+      if (sendResult.status === 'ERROR') {
+        return buildTransactionResult({
+          hash: sendResult.hash,
+          sendResponse: sendResult,
+          transaction,
+          success: false,
+          status,
+          error: xdrToBase64(sendResult.errorResult) ?? 'Transaction submission failed',
+        });
+      }
+
+      if (status === 'TRY_AGAIN_LATER') {
+        return buildTransactionResult({
+          hash: sendResult.hash,
+          sendResponse: sendResult,
+          transaction,
+          success: false,
+          status,
+          code: 'TRY_AGAIN_LATER',
+          error: 'The RPC asked us to retry later (status TRY_AGAIN_LATER).',
+        });
+      }
+
+      if (status === 'SUCCESS') {
+        return buildTransactionResult({
+          hash: sendResult.hash,
+          sendResponse: sendResult,
+          transaction,
+          success: true,
+          status,
+        });
+      }
+
+      if (options?.skipConfirmation) {
+        return buildTransactionResult({
+          hash: sendResult.hash,
+          sendResponse: sendResult,
+          transaction,
+          success: true,
+          status,
+        });
+      }
+
+      const confirmation = await confirmTransactionWithResult(
+        this.server,
+        sendResult.hash,
+        { timeoutMs, intervalMs: pollIntervalMs },
+      );
+
+      if (confirmation.timedOut || !confirmation.response) {
+        return buildTransactionResult({
+          hash: sendResult.hash,
+          sendResponse: sendResult,
+          transaction,
+          success: false,
+          status: 'TIMEOUT',
+          timedOut: true,
+          timeoutMs,
+          code: 'CONFIRMATION_TIMEOUT',
+          error: `Timed out after ${timeoutMs}ms waiting for transaction ${sendResult.hash}`,
+        });
+      }
+
+      const response = confirmation.response;
+      const confirmedStatus = response.status as string;
+      const success = response.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS;
+      return buildTransactionResult({
+        hash: sendResult.hash,
+        sendResponse: sendResult,
+        getResponse: response,
+        transaction,
+        success,
+        status: confirmedStatus,
+        error: success
+          ? undefined
+          : confirmedStatus === SorobanRpc.Api.GetTransactionStatus.FAILED
+            ? 'The transaction was included but failed on chain.'
+            : `Unexpected confirmation status: ${confirmedStatus}`,
+      });
+    });
   }
 
   // Helper methods
@@ -1301,19 +1369,10 @@ export class RebalancerClient extends EventEmitter {
         expectedApyImprovement,
         estimatedGasCost: BigInt(item.estimated_gas_cost),
         timestamp: Number(item.timestamp),
+        postRebalanceIlBps: Number(item.post_rebalance_il_bps),
         selectionReason,
       };
     });
-    return data.map((item) => ({
-      fromPool: new Address(item.from_pool),
-      toPool: new Address(item.to_pool),
-      amountA: BigInt(item.amount_a),
-      amountB: BigInt(item.amount_b),
-      expectedApyImprovement: Number(item.expected_apy_improvement),
-      estimatedGasCost: BigInt(item.estimated_gas_cost),
-      timestamp: Number(item.timestamp),
-      postRebalanceIlBps: Number(item.post_rebalance_il_bps),
-    }));
   }
 
   private parseStrategies(returnValue: xdr.ScVal): RebalanceStrategy[] {
