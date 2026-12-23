@@ -233,6 +233,7 @@ describe('RewardDashboard rewards panel', () => {
   ])('boundary: %s announces the empty state once', (_label, pendingRewards) => {
     render(<RewardDashboard {...rewardProps} pendingRewards={pendingRewards} />);
     expect(screen.getByRole('status')).toHaveTextContent(/no pending rewards/i);
+    expect(screen.getByText('No pending rewards for this vault.')).toBeInTheDocument();
     expect(screen.queryByRole('table')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Select All' })).toBeDisabled();
   });

@@ -492,7 +492,9 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                 </div>
                 <h4>Pending rewards by token</h4>
                 {pendingRewards.length === 0 ? (
-                    <p className="no-rewards">{noRewardsText}</p>
+                    <p className="no-rewards">
+                        {rewardsUnknown ? noRewardsText : 'No pending rewards for this vault.'}
+                    </p>
                 ) : (
                     <div className="rewards-table-container">
                         <table className="rewards-table">
