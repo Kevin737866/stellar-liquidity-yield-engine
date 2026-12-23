@@ -95,6 +95,32 @@ export interface WaitForTransactionOptions {
   signal?: AbortSignal;
 }
 
+/** Typed error raised when bounded confirmation polling reaches its deadline. */
+export class ConfirmationTimeoutError extends Error {
+  readonly code = 'CONFIRMATION_TIMEOUT' as const;
+  readonly timedOut = true as const;
+
+  constructor(
+    public readonly hash: string,
+    public readonly timeoutMs: number,
+    message = `Timed out after ${timeoutMs}ms waiting for transaction ${hash}`,
+  ) {
+    super(message);
+    this.name = 'ConfirmationTimeoutError';
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+export interface TransactionConfirmationResult {
+  confirmed: boolean;
+  timedOut: boolean;
+  hash: string;
+  timeoutMs: number;
+  intervalMs: number;
+  code?: 'CONFIRMATION_TIMEOUT';
+  response?: SorobanRpc.Api.GetTransactionResponse;
+}
+
 /**
  * Validate confirmation timeout and poll interval values.
  * Rejects non-finite or non-positive values so callers fail fast on invalid config.
@@ -106,6 +132,47 @@ export function validateConfirmationTiming(timeoutMs: number, intervalMs: number
   if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
     throw new Error(`Invalid confirmation poll intervalMs: ${intervalMs}. Must be a positive finite number.`);
   }
+}
+
+function isConfirmationTimeoutError(error: unknown): error is ConfirmationTimeoutError {
+  return (
+    error instanceof ConfirmationTimeoutError ||
+    (typeof error === 'object' &&
+      error !== null &&
+      (error as { code?: unknown }).code === 'CONFIRMATION_TIMEOUT')
+  );
+}
+
+export { isConfirmationTimeoutError };
+
+async function pollTransaction(
+  server: SorobanRpc.Server,
+  hash: string,
+  timeoutMs: number,
+  intervalMs: number,
+  signal?: AbortSignal,
+): Promise<SorobanRpc.Api.GetTransactionResponse | null> {
+  validateConfirmationTiming(timeoutMs, intervalMs);
+  const deadline = Date.now() + timeoutMs;
+
+  while (Date.now() < deadline) {
+    throwIfAborted(signal);
+    try {
+      const result = await server.getTransaction(hash);
+      if (result && (result as any).status !== 'NOT_FOUND') {
+        return result;
+      }
+    } catch {
+      // Transaction not yet found; keep polling until the bounded deadline.
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleepWithSignal(Math.min(intervalMs, remaining), signal);
+  }
+
+  throwIfAborted(signal);
+  return null;
 }
 
 /**
@@ -159,26 +226,50 @@ export async function waitForTransaction(
 ): Promise<SorobanRpc.Api.GetTransactionResponse> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_CONFIRMATION_TIMEOUT_MS;
   const intervalMs = options.intervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
-  validateConfirmationTiming(timeoutMs, intervalMs);
+  const result = await pollTransaction(server, hash, timeoutMs, intervalMs, options.signal);
+  if (result) return result;
 
-  const deadline = Date.now() + timeoutMs;
+  logSkippedContractCall({
+    reason: 'timeout',
+    context: { hash, timeoutMs, intervalMs },
+  });
+  throw new ConfirmationTimeoutError(hash, timeoutMs);
+}
 
-  while (Date.now() < deadline) {
-    throwIfAborted(options.signal);
-    try {
-      const result = await server.getTransaction(hash);
-      if (result && (result as any).status !== 'NOT_FOUND') {
-        return result;
-      }
-    } catch {
-      // Transaction not yet found; keep polling until deadline.
-    }
-    await sleepWithSignal(intervalMs, options.signal);
+/**
+ * Bounded confirmation polling that returns an explicit timeout result instead
+ * of throwing. Callers that need throw semantics should use
+ * {@link waitForTransaction}.
+ */
+export async function confirmTransactionWithResult(
+  server: SorobanRpc.Server,
+  hash: string,
+  options: WaitForTransactionOptions = {},
+): Promise<TransactionConfirmationResult> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_CONFIRMATION_TIMEOUT_MS;
+  const intervalMs = options.intervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
+  const response = await pollTransaction(server, hash, timeoutMs, intervalMs, options.signal);
+  if (response) {
+    return {
+      confirmed: true,
+      timedOut: false,
+      hash,
+      timeoutMs,
+      intervalMs,
+      response,
+    };
   }
 
   logSkippedContractCall({
     reason: 'timeout',
     context: { hash, timeoutMs, intervalMs },
   });
-  throw new Error(`Timed out after ${timeoutMs}ms waiting for transaction ${hash}`);
+  return {
+    confirmed: false,
+    timedOut: true,
+    code: 'CONFIRMATION_TIMEOUT',
+    hash,
+    timeoutMs,
+    intervalMs,
+  };
 }

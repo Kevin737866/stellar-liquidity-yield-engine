@@ -1,11 +1,34 @@
 // Utility functions for the Stellar Liquidity Yield Engine SDK
 
-export { checkRpcHealth, RpcHealthCheckError, waitForTransaction } from './transaction';
+export {
+  checkRpcHealth,
+  RpcHealthCheckError,
+  ConfirmationTimeoutError,
+  waitForTransaction,
+  confirmTransactionWithResult,
+  isConfirmationTimeoutError,
+} from './transaction';
 export type {
   RpcHealthCheckOptions,
   RpcHealthCheckReport,
   WaitForTransactionOptions,
+  TransactionConfirmationResult,
 } from './transaction';
+
+export {
+  TransactionIntentCoordinator,
+  canonicalizeTransactionIntentValue,
+  createTransactionIntentKey,
+  createTransactionIntentFromTransaction,
+} from './transactionIntent';
+export type { TransactionIntent } from './transactionIntent';
+
+export {
+  buildTransactionResult,
+  extractTransactionMetadata,
+  xdrToBase64,
+} from './transactionMetadata';
+export type { BuildTransactionResultInput } from './transactionMetadata';
 
 export {
   withRetry,

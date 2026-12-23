@@ -24,6 +24,7 @@ export * from './keeperBackoff';
 export * from './compatibility';
 export * from './rpcTelemetry';
 export * from './logRedaction';
+export * from './errors';
 export * from './types';
 export { VaultClient } from './vaultClient';
 export { RebalancerClient } from './rebalancer';
@@ -190,7 +191,7 @@ export type {
   StoredEntry,
 } from './storageMigrationCompat';
 
-// TEMP-VERIFY-DISABLED (pre-existing syntax error unrelated to this change, restored after check): export { AutoRebalancer, runScheduledRebalancer } from './bots/autoRebalancer';
+export { AutoRebalancer, runScheduledRebalancer } from './bots/autoRebalancer';
 
 // Governance SDK exports
 export {
@@ -202,6 +203,7 @@ export {
   summarizeGovernanceParticipation,
   type GovernanceProposal,
   type SubmitTransactionOptions,
+  type SubmittedTransaction,
   type ProposalPage,
   type CallData,
   type LockInfo,

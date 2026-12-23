@@ -389,6 +389,7 @@ export interface ListenerConfig {
    * payload shape.
    */
   strictSchemaVersion?: boolean;
+  /**
    * Maximum size, in UTF-8 bytes, of a single event's `topic` + `value`
    * payload. Events larger than this are dropped before any decoding or
    * handler dispatch and counted in {@link ContractEventListener.getHealth}.
@@ -576,6 +577,104 @@ export type PollResult =
       /** The underlying error. */
       error: Error;
     };
+
+// ---------------------------------------------------------------------------
+// Bounded replay
+// ---------------------------------------------------------------------------
+
+/** Why a bounded replay request was rejected. */
+export type ReplayErrorCode = 'invalid_range' | 'range_too_large' | 'aborted';
+
+/**
+ * Raised when a {@link ContractEventListener.replay} request cannot run.
+ *
+ * Replay failures are configuration/programming mistakes, so they reject the
+ * call rather than going through the poll error handler.
+ */
+export class ReplayRangeError extends Error {
+  readonly code: ReplayErrorCode;
+
+  constructor(code: ReplayErrorCode, message: string) {
+    super(message);
+    this.name = 'ReplayRangeError';
+    this.code = code;
+  }
+}
+
+/** A bounded ledger range to replay through the registered handlers. */
+export interface ReplayOptions {
+  /** First ledger to replay (inclusive). */
+  fromLedger: number;
+  /** Last ledger to replay (inclusive). */
+  toLedger: number;
+  /** Events requested per page. Defaults to the listener's `pageSize`. */
+  pageSize?: number;
+  /** Contract addresses to deliver events from. */
+  contractAddresses?: string[];
+  /** Stop after this many events have been considered. */
+  maxEvents?: number;
+  /** Abort the replay between pages. */
+  signal?: AbortSignal;
+}
+
+/** Outcome of a bounded replay. */
+export interface ReplayResult {
+  fromLedger: number;
+  toLedger: number;
+  pages: number;
+  eventsProcessed: number;
+  eventsDispatched: number;
+  eventsSkipped: number;
+  eventsOversized: number;
+  lastLedger: number;
+  completed: boolean;
+}
+
+interface NormalizedReplayOptions {
+  fromLedger: number;
+  toLedger: number;
+  pageSize: number;
+  contractAddresses?: string[];
+  maxEvents?: number;
+  signal?: AbortSignal;
+}
+
+interface DispatchSummary {
+  highestLedger: number;
+  processed: number;
+  dispatched: number;
+  skipped: number;
+  oversized: number;
+}
+
+// ---------------------------------------------------------------------------
+// Health status
+// ---------------------------------------------------------------------------
+
+export type SubscriptionHealthStatus = 'idle' | 'healthy' | 'degraded' | 'stopped';
+
+export interface EventSubscriptionHealth {
+  status: SubscriptionHealthStatus;
+  running: boolean;
+  persistent: boolean;
+  cursor: number;
+  lastProcessedLedger: number;
+  pagingCursor: string | null;
+  lastPollAt: number | null;
+  lastSuccessAt: number | null;
+  lastErrorAt: number | null;
+  lastError: { message: string; ledger: number } | null;
+  consecutiveFailures: number;
+  polls: { attempted: number; succeeded: number; failed: number };
+  events: {
+    processed: number;
+    dispatched: number;
+    skipped: number;
+    oversized: number;
+  };
+  maxEventPayloadBytes: number;
+  restoredFromLedger: number | null;
+}
 
 // ---------------------------------------------------------------------------
 // Topic prefix matching & validation
@@ -1130,6 +1229,8 @@ export class ContractEventListener {
   /** Schema version stamped on events that do not declare one. */
   get schemaVersion(): number {
     return this.defaultSchemaVersion;
+  }
+
   // ---------------------------------------------------------------------------
   // Health
   // ---------------------------------------------------------------------------
@@ -1404,6 +1505,9 @@ export class ContractEventListener {
    * fetch, dispatch and persist.
    */
   private async runPoll(): Promise<PollResult> {
+    this.stats.pollsAttempted += 1;
+    this.lastPollAt = this.now();
+
     if (this._state === 'error') {
       this.transitionState('recovering', 'recovery_attempt');
     }
@@ -1414,13 +1518,25 @@ export class ContractEventListener {
       const response = await this.source.getEvents(request);
       const eventsProcessed = response.events.length;
       this.processResponse(response);
+      const checkpoint = this.getCheckpoint();
       const persisted = await this.persistIfEnabled();
+      this.latestCheckpoint = this.cloneCheckpoint(checkpoint);
+      this.emitCheckpoint(checkpoint);
+      this.stats.pollsSucceeded += 1;
+      this.consecutiveFailures = 0;
+      this.lastSuccessAt = this.now();
+      this.lastErrorInfo = null;
       if (persisted && (this._state === 'recovering' || this._state === 'error')) {
         this._consecutiveErrors = 0;
         this._lastError = null;
         this.transitionState(this.isRunning ? 'running' : 'idle', 'recovered');
       }
-      return { status: 'ok', eventsProcessed, nextLedger: this.cursor };
+      return {
+        status: 'ok',
+        eventsProcessed,
+        nextLedger: this.cursor,
+        checkpoint: this.cloneCheckpoint(checkpoint),
+      };
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
       this.recordFailure(error);
@@ -1493,6 +1609,38 @@ export class ContractEventListener {
     }
   }
 
+  private buildCheckpointMetadata(
+    baseMetadata?: Record<string, string | number | boolean>,
+  ): Record<string, string | number | boolean> | undefined {
+    const merged: Record<string, string | number | boolean> = {
+      ...(baseMetadata ?? {}),
+      ...(this.config.checkpointMetadata ?? {}),
+    };
+    if (this.pagingCursor !== null) {
+      merged[EVENT_CURSOR_KEY] = this.pagingCursor;
+    } else {
+      delete merged[EVENT_CURSOR_KEY];
+    }
+    return Object.keys(merged).length > 0 ? merged : undefined;
+  }
+
+  private cloneCheckpoint(checkpoint: KeeperCheckpoint): KeeperCheckpoint {
+    return {
+      ...checkpoint,
+      ...(checkpoint.metadata ? { metadata: { ...checkpoint.metadata } } : {}),
+    };
+  }
+
+  private emitCheckpoint(checkpoint: KeeperCheckpoint): void {
+    this.checkpointHandlers.forEach((handler) => {
+      try {
+        handler(this.cloneCheckpoint(checkpoint));
+      } catch (err) {
+        this.emitError(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
   private recordErrorState(error: Error, reason: ListenerStateTransitionReason): void {
     this._consecutiveErrors += 1;
     this._lastError = error;
@@ -1556,6 +1704,9 @@ export class ContractEventListener {
     // Push address filtering down to the RPC layer when we have an allow-list.
     if (allowed.size > 0) {
       filter.contractIds = [...allowed];
+    }
+    if (this.topicPrefixes.length > 0 && filter.topics === undefined) {
+      filter.topics = this.topicPrefixes.map((prefix) => [...prefix, '**']);
     }
 
     return filter;
@@ -1633,6 +1784,7 @@ export class ContractEventListener {
 
       // SDK-level guard: drop events that do not match any configured topic prefix.
       if (!this.matchesTopicFilter(raw.topic)) {
+        skipped += 1;
         this.logSkipped('topic_filtered', raw, null);
         continue;
       }
@@ -1641,9 +1793,8 @@ export class ContractEventListener {
       if (schemaVersion === null) {
         // The event passed the address filter but its payload schema is not
         // usable. Count it as consumed so a full page cannot replay it.
-        if (raw.ledger > highestEventLedger) {
-          highestEventLedger = raw.ledger;
-        }
+        if (raw.ledger > highestLedger) highestLedger = raw.ledger;
+        skipped += 1;
         this.logSkipped('unsupported_schema_version', raw, null);
         continue;
       }
@@ -1664,9 +1815,7 @@ export class ContractEventListener {
       // Attempt typed dispatch.
       const name = this.extractEventName(raw);
       if (name !== null) {
-        const dispatched = this.dispatchTyped(name, raw, schemaVersion);
-        if (!dispatched) this.logSkipped('no_handler', raw, name);
-        const delivered = this.dispatchTyped(name, raw);
+        const delivered = this.dispatchTyped(name, raw, schemaVersion);
         if (delivered) {
           dispatched += 1;
         } else {

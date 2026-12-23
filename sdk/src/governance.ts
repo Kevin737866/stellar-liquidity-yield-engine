@@ -15,11 +15,20 @@ import {
   scValToNative, 
   Contract
 } from 'stellar-sdk';
-import { checkRpcHealth, type RpcHealthCheckOptions } from './utils/transaction';
 import {
+  checkRpcHealth,
+  confirmTransactionWithResult,
   DEFAULT_CONFIRMATION_POLL_INTERVAL_MS,
   validateConfirmationTiming,
+  type RpcHealthCheckOptions,
 } from './utils/transaction';
+import { TransactionIntentCoordinator, createTransactionIntentFromTransaction } from './utils/transactionIntent';
+import { buildTransactionResult, xdrToBase64 } from './utils/transactionMetadata';
+import type {
+  TransactionMetadata,
+  TransactionResult,
+  TransactionStatus,
+} from './types';
 import { sdkLogger } from './logRedaction';
 
 // ===== Configuration =====
@@ -373,10 +382,31 @@ export interface LockInfo {
 export interface SubmittedTransaction {
   hash: string;
   success: boolean;
+  /** Final transaction status, or an explicit TIMEOUT when confirmation expired. */
+  status?: TransactionStatus | string;
   /** Ledger the transaction was included in, once known. */
   ledger?: number;
   /** Why it did not succeed, when `success` is false. */
   error?: string;
+  /** Total fee charged in stroops, when available. */
+  fee?: string;
+  feeCharged?: string;
+  baseFee?: string;
+  maxFee?: string;
+  feeBump?: boolean;
+  feeSource?: string;
+  innerFee?: string;
+  envelopeXdr?: string;
+  resultXdr?: string;
+  resultMetaXdr?: string;
+  returnValueXdr?: string;
+  /** Normalized metadata extracted from the RPC responses and transaction envelope. */
+  metadata?: TransactionMetadata;
+  /** Explicit timeout metadata for bounded confirmation polling. */
+  timedOut?: boolean;
+  timeoutMs?: number;
+  /** Machine-readable failure code (for example CONFIRMATION_TIMEOUT). */
+  code?: string;
 }
 
 export interface SubmitTransactionOptions {
@@ -386,6 +416,31 @@ export interface SubmitTransactionOptions {
   pollIntervalMs?: number;
   /** Opt in to an endpoint health check before submitting the transaction. */
   rpcHealthCheck?: RpcHealthCheckOptions;
+}
+
+function toSubmittedTransaction(result: TransactionResult): SubmittedTransaction {
+  return {
+    hash: result.hash,
+    success: result.success,
+    status: result.status,
+    ledger: result.ledger,
+    error: result.error,
+    fee: result.fee,
+    feeCharged: result.feeCharged,
+    baseFee: result.baseFee,
+    maxFee: result.maxFee,
+    feeBump: result.feeBump,
+    feeSource: result.feeSource,
+    innerFee: result.innerFee,
+    envelopeXdr: result.envelopeXdr,
+    resultXdr: result.resultXdr,
+    resultMetaXdr: result.resultMetaXdr,
+    returnValueXdr: result.returnValueXdr,
+    metadata: result.metadata,
+    timedOut: result.timedOut,
+    timeoutMs: result.timeoutMs,
+    code: result.code,
+  };
 }
 
 /**
@@ -422,6 +477,7 @@ export class GovernanceSDK {
   private feeDistributorContractId: string;
   private confirmationTimeoutMs: number;
   private confirmationPollIntervalMs: number;
+  private intentCoordinator = new TransactionIntentCoordinator();
 
   /**
    * @param sorobanRpcUrl Soroban RPC endpoint for the target network.
@@ -1561,53 +1617,95 @@ export class GovernanceSDK {
     const pollIntervalMs = options.pollIntervalMs ?? this.confirmationPollIntervalMs;
     validateConfirmationTiming(timeoutMs, pollIntervalMs);
 
-    if (options.rpcHealthCheck) {
-      await checkRpcHealth(this.server, options.rpcHealthCheck);
-    }
-    const sendResult = await this.server.sendTransaction(transaction);
-    const hash = sendResult.hash;
-
-    if (sendResult.status === 'ERROR') {
-      return {
-        hash,
-        success: false,
-        error: 'The RPC rejected this transaction (status ERROR).',
-      };
-    }
-
-    if (sendResult.status === 'TRY_AGAIN_LATER') {
-      return {
-        hash,
-        success: false,
-        error: 'The RPC asked us to retry later (status TRY_AGAIN_LATER).',
-      };
-    }
-
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const poll = await this.server.getTransaction(hash);
-
-      if (poll.status === 'SUCCESS') {
-        return { hash, success: true, ledger: poll.ledger };
+    const intent = createTransactionIntentFromTransaction(transaction);
+    return this.intentCoordinator.run(intent, async () => {
+      if (options.rpcHealthCheck) {
+        await checkRpcHealth(this.server, options.rpcHealthCheck);
       }
-      if (poll.status === 'FAILED') {
-        return {
+
+      const sendResult = await this.server.sendTransaction(transaction);
+      const hash = sendResult.hash;
+      const status = sendResult.status as string;
+
+      if (sendResult.status === 'ERROR') {
+        return toSubmittedTransaction(
+          buildTransactionResult({
+            hash,
+            sendResponse: sendResult,
+            transaction,
+            success: false,
+            status,
+            error: xdrToBase64(sendResult.errorResult) ?? 'Transaction submission failed',
+          }),
+        );
+      }
+
+      if (status === 'TRY_AGAIN_LATER') {
+        return toSubmittedTransaction(
+          buildTransactionResult({
+            hash,
+            sendResponse: sendResult,
+            transaction,
+            success: false,
+            status,
+            code: 'TRY_AGAIN_LATER',
+            error: 'The RPC asked us to retry later (status TRY_AGAIN_LATER).',
+          }),
+        );
+      }
+
+      if (status === 'SUCCESS') {
+        return toSubmittedTransaction(
+          buildTransactionResult({
+            hash,
+            sendResponse: sendResult,
+            transaction,
+            success: true,
+            status,
+          }),
+        );
+      }
+
+      const confirmation = await confirmTransactionWithResult(this.server, hash, {
+        timeoutMs,
+        intervalMs: pollIntervalMs,
+      });
+
+      if (confirmation.timedOut || !confirmation.response) {
+        return toSubmittedTransaction(
+          buildTransactionResult({
+            hash,
+            sendResponse: sendResult,
+            transaction,
+            success: false,
+            status: 'TIMEOUT',
+            timedOut: true,
+            timeoutMs,
+            code: 'CONFIRMATION_TIMEOUT',
+            error: `Timed out after ${timeoutMs}ms waiting for the transaction to be included.`,
+          }),
+        );
+      }
+
+      const poll = confirmation.response;
+      const confirmedStatus = poll.status as string;
+      const success = poll.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS;
+      return toSubmittedTransaction(
+        buildTransactionResult({
           hash,
-          success: false,
-          ledger: poll.ledger,
-          error: 'The transaction was included but failed on chain.',
-        };
-      }
-
-      // NOT_FOUND: still waiting for the next ledger close.
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-    }
-
-    return {
-      hash,
-      success: false,
-      error: `Timed out after ${timeoutMs}ms waiting for the transaction to be included.`,
-    };
+          sendResponse: sendResult,
+          getResponse: poll,
+          transaction,
+          success,
+          status: confirmedStatus,
+          error: success
+            ? undefined
+            : confirmedStatus === SorobanRpc.Api.GetTransactionStatus.FAILED
+              ? 'The transaction was included but failed on chain.'
+              : `Unexpected confirmation status: ${confirmedStatus}`,
+        }),
+      );
+    });
   }
 }
 

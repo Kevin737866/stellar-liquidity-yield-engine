@@ -20,9 +20,100 @@ export type SdkErrorCategory =
   | 'unauthorized'
   | 'transaction_failed'
   | 'simulation_failed'
+  | 'contract_error'
   | 'cursor_expired'
   | 'server_error'
   | 'unknown';
+
+export type ContractErrorName =
+  | 'EngineError'
+  | 'VaultError'
+  | 'RebalanceError'
+  | 'RewardError';
+
+export const ENGINE_ERROR_CODES: Readonly<Record<number, string>> = {
+  1: 'Unauthorized',
+  2: 'Paused',
+  3: 'NotInitialized',
+};
+
+export const VAULT_ERROR_CODES: Readonly<Record<number, string>> = {
+  1: 'Unauthorized',
+  2: 'Paused',
+  3: 'NotInitialized',
+  4: 'AmountBelowMinimum',
+  5: 'DepositMustBePositive',
+  6: 'DepositTooSmall',
+  7: 'InsufficientSharesReceived',
+  8: 'SharesMustBePositive',
+  9: 'WithdrawalBelowMinimum',
+  10: 'InsufficientShares',
+  11: 'NoSharesOutstanding',
+  12: 'WithdrawalTooSmall',
+  13: 'InsufficientAmountA',
+  14: 'InsufficientAmountB',
+  15: 'NegativeMinimumDeposit',
+  16: 'MinSharesMustBePositive',
+  17: 'NegativePrice',
+  18: 'ThresholdMustBePositive',
+  19: 'InsufficientEmergencySignatures',
+  20: 'EmergencyReasonRequired',
+  21: 'EmergencyReasonTooLong',
+  22: 'IdenticalTokens',
+  23: 'InvalidPoolId',
+  24: 'FeeRateTooHigh',
+  25: 'HarvestFeeTooHigh',
+  26: 'WithdrawalFeeTooHigh',
+  27: 'HarvestTooEarly',
+  28: 'DepositFeeTooHigh',
+  29: 'OperationPaused',
+};
+
+export const REBALANCE_ERROR_CODES: Readonly<Record<number, string>> = {
+  1: 'Unauthorized',
+  2: 'Paused',
+  3: 'NotInitialized',
+  4: 'StrategyNotFound',
+  5: 'InvalidRiskLevel',
+  6: 'EmptyAllocations',
+  7: 'AllocationOutOfRange',
+  8: 'AllocationsMustSumTo100Percent',
+  9: 'ApyOutOfRange',
+  10: 'UnknownPool',
+};
+
+export const REWARD_ERROR_CODES: Readonly<Record<number, string>> = {
+  1: 'Unauthorized',
+  2: 'InvalidStream',
+  3: 'StreamLimitExceeded',
+  4: 'InsufficientBalance',
+  5: 'Paused',
+  6: 'InvalidPercentage',
+  7: 'SwapFailed',
+  8: 'SlippageExceeded',
+  9: 'EmergencyModeActive',
+  10: 'InvalidVault',
+  11: 'AlreadyInitialized',
+  12: 'ClaimDeadlinePassed',
+  13: 'NoPendingRewards',
+  14: 'EmergencyWithdrawalAlreadyCompleted',
+};
+
+export const CONTRACT_ERROR_CODES: Readonly<
+  Record<ContractErrorName, Readonly<Record<number, string>>>
+> = {
+  EngineError: ENGINE_ERROR_CODES,
+  VaultError: VAULT_ERROR_CODES,
+  RebalanceError: REBALANCE_ERROR_CODES,
+  RewardError: REWARD_ERROR_CODES,
+};
+
+export interface ContractErrorDetails {
+  contract?: ContractErrorName;
+  code: number;
+  name?: string;
+  raw?: string;
+}
 
 export interface HorizonResultCodes {
   transaction?: string;
@@ -34,6 +125,8 @@ export interface NormalizeErrorContext {
   source?: SdkErrorSource;
   /** Optional SDK operation name (e.g. 'getAccount', 'simulateTransaction'). */
   operation?: string;
+  /** Contract whose error enum should be used when the payload only has a numeric code. */
+  contract?: ContractErrorName;
 }
 
 export interface NormalizedSdkErrorDetails {
@@ -49,6 +142,10 @@ export interface NormalizedSdkErrorDetails {
   retryAfterMs?: number;
   operation?: string;
   cause?: unknown;
+  contract?: ContractErrorName;
+  contractErrorCode?: number;
+  contractErrorName?: string;
+  contractError?: ContractErrorDetails;
 }
 
 const NETWORK_ERROR_CODES = new Set([
@@ -96,6 +193,10 @@ export class SdkBoundaryError extends Error {
   readonly retryAfterMs?: number;
   readonly operation?: string;
   readonly cause?: unknown;
+  readonly contract?: ContractErrorName;
+  readonly contractErrorCode?: number;
+  readonly contractErrorName?: string;
+  readonly contractError?: ContractErrorDetails;
 
   constructor(details: NormalizedSdkErrorDetails) {
     super(details.message);
@@ -111,6 +212,10 @@ export class SdkBoundaryError extends Error {
     this.retryAfterMs = details.retryAfterMs;
     this.operation = details.operation;
     this.cause = details.cause;
+    this.contract = details.contract ?? details.contractError?.contract;
+    this.contractErrorCode = details.contractErrorCode ?? details.contractError?.code;
+    this.contractErrorName = details.contractErrorName ?? details.contractError?.name;
+    this.contractError = details.contractError;
 
     Object.setPrototypeOf(this, new.target.prototype);
   }
@@ -135,7 +240,56 @@ export class SdkBoundaryError extends Error {
     }
     if (this.retryAfterMs !== undefined) out.retryAfterMs = this.retryAfterMs;
     if (this.operation !== undefined) out.operation = this.operation;
+    if (this.contract !== undefined) out.contract = this.contract;
+    if (this.contractErrorCode !== undefined) out.contractErrorCode = this.contractErrorCode;
+    if (this.contractErrorName !== undefined) out.contractErrorName = this.contractErrorName;
     return out;
+  }
+}
+
+function contractCodePrefix(contract: ContractErrorName): string {
+  return contract.replace(/Error$/, '').toUpperCase();
+}
+
+/**
+ * Typed SDK error for a mapped Soroban contract error code.
+ *
+ * `code` is stable for a contract/code pair (for example
+ * `CONTRACT_VAULT_10`), while `contractErrorName` exposes the Rust enum
+ * variant (for example `InsufficientShares`).
+ */
+export class SorobanContractError extends SdkBoundaryError {
+  constructor(params: {
+    contract: ContractErrorName;
+    code: number;
+    name: string;
+    message?: string;
+    raw?: string;
+    operation?: string;
+    cause?: unknown;
+  }) {
+    const details: ContractErrorDetails = {
+      contract: params.contract,
+      code: params.code,
+      name: params.name,
+      raw: params.raw,
+    };
+    super({
+      source: 'soroban_rpc',
+      category: 'contract_error',
+      code: `CONTRACT_${contractCodePrefix(params.contract)}_${params.code}`,
+      message:
+        params.message ??
+        `${params.contract}::${params.name} (contract error #${params.code})`,
+      retryable: false,
+      operation: params.operation,
+      cause: params.cause,
+      contract: params.contract,
+      contractErrorCode: params.code,
+      contractErrorName: params.name,
+      contractError: details,
+    });
+    this.name = 'SorobanContractError';
   }
 }
 
@@ -358,6 +512,160 @@ function extractMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
+function collectErrorTexts(
+  value: unknown,
+  depth = 0,
+  seen = new Set<unknown>(),
+): string[] {
+  if (value === null || value === undefined || depth > 5) return [];
+  if (typeof value === 'string') return [value];
+  if (typeof value !== 'object') return [];
+  if (seen.has(value)) return [];
+  seen.add(value);
+
+  if (value instanceof Error) {
+    const out = value.message ? [value.message] : [];
+    const cause = (value as { cause?: unknown }).cause;
+    if (cause !== undefined) out.push(...collectErrorTexts(cause, depth + 1, seen));
+    return out;
+  }
+
+  const rec = value as Record<string, unknown>;
+  const out: string[] = [];
+  for (const key of [
+    'error',
+    'message',
+    'detail',
+    'title',
+    'errorResult',
+    'resultXdr',
+    'resultMetaXdr',
+    'diagnostics',
+    'cause',
+  ]) {
+    const item = rec[key];
+    if (typeof item === 'string') {
+      out.push(item);
+    } else if (item && typeof (item as any).toXDR === 'function') {
+      try {
+        out.push(String((item as any).toXDR('base64')));
+      } catch {
+        out.push(...collectErrorTexts(item, depth + 1, seen));
+      }
+    } else if (Array.isArray(item)) {
+      try {
+        out.push(JSON.stringify(item));
+      } catch {
+        // Ignore non-serializable diagnostics.
+      }
+      out.push(...collectErrorTexts(item, depth + 1, seen));
+    } else if (item && typeof item === 'object') {
+      out.push(...collectErrorTexts(item, depth + 1, seen));
+    }
+  }
+
+  const response = asRecord(rec.response);
+  if (response) {
+    out.push(...collectErrorTexts(response.data, depth + 1, seen));
+  }
+  return out;
+}
+
+/**
+ * Parse a Soroban contract error from a raw error message, RPC payload, XDR
+ * result, or diagnostic event. When the payload only contains
+ * `Error(Contract, #N)`, pass `contract` to resolve the enum variant.
+ */
+export function parseContractError(
+  error: unknown,
+  contract?: ContractErrorName,
+): ContractErrorDetails | undefined {
+  const texts = collectErrorTexts(error);
+  for (const text of texts) {
+    const named = /(EngineError|VaultError|RebalanceError|RewardError)::([A-Za-z_][A-Za-z0-9_]*)/.exec(
+      text,
+    );
+    if (named) {
+      const resolvedContract = named[1] as ContractErrorName;
+      const name = named[2];
+      const match = Object.entries(CONTRACT_ERROR_CODES[resolvedContract]).find(
+        ([, variant]) => variant === name,
+      );
+      if (match) {
+        return { contract: resolvedContract, code: Number(match[0]), name, raw: text };
+      }
+    }
+
+    const typed = /Error\(\s*(EngineError|VaultError|RebalanceError|RewardError)\s*,\s*#(\d+)\s*\)/i.exec(
+      text,
+    );
+    if (typed) {
+      const resolvedContract = typed[1] as ContractErrorName;
+      const code = Number(typed[2]);
+      return {
+        contract: resolvedContract,
+        code,
+        name: CONTRACT_ERROR_CODES[resolvedContract][code],
+        raw: text,
+      };
+    }
+
+    const generic = /Error\(\s*Contract\s*,\s*#(\d+)\s*\)/i.exec(text);
+    if (generic) {
+      const code = Number(generic[1]);
+      if (contract) {
+        return {
+          contract,
+          code,
+          name: CONTRACT_ERROR_CODES[contract][code],
+          raw: text,
+        };
+      }
+      return { code, raw: text };
+    }
+  }
+  return undefined;
+}
+
+/** Human-readable message for a parsed contract error. */
+export function formatContractErrorMessage(details: ContractErrorDetails): string {
+  if (!details.contract) return `Contract error #${details.code}`;
+  if (details.name) {
+    return `${details.contract}::${details.name} (contract error #${details.code})`;
+  }
+  return `${details.contract} (contract error #${details.code})`;
+}
+
+/**
+ * Map a raw Soroban error to a typed {@link SorobanContractError}. Returns
+ * `undefined` when the payload is not a known contract error code.
+ */
+export function normalizeContractError(
+  error: unknown,
+  contract: ContractErrorName,
+  operation?: string,
+): SorobanContractError | undefined {
+  const parsed = parseContractError(error, contract);
+  if (!parsed) return undefined;
+  const resolvedContract = parsed.contract ?? contract;
+  const name = parsed.name ?? CONTRACT_ERROR_CODES[resolvedContract][parsed.code];
+  if (!name) return undefined;
+  return new SorobanContractError({
+    contract: resolvedContract,
+    code: parsed.code,
+    name,
+    message: formatContractErrorMessage({ ...parsed, contract: resolvedContract, name }),
+    raw: parsed.raw,
+    operation,
+    cause: error,
+  });
+}
+
+/** Type guard for {@link SorobanContractError}. */
+export function isSorobanContractError(error: unknown): error is SorobanContractError {
+  return error instanceof SorobanContractError;
+}
+
 /**
  * Normalize an error originating from Horizon, Soroban RPC, or the underlying
  * network transport into an {@link SdkBoundaryError}.
@@ -384,9 +692,20 @@ export function normalizeSdkError(
         retryAfterMs: error.retryAfterMs,
         operation: context.operation,
         cause: error.cause,
+        contract: error.contract,
+        contractErrorCode: error.contractErrorCode,
+        contractErrorName: error.contractErrorName,
+        contractError: error.contractError,
       });
     }
     return error;
+  }
+
+  const parsedContractError = parseContractError(error, context.contract);
+  const resolvedContract = parsedContractError?.contract ?? context.contract;
+  if (resolvedContract && parsedContractError) {
+    const mapped = normalizeContractError(error, resolvedContract, context.operation);
+    if (mapped) return mapped;
   }
 
   const rec = asRecord(error);
@@ -410,6 +729,7 @@ export function normalizeSdkError(
         retryable: false,
         operation: context.operation,
         cause: error,
+        contractError: parsedContractError,
       });
     }
 
@@ -425,6 +745,7 @@ export function normalizeSdkError(
           retryable: true,
           operation: context.operation,
           cause: error,
+          contractError: parsedContractError,
         });
       }
       if (upperStatus === 'ERROR' || upperStatus === 'FAILED') {
@@ -436,6 +757,7 @@ export function normalizeSdkError(
           retryable: false,
           operation: context.operation,
           cause: error,
+          contractError: parsedContractError,
         });
       }
     }
@@ -456,6 +778,7 @@ export function normalizeSdkError(
       retryAfterMs,
       operation: context.operation,
       cause: error,
+      contractError: parsedContractError,
     });
   }
 
@@ -478,6 +801,7 @@ export function normalizeSdkError(
         retryAfterMs,
         operation: context.operation,
         cause: error,
+        contractError: parsedContractError,
       });
     }
 
@@ -594,6 +918,7 @@ export function normalizeSdkError(
     retryable: false,
     operation: context.operation,
     cause: error,
+    contractError: parsedContractError,
   });
 }
 
