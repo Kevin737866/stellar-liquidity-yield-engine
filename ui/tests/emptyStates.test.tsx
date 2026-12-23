@@ -116,6 +116,12 @@ describe('EmptyState', () => {
     expect(onAction).toHaveBeenCalledTimes(1);
   });
 
+  it('leaves the announcement to the surrounding region when announce is false', () => {
+    render(<EmptyState title="Nothing here" announce={false} />);
+    expect(screen.getByText('Nothing here')).toBeInTheDocument();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+
   it('shows no retry button when no handler is given', () => {
     render(<EmptyState variant="error" title="Failed" actionLabel="Retry now" />);
     expect(screen.queryByRole('button')).not.toBeInTheDocument();
@@ -178,9 +184,27 @@ describe('Dashboard positions panel', () => {
     render(<Dashboard positions={[]} positionsError="RPC timeout" onRetryPositions={onRetry} />);
 
     expect(panel().getByRole('alert')).toHaveTextContent('RPC timeout');
-    expect(panel().queryByRole('status')).not.toBeInTheDocument();
+    expect(panel().getByRole('status')).toBeEmptyDOMElement();
     await userEvent.setup().click(panel().getByRole('button', { name: /retry loading positions/i }));
     expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps one status region through loading, empty and filled, so each change is announced', () => {
+    const { rerender } = render(<Dashboard positions={[]} positionsLoading />);
+    const region = panel().getByRole('status');
+    rerender(<Dashboard positions={[]} />);
+    expect(panel().getByRole('status')).toBe(region);
+    expect(region).toHaveTextContent(/no active positions/i);
+    rerender(<Dashboard positions={[position('A / B')]} />);
+    expect(panel().getByRole('status')).toBe(region);
+    expect(region).toHaveTextContent('Selected vault: A / B');
+  });
+
+  it('failure: retry keeps keyboard focus in the panel', async () => {
+    const { rerender } = render(<Dashboard positions={[]} positionsError="RPC timeout" onRetryPositions={jest.fn()} />);
+    await userEvent.setup().click(panel().getByRole('button', { name: /retry loading positions/i }));
+    rerender(<Dashboard positions={[]} positionsLoading />);
+    expect(panel().getByRole('heading', { name: 'Positions' })).toHaveFocus();
   });
 
   it('failure: omits the retry button when no handler is given, and hides rows it cannot confirm', () => {
@@ -199,7 +223,7 @@ describe('RewardDashboard rewards panel', () => {
     render(<RewardDashboard {...rewardProps} pendingRewards={[oneReward]} />);
     expect(streamList()).toBeInTheDocument();
     expect(screen.queryByText(/no pending rewards/i)).not.toBeInTheDocument();
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toBeEmptyDOMElement();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
@@ -210,7 +234,7 @@ describe('RewardDashboard rewards panel', () => {
     render(<RewardDashboard {...rewardProps} pendingRewards={pendingRewards} />);
     expect(screen.getByRole('status')).toHaveTextContent(/no pending rewards/i);
     expect(screen.queryByRole('table')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /select all/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Select All' })).toBeDisabled();
   });
 
   it('boundary: while loading, no panel says there are no rewards or shows a zero total', () => {
@@ -235,7 +259,7 @@ describe('RewardDashboard rewards panel', () => {
     );
 
     expect(screen.getByRole('alert')).toHaveTextContent('Horizon unreachable');
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toBeEmptyDOMElement();
     await userEvent.setup().click(screen.getByRole('button', { name: /retry loading rewards/i }));
     expect(onRetryRewards).toHaveBeenCalledTimes(1);
   });
@@ -247,15 +271,44 @@ describe('RewardDashboard rewards panel', () => {
     expect(screen.queryByText(/0 active streams/i)).not.toBeInTheDocument();
   });
 
-  it('failure: rewards that are hidden by the error cannot be selected or claimed', async () => {
+  it.each([
+    ['fail to load', { pendingRewards: [oneReward], rewardsError: 'Horizon unreachable' }],
+    ['are loading', { pendingRewards: [], rewardsLoading: true }],
+    ['are gone', { pendingRewards: [] }],
+  ])('failure: a reward selected earlier cannot be claimed once the rewards %s', async (_label, next) => {
+    const user = userEvent.setup();
     const { rerender } = render(<RewardDashboard {...rewardProps} pendingRewards={[oneReward]} />);
-    await userEvent.setup().click(screen.getByRole('checkbox'));
+    await user.click(screen.getByRole('checkbox'));
     expect(screen.getByRole('button', { name: 'Claim Selected' })).toBeInTheDocument();
+    await user.click(screen.getAllByRole('button', { name: 'Claim & Convert' })[0]);
+    expect(screen.getByRole('button', { name: /confirm & convert/i })).toBeInTheDocument();
 
-    rerender(<RewardDashboard {...rewardProps} pendingRewards={[oneReward]} rewardsError="Horizon unreachable" />);
+    rerender(<RewardDashboard {...rewardProps} {...next} />);
     expect(streamList()).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Claim Selected' })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /select all/i })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /claim|convert/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Select All' })).toBeDisabled();
+
+    // The selection is by row number, so it must not come back on a new list.
+    rerender(<RewardDashboard {...rewardProps} pendingRewards={[oneReward]} />);
+    expect(screen.getByRole('checkbox')).not.toBeChecked();
+    expect(screen.queryByRole('button', { name: /confirm & convert/i })).not.toBeInTheDocument();
+  });
+
+  it('keeps one status region from loading to empty, so the change is announced', () => {
+    const { rerender } = render(<RewardDashboard {...rewardProps} pendingRewards={[]} rewardsLoading />);
+    const region = screen.getByRole('status');
+    rerender(<RewardDashboard {...rewardProps} pendingRewards={[]} />);
+    expect(screen.getByRole('status')).toBe(region);
+    expect(region).toHaveTextContent(/no pending rewards/i);
+  });
+
+  it('failure: retry keeps keyboard focus in the panel', async () => {
+    const { rerender } = render(
+      <RewardDashboard {...rewardProps} pendingRewards={[]} rewardsError="Horizon unreachable" onRetryRewards={jest.fn()} />,
+    );
+    await userEvent.setup().click(screen.getByRole('button', { name: /retry loading rewards/i }));
+    rerender(<RewardDashboard {...rewardProps} pendingRewards={[]} rewardsLoading />);
+    expect(screen.getByRole('heading', { name: 'Pending Rewards by Stream' })).toHaveFocus();
   });
 
   it('failure: omits the retry button when no handler is given', () => {

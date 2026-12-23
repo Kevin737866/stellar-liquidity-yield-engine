@@ -6,11 +6,15 @@ The dashboard panels use the shared `EmptyState` component (`ui/src/components/E
 
 | State | Role | Announced | Shown when |
 |-------|------|-----------|------------|
-| Loading | `status` (`aria-busy="true"`) | Politely | `positionsLoading` / `rewardsLoading` is true and the list is empty. No empty state is shown while loading. |
-| Empty | `status` (`aria-live="polite"`) | Politely | The list is `[]` (or `pendingRewards` is omitted), not loading, no error. |
-| Failure | `alert` (`aria-live="assertive"`) | At once | An error message is set. The failure state replaces the empty and loading states, so `status` and `alert` never show together for one panel. |
+| Loading | `status` | Politely | `positionsLoading` / `rewardsLoading` is true and the list is empty. No empty state is shown while loading. |
+| Empty | `status` | Politely | The list is `[]` (or `pendingRewards` is omitted), not loading, no error. |
+| Failure | `alert` (`aria-live="assertive"`) | At once | An error message is set. The failure state replaces the empty and loading states, so a panel never shows both messages. |
 
-While rewards are loading or failed to load, totals show no `$0.00` and no panel says there are no rewards. When the list is hidden by a failure, nothing in it can be selected or claimed.
+While rewards are loading or failed to load, totals show no `$0.00` and no panel says there are no rewards. When the rewards list is hidden or empty, the selection is cleared and nothing can be claimed.
+
+The positions and rewards panels each keep one `status` region on the page at all times and only change the text inside it. Screen readers often skip a region that arrives already filled. Inside such a region, use `<EmptyState announce={false} />`.
+
+Retry moves keyboard focus to the panel heading before it calls the callback, because the button goes away while the panel loads.
 
 Decorative icons are `aria-hidden`. The retry button appears only when a retry callback is given, and has an accessible name.
 

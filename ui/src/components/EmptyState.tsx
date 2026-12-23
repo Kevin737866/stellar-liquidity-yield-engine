@@ -11,6 +11,8 @@ export interface EmptyStateProps {
   /** Label for the optional action button. The button renders only when `onAction` is set. */
   actionLabel?: string;
   onAction?: () => void;
+  /** Set to false inside a `role="status"` region that is already on the page, so the message is announced once. */
+  announce?: boolean;
   className?: string;
 }
 
@@ -21,6 +23,7 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
   icon,
   actionLabel,
   onAction,
+  announce = true,
   className,
 }) => {
   const isError = variant === 'error';
@@ -30,8 +33,8 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
 
   return (
     <div
-      role={isError ? 'alert' : 'status'}
-      aria-live={isError ? 'assertive' : 'polite'}
+      role={announce ? (isError ? 'alert' : 'status') : undefined}
+      aria-live={announce ? (isError ? 'assertive' : 'polite') : undefined}
       data-testid={isError ? 'error-state' : 'empty-state'}
       className={['flex flex-col items-center gap-2 rounded-lg border p-6 text-center', tone, className]
         .filter(Boolean)

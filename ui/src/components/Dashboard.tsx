@@ -193,6 +193,13 @@ export function Dashboard({
     : positions[0]?.pool ?? null;
   const showPositionsTable = !positionsError && positions.length > 0;
   const vaultRows = useRef<Array<HTMLTableRowElement | null>>([]);
+  const positionsHeading = useRef<HTMLHeadingElement>(null);
+
+  /** The retry button goes away while loading, so move focus to the heading first. */
+  const retryPositions = () => {
+    positionsHeading.current?.focus();
+    onRetryPositions?.();
+  };
 
   /** Move keyboard focus to a vault row and select it. */
   const selectVaultAt = (index: number) => {
@@ -359,7 +366,12 @@ export function Dashboard({
 
         <div className="mt-8 grid gap-8 lg:grid-cols-[1.5fr_1fr]">
           <section id="positions" aria-labelledby="positions-heading">
-            <h2 id="positions-heading" className="text-xl font-semibold text-slate-900">
+            <h2
+              id="positions-heading"
+              ref={positionsHeading}
+              tabIndex={-1}
+              className="text-xl font-semibold text-slate-900 focus:outline-none"
+            >
               Positions
             </h2>
             {showPositionsTable && (
@@ -369,25 +381,16 @@ export function Dashboard({
             )}
             <Card className="mt-3">
               <CardContent className={showPositionsTable ? 'p-0' : 'p-4'}>
-                {positionsError ? (
+                {positionsError && (
                   <EmptyState
                     variant="error"
                     title="Failed to load positions"
                     description={positionsError}
                     actionLabel="Retry loading positions"
-                    onAction={onRetryPositions}
+                    onAction={onRetryPositions && retryPositions}
                   />
-                ) : positionsLoading && positions.length === 0 ? (
-                  <p role="status" aria-busy="true" className="text-sm text-slate-600">
-                    Loading positions...
-                  </p>
-                ) : positions.length === 0 ? (
-                  <EmptyState
-                    icon={<Wallet className="h-8 w-8" />}
-                    title="No active positions"
-                    description="Deposit into a vault to see your liquidity positions here."
-                  />
-                ) : (
+                )}
+                {showPositionsTable && (
                 <table
                   className="w-full text-left text-sm"
                   aria-describedby="vault-keyboard-hint"
@@ -451,13 +454,23 @@ export function Dashboard({
                   </tbody>
                 </table>
                 )}
+                {/* Always on the page: screen readers only announce changes inside a region they already know. */}
+                <div role="status" aria-live="polite">
+                  {showPositionsTable ? (
+                    <p className="sr-only">Selected vault: {selectedVault}</p>
+                  ) : positionsError ? null : positionsLoading ? (
+                    <p className="text-sm text-slate-600">Loading positions...</p>
+                  ) : (
+                    <EmptyState
+                      announce={false}
+                      icon={<Wallet className="h-8 w-8" />}
+                      title="No active positions"
+                      description="Deposit into a vault to see your liquidity positions here."
+                    />
+                  )}
+                </div>
               </CardContent>
             </Card>
-            {showPositionsTable && (
-              <p className="sr-only" role="status" aria-live="polite">
-                Selected vault: {selectedVault}
-              </p>
-            )}
           </section>
 
           <section id="risk" aria-labelledby="risk-heading">

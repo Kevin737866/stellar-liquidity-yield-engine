@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useMemo, useCallback, useId } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useId, useRef } from 'react';
 import {
     PieChart,
     Pie,
@@ -137,6 +137,21 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
     const [showAutoCompoundPanel, setShowAutoCompoundPanel] = useState<boolean>(false);
     const [showHistoryPanel, setShowHistoryPanel] = useState<boolean>(false);
     const [selectedStreams, setSelectedStreams] = useState<Set<number>>(new Set());
+    const rewardsHeading = useRef<HTMLHeadingElement>(null);
+
+    // Drop the selection with the list, so nothing can be claimed that is not on screen.
+    const listHidden = Boolean(rewardsError) || pendingRewards.length === 0;
+    useEffect(() => {
+        if (!listHidden) return;
+        setSelectedStreams(new Set());
+        setShowConvertModal(false);
+    }, [listHidden]);
+
+    /** The retry button goes away while loading, so move focus to the heading first. */
+    const retryRewards = () => {
+        rewardsHeading.current?.focus();
+        onRetryRewards?.();
+    };
     const [convertToToken, setConvertToToken] = useState<string>('USDC');
     const [autoCompoundConfigs, setAutoCompoundConfigs] = useState<Map<string, AutoCompoundConfig>>(new Map());
     const [rewardHistory, setRewardHistory] = useState<RewardHistoryEntry[]>([]);
@@ -610,19 +625,19 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                     <div className="card rewards-card">
                         <div className="card-header">
                             <FaCoins />
-                            <h3>Pending Rewards by Stream</h3>
+                            <h3 ref={rewardsHeading} tabIndex={-1} style={{ outline: 'none' }}>Pending Rewards by Stream</h3>
                             <div className="header-actions-inline">
                                 <button
                                     className="btn btn-small"
                                     onClick={handleSelectAll}
-                                    disabled={pendingRewards.length === 0 || Boolean(rewardsError)}
+                                    disabled={listHidden}
                                 >
-                                    {selectedStreams.size === pendingRewards.length ? 'Deselect All' : 'Select All'}
+                                    {!listHidden && selectedStreams.size === pendingRewards.length ? 'Deselect All' : 'Select All'}
                                 </button>
                             </div>
                         </div>
 
-                        {rewardsError ? (
+                        {rewardsError && (
                             <EmptyState
                                 variant="error"
                                 className="reward-empty-state"
@@ -630,20 +645,24 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                                 title="Failed to load rewards"
                                 description={rewardsError}
                                 actionLabel="Retry loading rewards"
-                                onAction={onRetryRewards}
+                                onAction={onRetryRewards && retryRewards}
                             />
-                        ) : rewardsLoading && pendingRewards.length === 0 ? (
-                            <p role="status" aria-busy="true" className="reward-empty-state">
-                                Loading rewards...
-                            </p>
-                        ) : pendingRewards.length === 0 ? (
-                            <EmptyState
-                                className="reward-empty-state"
-                                icon={<FaCoins />}
-                                title="No pending rewards"
-                                description="Rewards from your vault positions will appear here once they accrue."
-                            />
-                        ) : (
+                        )}
+                        {/* Always on the page: screen readers only announce changes inside a region they already know. */}
+                        <div role="status" aria-live="polite">
+                            {rewardsError || pendingRewards.length > 0 ? null : rewardsLoading ? (
+                                <p className="reward-empty-state">Loading rewards...</p>
+                            ) : (
+                                <EmptyState
+                                    announce={false}
+                                    className="reward-empty-state"
+                                    icon={<FaCoins />}
+                                    title="No pending rewards"
+                                    description="Rewards from your vault positions will appear here once they accrue."
+                                />
+                            )}
+                        </div>
+                        {!listHidden && (
                         <div className="rewards-table-container">
                             <table className="rewards-table">
                                 <thead>
@@ -719,8 +738,8 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                         </div>
                         )}
 
-                        {/* Claim Actions: hidden with the list, so nothing is claimed unseen */}
-                        {selectedStreams.size > 0 && !rewardsError && (
+                        {/* Claim Actions */}
+                        {selectedStreams.size > 0 && !listHidden && (
                             <div className="claim-actions">
                                 <div className="selected-summary">
                                     {selectedStreams.size} stream{selectedStreams.size !== 1 ? 's' : ''} selected
@@ -823,7 +842,7 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
             )}
 
             {/* Convert Modal */}
-            {showConvertModal && (
+            {showConvertModal && !listHidden && (
                 <div className="modal-overlay">
                     <div className="modal convert-modal">
                         <div className="modal-header">
