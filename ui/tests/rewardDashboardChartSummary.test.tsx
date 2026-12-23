@@ -102,7 +102,7 @@ describe('RewardDashboard pie summary', () => {
 
   it('shows the empty state and no chart summary when nothing is pending', () => {
     renderDashboard([]);
-    expect(screen.getByText('No pending rewards')).toBeInTheDocument();
-    expect(screen.queryByRole('table', { name: 'Pending rewards by token' })).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('No pending rewards');
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
   });
 });

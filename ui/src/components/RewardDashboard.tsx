@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useEffect, useMemo, useCallback, useId } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useId, useRef } from 'react';
 import {
     PieChart,
     Pie,
@@ -26,6 +26,7 @@ import {
     FaChevronUp,
     FaInfoCircle
 } from 'react-icons/fa';
+import { EmptyState } from './EmptyState';
 import { isTimestampInDateRange } from '../lib/dateRange';
 import { buildTokenShareView } from '../lib/chartSummary';
 import { ChartSummary } from './ui/chart-summary';
@@ -110,11 +111,16 @@ const CHART_CONFIG = {
     cornerRadius: 4
 };
 
+const NO_REWARDS: PendingReward[] = [];
+
 export const RewardDashboard: React.FC<RewardDashboardProps> = ({
     user,
     vault,
     rewardStreams,
-    pendingRewards,
+    pendingRewards = NO_REWARDS,
+    rewardsError,
+    rewardsLoading = false,
+    onRetryRewards,
     onClaim,
     onSetAutoCompound,
     onClaimAndConvert,
@@ -131,6 +137,21 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
     const [showAutoCompoundPanel, setShowAutoCompoundPanel] = useState<boolean>(false);
     const [showHistoryPanel, setShowHistoryPanel] = useState<boolean>(false);
     const [selectedStreams, setSelectedStreams] = useState<Set<number>>(new Set());
+    const rewardsHeading = useRef<HTMLHeadingElement>(null);
+
+    // Drop the selection with the list, so nothing can be claimed that is not on screen.
+    const listHidden = Boolean(rewardsError) || pendingRewards.length === 0;
+    useEffect(() => {
+        if (!listHidden) return;
+        setSelectedStreams(new Set());
+        setShowConvertModal(false);
+    }, [listHidden]);
+
+    /** The retry button goes away while loading, so move focus to the heading first. */
+    const retryRewards = () => {
+        rewardsHeading.current?.focus();
+        onRetryRewards?.();
+    };
     const [convertToToken, setConvertToToken] = useState<string>('USDC');
     const [autoCompoundConfigs, setAutoCompoundConfigs] = useState<Map<string, AutoCompoundConfig>>(new Map());
     const [rewardHistory, setRewardHistory] = useState<RewardHistoryEntry[]>([]);
@@ -161,6 +182,14 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
     const totalUsdValue = useMemo(() => {
         return pendingRewards.reduce((sum, reward) => sum + reward.usdValue, 0);
     }, [pendingRewards]);
+
+    // An empty list means "no rewards" only after a successful load.
+    const rewardsUnknown = pendingRewards.length === 0 && (Boolean(rewardsError) || rewardsLoading);
+    const noRewardsText = rewardsError
+        ? 'Rewards unavailable'
+        : rewardsLoading
+            ? 'Loading rewards...'
+            : 'No pending rewards';
 
     // Prepare pie chart data
     const pieChartData = useMemo(() => {
@@ -458,12 +487,14 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                     </div>
                     <div className="summary-item">
                         <span className="summary-label">Pending rewards (USD)</span>
-                        <strong>{formatUsd(totalPendingRewards)}</strong>
+                        <strong>{rewardsUnknown ? noRewardsText : formatUsd(totalUsdValue)}</strong>
                     </div>
                 </div>
                 <h4>Pending rewards by token</h4>
                 {pendingRewards.length === 0 ? (
-                    <p className="no-rewards" role="status">No pending rewards for this vault.</p>
+                    <p className="no-rewards">
+                        {rewardsUnknown ? noRewardsText : 'No pending rewards for this vault.'}
+                    </p>
                 ) : (
                     <div className="rewards-table-container">
                         <table className="rewards-table">
@@ -565,8 +596,8 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                                 </>
                             ) : (
                                 <div className="no-rewards">
-                                    <FaCoins />
-                                    <p>No pending rewards</p>
+                                    <FaCoins aria-hidden="true" />
+                                    <p>{noRewardsText}</p>
                                 </div>
                             )}
                         </div>
@@ -580,10 +611,12 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                         </div>
                         <div className="summary-content">
                             <div className="total-usd">
-                                {formatUsd(totalUsdValue)}
+                                {rewardsUnknown ? '—' : formatUsd(totalUsdValue)}
                             </div>
                             <div className="reward-count">
-                                {pendingRewards.length} active stream{pendingRewards.length !== 1 ? 's' : ''}
+                                {rewardsUnknown
+                                    ? noRewardsText
+                                    : `${pendingRewards.length} active stream${pendingRewards.length !== 1 ? 's' : ''}`}
                             </div>
                         </div>
                     </div>
@@ -594,17 +627,44 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                     <div className="card rewards-card">
                         <div className="card-header">
                             <FaCoins />
-                            <h3>Pending Rewards by Stream</h3>
+                            <h3 ref={rewardsHeading} tabIndex={-1} style={{ outline: 'none' }}>Pending Rewards by Stream</h3>
                             <div className="header-actions-inline">
                                 <button
                                     className="btn btn-small"
                                     onClick={handleSelectAll}
+                                    disabled={listHidden}
                                 >
-                                    {selectedStreams.size === pendingRewards.length ? 'Deselect All' : 'Select All'}
+                                    {!listHidden && selectedStreams.size === pendingRewards.length ? 'Deselect All' : 'Select All'}
                                 </button>
                             </div>
                         </div>
 
+                        {rewardsError && (
+                            <EmptyState
+                                variant="error"
+                                className="reward-empty-state"
+                                icon={<FaExclamationTriangle />}
+                                title="Failed to load rewards"
+                                description={rewardsError}
+                                actionLabel="Retry loading rewards"
+                                onAction={onRetryRewards && retryRewards}
+                            />
+                        )}
+                        {/* Always on the page: screen readers only announce changes inside a region they already know. */}
+                        <div role="status" aria-live="polite">
+                            {rewardsError || pendingRewards.length > 0 ? null : rewardsLoading ? (
+                                <p className="reward-empty-state">Loading rewards...</p>
+                            ) : (
+                                <EmptyState
+                                    announce={false}
+                                    className="reward-empty-state"
+                                    icon={<FaCoins />}
+                                    title="No pending rewards"
+                                    description="Rewards from your vault positions will appear here once they accrue."
+                                />
+                            )}
+                        </div>
+                        {!listHidden && (
                         <div className="rewards-table-container">
                             <table className="rewards-table">
                                 <thead>
@@ -678,9 +738,10 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                                 </tbody>
                             </table>
                         </div>
+                        )}
 
                         {/* Claim Actions */}
-                        {selectedStreams.size > 0 && (
+                        {selectedStreams.size > 0 && !listHidden && (
                             <div className="claim-actions">
                                 <div className="selected-summary">
                                     {selectedStreams.size} stream{selectedStreams.size !== 1 ? 's' : ''} selected
@@ -783,7 +844,7 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
             )}
 
             {/* Convert Modal */}
-            {showConvertModal && (
+            {showConvertModal && !listHidden && (
                 <div className="modal-overlay">
                     <div className="modal convert-modal">
                         <div className="modal-header">
@@ -1175,6 +1236,18 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
           display: flex;
           align-items: center;
           justify-content: center;
+        }
+
+        .reward-empty-state {
+          background: rgba(255, 255, 255, 0.05);
+          border-color: #333;
+          color: #9ca3af;
+        }
+
+        .reward-empty-state[role="alert"] {
+          background: rgba(220, 38, 38, 0.2);
+          border-color: #dc2626;
+          color: #fca5a5;
         }
 
         .no-rewards {
@@ -1638,7 +1711,14 @@ export interface RewardDashboardProps {
     user: string;
     vault: string;
     rewardStreams: RewardStream[];
-    pendingRewards: PendingReward[];
+    /** Treated as empty when omitted. */
+    pendingRewards?: PendingReward[];
+    /** When set, the rewards list shows a failure state (role="alert") instead of the table. */
+    rewardsError?: string | null;
+    /** While true, no empty state is shown (data may still arrive); a loading note is shown instead. */
+    rewardsLoading?: boolean;
+    /** Optional. When provided, the failure state shows a retry button that calls it. */
+    onRetryRewards?: () => void;
     onClaim: (streamIndices: number[]) => Promise<ClaimResult>;
     onSetAutoCompound: (token: string, percentage: number, enabled: boolean) => Promise<void>;
     onClaimAndConvert: (streamIndices: number[], targetToken: string) => Promise<ClaimResult>;
