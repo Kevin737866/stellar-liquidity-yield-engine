@@ -39,4 +39,4 @@ try {
 
 ## Tests
 
-`sdk/src/abort.test.ts` covers the guard (pre-aborted, in flight, completed, failed), the confirmation wait, and `sleepWithSignal`.
+`sdk/src/abort.test.ts` covers the guard (pre-aborted, in flight, completed, failed), the confirmation wait, and `sleepWithSignal`..
