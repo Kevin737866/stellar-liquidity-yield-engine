@@ -46,7 +46,7 @@ describe('dashboard accessibility structure', () => {
     await user.keyboard('{ArrowDown}');
     expect(vaultRows[1]).toHaveFocus();
     expect(vaultRows[1]).toHaveAttribute('aria-current', 'true');
-    expect(screen.getByRole('status')).toHaveTextContent('XLM / EURC');
+    expect(screen.getByRole('status', { name: 'Selected vault' })).toHaveTextContent('XLM / EURC');
 
     await user.keyboard('{End}');
     expect(vaultRows[2]).toHaveFocus();

@@ -196,7 +196,10 @@ export class RebalancerClient extends EventEmitter {
         .setTimeout(options?.timeout || 30)
         .build();
 
-      const signedTx = adminKeyPair.sign(tx);
+      // A Stellar Keypair is signed *by the transaction*: `tx.sign(keypair)`.
+      // `Keypair.sign()` itself takes a Buffer of bytes, not a Transaction.
+      tx.sign(adminKeyPair as Keypair);
+      const signedTx = tx;
       const result = await this.submitTransaction(
         "create_strategy",
         adminKeyPair.publicKey(),
@@ -253,7 +256,10 @@ export class RebalancerClient extends EventEmitter {
         .setTimeout(options?.timeout || 30)
         .build();
 
-      const signedTx = adminKeyPair.sign(tx);
+      // A Stellar Keypair is signed *by the transaction*: `tx.sign(keypair)`.
+      // `Keypair.sign()` itself takes a Buffer of bytes, not a Transaction.
+      tx.sign(adminKeyPair as Keypair);
+      const signedTx = tx;
       return await this.submitTransaction(
         "update_strategy",
         adminKeyPair.publicKey(),
@@ -297,6 +303,7 @@ export class RebalancerClient extends EventEmitter {
               u32Arg(strategyId),
             ),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -398,6 +405,7 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("get_strategies"))
+          .setTimeout(30)
           .build(),
       );
 
@@ -429,6 +437,7 @@ export class RebalancerClient extends EventEmitter {
           .addOperation(
             this.contract.call("get_strategy", u32Arg(strategyId)),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -655,6 +664,7 @@ export class RebalancerClient extends EventEmitter {
               u32Arg(strategyId),
             ),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -695,6 +705,7 @@ export class RebalancerClient extends EventEmitter {
               i128Arg(initialPriceRatio),
             ),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -898,6 +909,7 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("get_apy_keepers"))
+          .setTimeout(30)
           .build(),
       );
 
@@ -971,6 +983,7 @@ export class RebalancerClient extends EventEmitter {
           .addOperation(
             this.contract.call("get_pool_current_apy", addressArg(poolId)),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -1001,6 +1014,7 @@ export class RebalancerClient extends EventEmitter {
           .addOperation(
             this.contract.call("get_pool_apy_record", addressArg(poolId)),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -1106,17 +1120,15 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("is_known_pool", addressArg(poolId)))
+          .setTimeout(30)
           .build(),
       );
 
-      if (result.result?.status !== "SUCCESS") {
-        const simulationError = (result as { error?: string }).error;
-        throw new Error(
-          `Failed to check known pool${simulationError ? `: ${simulationError}` : ''}`,
-        );
+      if (SorobanRpc.Api.isSimulationError(result)) {
+        throw new Error(`Failed to check known pool: ${result.error}`);
       }
 
-      return Boolean(scValToNative(result.result.returnValue));
+      return Boolean(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Failed to check known pool", "IS_KNOWN_POOL_ERROR");
     }
@@ -1135,17 +1147,15 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("get_known_pools"))
+          .setTimeout(30)
           .build(),
       );
 
-      if (result.result?.status !== "SUCCESS") {
-        const simulationError = (result as { error?: string }).error;
-        throw new Error(
-          `Failed to get known pools${simulationError ? `: ${simulationError}` : ''}`,
-        );
+      if (SorobanRpc.Api.isSimulationError(result)) {
+        throw new Error(`Failed to get known pools: ${result.error}`);
       }
 
-      const pools = scValToNative(result.result.returnValue) as any[];
+      const pools = scValToNative(simulationReturnValue(result)) as any[];
       return Array.isArray(pools) ? pools.map((pool) => pool.toString()) : [];
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Failed to get known pools", "GET_KNOWN_POOLS_ERROR");
@@ -1200,17 +1210,15 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("get_max_apy_age"))
+          .setTimeout(30)
           .build(),
       );
 
-      if (result.result?.status !== "SUCCESS") {
-        const simulationError = (result as { error?: string }).error;
-        throw new Error(
-          `Failed to get max APY age${simulationError ? `: ${simulationError}` : ''}`,
-        );
+      if (SorobanRpc.Api.isSimulationError(result)) {
+        throw new Error(`Failed to get max APY age: ${result.error}`);
       }
 
-      return Number(scValToNative(result.result.returnValue));
+      return Number(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
       throw wrapRebalanceFailure(
         error,

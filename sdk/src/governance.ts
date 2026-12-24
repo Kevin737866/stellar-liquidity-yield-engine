@@ -1659,6 +1659,7 @@ export class GovernanceSDK {
             ...Object.entries(args).map(([, value]) => value)
           )
         )
+        .setTimeout(30)
         .build()
     );
 

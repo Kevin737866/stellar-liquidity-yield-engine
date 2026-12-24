@@ -94,7 +94,6 @@ export {
   DEFAULT_CRITICAL_LEDGERS,
   LEDGER_CLOSE_TIME_SECONDS,
 } from './rpcSync';
-export type { RpcLagReport, RpcLagOptions, RpcLagThresholds, LagSeverity, LedgerHeadSource, RpcLagMonitorOptions } from './rpcSync';
 export type { RpcLagReport, RpcLagOptions, RpcLagThresholds, LagSeverity, LedgerHeadSource } from './rpcSync';
 
 // Address-filtered contract event listener for off-chain keepers.
@@ -196,7 +195,16 @@ export type {
   StoredEntry,
 } from './storageMigrationCompat';
 
-export { AutoRebalancer, runScheduledRebalancer } from './bots/autoRebalancer';
+// Scheduled rebalancing is driven by `AutoRebalancer.run()`, which applies the
+// configured cron expression and cooldown; call it from your own scheduler.
+export { AutoRebalancer } from './bots/autoRebalancer';
+export type {
+  AutoRebalancerOptions,
+  RebalancerConfig,
+  RebalancerState,
+  RebalanceResult,
+  SkippedActionLog,
+} from './bots/autoRebalancer';
 
 // Governance SDK exports
 export {

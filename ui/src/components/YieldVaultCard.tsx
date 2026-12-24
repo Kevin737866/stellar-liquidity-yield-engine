@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -320,6 +320,20 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
   const depositDisabledReason = getVaultActionDisabledReason('deposit', actionAvailability);
   const withdrawDisabledReason = getVaultActionDisabledReason('withdraw', actionAvailability);
   const harvestDisabledReason = getVaultActionDisabledReason('harvest', actionAvailability);
+
+  /*
+   * The review panel shows a share estimate priced from the vault's *current*
+   * metrics, not the ones captured when the review was opened, so a refresh
+   * while the review is open updates the number the user is about to accept.
+   * When metrics are unavailable we fall back to the reviewed snapshot.
+   */
+  const liveEstimate =
+    review && vaultMetrics
+      ? estimateShares(review.amountA, review.amountB, vaultMetrics)
+      : (review?.estimatedShares ?? 0n);
+
+  // Recomputed on every render so Confirm reflects live pause/signer/metric changes.
+  const confirmDisabledReason = getConfirmBlockReason();
 
   const handleExportPerformance = () => {
     if (performanceData.timestamps.length === 0) return;

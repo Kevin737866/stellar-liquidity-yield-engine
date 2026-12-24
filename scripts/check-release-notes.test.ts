@@ -4,7 +4,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { execFileSync } from 'child_process';
 
-const notes = require('./check-release-notes');
+const notes = require('./check-release-notes.cjs');
 
 const section = (fields: Record<string, string>, heading = '## Release notes') =>
   [heading, '', ...Object.entries(fields).map(([k, v]) => `- **${k}:** ${v}`)].join('\n');

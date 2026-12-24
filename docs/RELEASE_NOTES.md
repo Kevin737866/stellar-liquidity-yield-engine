@@ -99,7 +99,7 @@ An SDK-only fix:
 
 ## What the check reports
 
-`scripts/check-release-notes.js` compares the PR's changed files with its
+`scripts/check-release-notes.cjs` compares the PR's changed files with its
 description.
 
 | Situation | Result |
@@ -124,10 +124,10 @@ the PR description re-runs the check. You do not need to push a new commit.
 
 ```bash
 # Against your branch, with the description saved to a file:
-node scripts/check-release-notes.js --base origin/main --body-file pr-body.md
+node scripts/check-release-notes.cjs --base origin/main --body-file pr-body.md
 
 # Without git, for an explicit list of files:
-node scripts/check-release-notes.js --files src/lib.rs,sdk/src/index.ts --body-file pr-body.md
+node scripts/check-release-notes.cjs --files src/lib.rs,sdk/src/index.ts --body-file pr-body.md
 ```
 
 With no arguments (as in CI, or via `npm run check:release-notes`) the script

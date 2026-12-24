@@ -40,14 +40,14 @@ describe('VaultClient harvest interval configuration', () => {
     mockServer.simulateTransaction.mockResolvedValue({
       result: {
         status: 'SUCCESS',
-        returnValue: nativeToScVal(3600, { type: 'u64' }),
+        retval: nativeToScVal(3600, { type: 'u64' }),
       },
     });
 
     await expect(client.getHarvestInterval()).resolves.toBe(3600);
 
     const tx = mockServer.simulateTransaction.mock.calls[0][0];
-    expect(tx.operations[0].body.invokeContract.functionName).toBe(
+    expect(tx.operations[0].func.invokeContract().functionName().toString()).toBe(
       'get_harvest_interval',
     );
   });
@@ -57,13 +57,13 @@ describe('VaultClient harvest interval configuration', () => {
       .mockResolvedValueOnce({
         result: {
           status: 'SUCCESS',
-          returnValue: nativeToScVal(1500, { type: 'u64' }),
+          retval: nativeToScVal(1500, { type: 'u64' }),
         },
       })
       .mockResolvedValueOnce({
         result: {
           status: 'SUCCESS',
-          returnValue: nativeToScVal(false),
+          retval: nativeToScVal(false),
         },
       });
 
@@ -78,7 +78,7 @@ describe('VaultClient harvest interval configuration', () => {
     expect(result.success).toBe(false);
 
     const tx = mockServer.sendTransaction.mock.calls[0][0];
-    expect(tx.operations[0].body.invokeContract.functionName).toBe(
+    expect(tx.operations[0].func.invokeContract().functionName().toString()).toBe(
       'set_harvest_interval',
     );
     expect(mockServer.getAccount).toHaveBeenCalledWith(admin.publicKey());
