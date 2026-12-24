@@ -1,3 +1,6 @@
+'use client';
+
+import { useId, useRef, useState, type KeyboardEvent } from 'react';
 import {
   Activity,
   ArrowDownToLine,
@@ -8,7 +11,9 @@ import {
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { ChartSummary } from '@/components/ui/chart-summary';
 import { Progress } from '@/components/ui/progress';
+import { getDashboardDataState } from '@/lib/vaultReporting';
 
 const yieldTrend = [
   { day: 'Mon', apy: 6.8 },
@@ -56,7 +61,122 @@ const riskMetrics = [
   { label: 'Liquidity depth', value: 78, detail: 'Strong' },
 ];
 
-export function Dashboard() {
+export interface DashboardMetrics {
+  tvl: string | null;
+  netApy: string | null;
+  yield24h: string | null;
+  riskScore: string | null;
+}
+
+interface DashboardProps {
+  /** Timestamp (milliseconds) of the latest successful dashboard refresh. */
+  dataUpdatedAt?: number | null;
+  metricsLoading?: boolean;
+  metricsError?: string | null;
+  /** When supplied, null values are rendered as explicit empty states. */
+  metrics?: Partial<DashboardMetrics>;
+}
+
+function MetricDataStatus({
+  value,
+  updatedAt,
+  loading,
+  error,
+}: {
+  value: string | null;
+  updatedAt: number | null;
+  loading: boolean;
+  error?: string | null;
+}) {
+  const state = getDashboardDataState(value, updatedAt, { loading });
+  const label = error
+    ? value === null || value === undefined || value === ''
+      ? 'Refresh failed · no data available'
+      : 'Refresh failed · showing last available value'
+    : state === 'loading'
+      ? 'Updating…'
+      : state === 'empty'
+        ? 'No data available'
+        : state === 'stale'
+          ? 'Stale data · refresh recommended'
+          : state === 'fresh'
+            ? `Updated ${new Date(updatedAt as number).toLocaleTimeString()}`
+            : 'Update time unavailable';
+  const tone = error || state === 'stale' || state === 'empty'
+    ? 'text-amber-700'
+    : state === 'fresh'
+      ? 'text-green-700'
+      : 'text-slate-500';
+
+  return <p className={`mt-1 text-xs ${tone}`} role="status">{label}</p>;
+}
+
+export function Dashboard({
+  dataUpdatedAt = null,
+  metricsLoading = false,
+  metricsError = null,
+  metrics,
+}: DashboardProps = {}) {
+  const metricValues: DashboardMetrics = metrics
+    ? {
+        tvl: metrics.tvl ?? null,
+        netApy: metrics.netApy ?? null,
+        yield24h: metrics.yield24h ?? null,
+        riskScore: metrics.riskScore ?? null,
+      }
+    : {
+        tvl: '$276,700',
+        netApy: '8.4%',
+        yield24h: '$63.72',
+        riskScore: 'Low',
+      };
+  const metricDisplay = (value: string | null) => value ?? '—';
+  const [selectedVault, setSelectedVault] = useState(positions[0].pool);
+  const vaultRows = useRef<Array<HTMLTableRowElement | null>>([]);
+
+  /** Move keyboard focus to a vault row and select it. */
+  const selectVaultAt = (index: number) => {
+    const bounded = Math.max(0, Math.min(positions.length - 1, index));
+    vaultRows.current[bounded]?.focus();
+    setSelectedVault(positions[bounded].pool);
+  };
+
+  /**
+   * Vault rows behave like a single-select list: arrow keys move between
+   * vaults (selection follows focus), Home/End jump to the ends, and
+   * Enter/Space selects the focused vault. Tab still leaves the list entirely.
+   */
+  const handleVaultKeyDown = (
+    event: KeyboardEvent<HTMLTableRowElement>,
+    index: number,
+  ) => {
+    switch (event.key) {
+      case 'ArrowDown':
+        event.preventDefault();
+        selectVaultAt(index + 1);
+        break;
+      case 'ArrowUp':
+        event.preventDefault();
+        selectVaultAt(index - 1);
+        break;
+      case 'Home':
+        event.preventDefault();
+        selectVaultAt(0);
+        break;
+      case 'End':
+        event.preventDefault();
+        selectVaultAt(positions.length - 1);
+        break;
+      case 'Enter':
+      case ' ':
+        event.preventDefault();
+        setSelectedVault(positions[index].pool);
+        break;
+      default:
+        break;
+    }
+  };
+
   return (
     <div className="min-h-screen bg-slate-50">
       <header className="border-b border-slate-200 bg-white" role="banner">
@@ -92,6 +212,11 @@ export function Dashboard() {
                   Activity
                 </a>
               </li>
+              <li>
+                <a className="hover:text-slate-900" href="/receipts">
+                  Receipts
+                </a>
+              </li>
             </ul>
           </nav>
         </div>
@@ -125,7 +250,8 @@ export function Dashboard() {
                 </CardTitle>
               </CardHeader>
               <CardContent>
-                <p className="text-2xl font-semibold text-slate-900">$276,700</p>
+                <p className="text-2xl font-semibold text-slate-900">{metricDisplay(metricValues.tvl)}</p>
+                <MetricDataStatus value={metricValues.tvl} updatedAt={dataUpdatedAt} loading={metricsLoading} error={metricsError} />
                 <p className="mt-1 text-xs text-slate-500">Across 3 active pools</p>
               </CardContent>
             </Card>
@@ -137,7 +263,8 @@ export function Dashboard() {
                 </CardTitle>
               </CardHeader>
               <CardContent>
-                <p className="text-2xl font-semibold text-slate-900">8.4%</p>
+                <p className="text-2xl font-semibold text-slate-900">{metricDisplay(metricValues.netApy)}</p>
+                <MetricDataStatus value={metricValues.netApy} updatedAt={dataUpdatedAt} loading={metricsLoading} error={metricsError} />
                 <p className="mt-1 text-xs text-green-700">+0.6% over 7 days</p>
               </CardContent>
             </Card>
@@ -149,7 +276,8 @@ export function Dashboard() {
                 </CardTitle>
               </CardHeader>
               <CardContent>
-                <p className="text-2xl font-semibold text-slate-900">$63.72</p>
+                <p className="text-2xl font-semibold text-slate-900">{metricDisplay(metricValues.yield24h)}</p>
+                <MetricDataStatus value={metricValues.yield24h} updatedAt={dataUpdatedAt} loading={metricsLoading} error={metricsError} />
                 <p className="mt-1 text-xs text-slate-500">Auto-compounded daily</p>
               </CardContent>
             </Card>
@@ -161,7 +289,8 @@ export function Dashboard() {
                 </CardTitle>
               </CardHeader>
               <CardContent>
-                <p className="text-2xl font-semibold text-slate-900">Low</p>
+                <p className="text-2xl font-semibold text-slate-900">{metricDisplay(metricValues.riskScore)}</p>
+                <MetricDataStatus value={metricValues.riskScore} updatedAt={dataUpdatedAt} loading={metricsLoading} error={metricsError} />
                 <p className="mt-1 text-xs text-slate-500">Within configured limits</p>
               </CardContent>
             </Card>
@@ -173,9 +302,15 @@ export function Dashboard() {
             <h2 id="positions-heading" className="text-xl font-semibold text-slate-900">
               Positions
             </h2>
+            <p id="vault-keyboard-hint" className="mt-1 text-sm text-slate-600">
+              Use the arrow keys to move between vaults and Enter to select one.
+            </p>
             <Card className="mt-3">
               <CardContent className="p-0">
-                <table className="w-full text-left text-sm">
+                <table
+                  className="w-full text-left text-sm"
+                  aria-describedby="vault-keyboard-hint"
+                >
                   <caption className="sr-only">
                     Active liquidity positions with allocation, APY, status, and value.
                   </caption>
@@ -199,25 +334,46 @@ export function Dashboard() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {positions.map((position) => (
-                      <tr key={position.pool}>
-                        <th scope="row" className="px-4 py-3 font-medium text-slate-900">
-                          {position.pool}
-                        </th>
-                        <td className="px-4 py-3 text-slate-600">{position.allocation}%</td>
-                        <td className="px-4 py-3 text-slate-600">{position.apy.toFixed(1)}%</td>
-                        <td className="px-4 py-3">
-                          <Badge variant={statusVariant[position.status]}>
-                            {position.status === 'healthy' ? 'Healthy' : 'Watch'}
-                          </Badge>
-                        </td>
-                        <td className="px-4 py-3 text-right text-slate-900">{position.value}</td>
-                      </tr>
-                    ))}
+                    {positions.map((position, index) => {
+                      const isSelected = selectedVault === position.pool;
+                      return (
+                        <tr
+                          key={position.pool}
+                          ref={(element) => {
+                            vaultRows.current[index] = element;
+                          }}
+                          tabIndex={isSelected ? 0 : -1}
+                          aria-current={isSelected ? 'true' : undefined}
+                          onClick={() => setSelectedVault(position.pool)}
+                          onKeyDown={(event) => handleVaultKeyDown(event, index)}
+                          className={[
+                            'cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-slate-900',
+                            isSelected
+                              ? 'bg-slate-100'
+                              : 'hover:bg-slate-50 focus-visible:bg-slate-50',
+                          ].join(' ')}
+                        >
+                          <th scope="row" className="px-4 py-3 font-medium text-slate-900">
+                            {position.pool}
+                          </th>
+                          <td className="px-4 py-3 text-slate-600">{position.allocation}%</td>
+                          <td className="px-4 py-3 text-slate-600">{position.apy.toFixed(1)}%</td>
+                          <td className="px-4 py-3">
+                            <Badge variant={statusVariant[position.status]}>
+                              {position.status === 'healthy' ? 'Healthy' : 'Watch'}
+                            </Badge>
+                          </td>
+                          <td className="px-4 py-3 text-right text-slate-900">{position.value}</td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </CardContent>
             </Card>
+            <p className="sr-only" role="status" aria-live="polite">
+              Selected vault: {selectedVault}
+            </p>
           </section>
 
           <section id="risk" aria-labelledby="risk-heading">
@@ -262,7 +418,8 @@ export function Dashboard() {
               <div
                 className="flex h-64 items-end gap-3"
                 role="img"
-                aria-label="Bar chart of net APY from 6.8% on Monday to 8.4% on Sunday."
+                aria-label={yieldChartName(yieldTrend)}
+                aria-describedby={yieldSummaryId}
               >
                 {yieldTrend.map((point) => {
                   const height = ((point.apy - 6) / 3) * 100;
@@ -281,23 +438,18 @@ export function Dashboard() {
                   );
                 })}
               </div>
-              <table className="sr-only">
-                <caption>Net APY by day</caption>
-                <thead>
-                  <tr>
-                    <th scope="col">Day</th>
-                    <th scope="col">Net APY</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {yieldTrend.map((point) => (
-                    <tr key={point.day}>
-                      <th scope="row">{point.day}</th>
-                      <td>{point.apy}%</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <ChartSummary
+                id={yieldSummaryId}
+                summary={yieldSummary}
+                table={{
+                  caption: 'Net APY by day',
+                  headers: ['Day', 'Net APY'],
+                  rows: yieldTrend.map((point) => ({
+                    header: point.day,
+                    cells: [formatApy(point.apy)],
+                  })),
+                }}
+              />
             </CardContent>
           </Card>
         </section>

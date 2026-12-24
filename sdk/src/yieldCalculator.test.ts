@@ -307,6 +307,77 @@ describe('YieldCalculator.simulateImpermanentLoss', () => {
   });
 });
 
+describe('YieldCalculator.shouldSkipHarvestForIL (Issue #273)', () => {
+  it('does not skip when IL is within tolerance', () => {
+    const result = YieldCalculator.shouldSkipHarvestForIL(1, 1, 500);
+    expect(result.skip).toBe(false);
+    expect(result.reason).toBeUndefined();
+  });
+
+  it('skips when current IL exceeds the tolerance', () => {
+    // 1→4 price ratio → ~20% IL = 2000 bps; tolerance is 500 bps
+    const result = YieldCalculator.shouldSkipHarvestForIL(1, 4, 500);
+    expect(result.skip).toBe(true);
+    expect(result.reason).toBeDefined();
+    expect(result.reason).toMatch(/Harvest skipped/);
+    expect(result.reason).toMatch(/500 bps/);
+  });
+
+  it('allows harvests right at the tolerance boundary (0 IL, 0 tolerance)', () => {
+    const result = YieldCalculator.shouldSkipHarvestForIL(1, 1, 0);
+    expect(result.skip).toBe(false);
+  });
+
+  it('reason includes both the computed IL and the tolerance', () => {
+    const result = YieldCalculator.shouldSkipHarvestForIL(1, 4, 100);
+    expect(result.reason).toMatch(/\d+ bps exceeds tolerance of 100 bps/);
+  });
+
+  it('handles a non-positive initial price ratio gracefully (zero IL)', () => {
+    const result = YieldCalculator.shouldSkipHarvestForIL(0, 1, 500);
+    expect(result.skip).toBe(false);
+  });
+});
+
+describe('YieldCalculator.shouldSkipHarvestForCost', () => {
+  it('approves harvest when expected reward exceeds estimated cost', () => {
+    const result = YieldCalculator.shouldSkipHarvestForCost(25, 10);
+    expect(result.skip).toBe(false);
+    expect(result.netGain).toBe(15);
+    expect(result.reason).toBeUndefined();
+  });
+
+  it('declines harvest when expected reward equals estimated cost', () => {
+    const result = YieldCalculator.shouldSkipHarvestForCost(10, 10);
+    expect(result.skip).toBe(true);
+    expect(result.netGain).toBe(0);
+    expect(result.reason).toMatch(/Harvest skipped/);
+  });
+
+  it('declines harvest when expected reward is less than estimated cost', () => {
+    const result = YieldCalculator.shouldSkipHarvestForCost(4, 10);
+    expect(result.skip).toBe(true);
+    expect(result.netGain).toBe(-6);
+    expect(result.reason).toMatch(/Harvest skipped/);
+  });
+
+  it('respects minNetGain threshold', () => {
+    const declined = YieldCalculator.shouldSkipHarvestForCost(15, 10, 5);
+    expect(declined.skip).toBe(true);
+    expect(declined.netGain).toBe(5);
+
+    const approved = YieldCalculator.shouldSkipHarvestForCost(16, 10, 5);
+    expect(approved.skip).toBe(false);
+    expect(approved.netGain).toBe(6);
+  });
+
+  it('declines harvest on negative or non-finite inputs', () => {
+    expect(YieldCalculator.shouldSkipHarvestForCost(-1, 5).skip).toBe(true);
+    expect(YieldCalculator.shouldSkipHarvestForCost(10, -1).skip).toBe(true);
+    expect(YieldCalculator.shouldSkipHarvestForCost(Number.NaN, 5).skip).toBe(true);
+  });
+});
+
 describe('YieldCalculator.computeHistoricalImpermanentLoss', () => {
   it('maps each price point to a timestamped IL percent', () => {
     const history = [

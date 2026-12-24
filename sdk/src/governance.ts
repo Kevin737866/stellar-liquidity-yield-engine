@@ -1,10 +1,11 @@
-﻿/**
+/**
  * Governance SDK Module
  * 
  * Provides JavaScript/TypeScript interface for the Stellar Yield Governance system.
  * Handles proposal creation, voting, fee claiming, and token delegation.
  */
 
+import { simulationReturnValue } from './utils/soroban';
 import { 
   Keypair, 
   SorobanRpc, 
@@ -14,6 +15,21 @@ import {
   scValToNative, 
   Contract
 } from 'stellar-sdk';
+import {
+  checkRpcHealth,
+  confirmTransactionWithResult,
+  DEFAULT_CONFIRMATION_POLL_INTERVAL_MS,
+  validateConfirmationTiming,
+  type RpcHealthCheckOptions,
+} from './utils/transaction';
+import { TransactionIntentCoordinator, createTransactionIntentFromTransaction } from './utils/transactionIntent';
+import { buildTransactionResult, xdrToBase64 } from './utils/transactionMetadata';
+import type {
+  TransactionMetadata,
+  TransactionResult,
+  TransactionStatus,
+} from './types';
+import { sdkLogger } from './logRedaction';
 
 // ===== Configuration =====
 
@@ -55,6 +71,30 @@ export const DEFAULT_GOVERNANCE_CONTRACTS: GovernanceContracts = {
   staking: process.env.STAKING_CONTRACT || UNCONFIGURED_CONTRACT,
   feeDistributor: process.env.FEE_DISTRIBUTOR_CONTRACT || UNCONFIGURED_CONTRACT,
 };
+
+/**
+ * A single proposal lifecycle event, as surfaced by the audit view.
+ * `timestamp` is the ledger close time (unix seconds) when known.
+ */
+export interface ProposalLifecycleEvent {
+  proposalId: number;
+  type: 'created' | 'vote' | 'state_changed' | 'queued' | 'executed' | 'canceled';
+  actor?: string;
+  state?: ProposalState;
+  ledger?: number;
+  timestamp?: number;
+  details?: Record<string, unknown>;
+}
+
+/**
+ * Read-only audit view of a proposal's lifecycle events, ordered oldest first.
+ */
+export interface ProposalAuditView {
+  proposalId: number;
+  events: ProposalLifecycleEvent[];
+  /** True when the requested range was truncated by `limit`. */
+  truncated: boolean;
+}
 
 /** True when `contractId` is a usable, explicitly configured contract ID. */
 export function isContractConfigured(contractId: string | undefined | null): boolean {
@@ -165,6 +205,157 @@ export function paginateProposals(
 }
 
 /**
+ * One account's governance participation across a proposal history.
+ *
+ * `eligibleProposals` counts the proposals whose voting window has opened
+ * (anything other than `Pending`), because a pending proposal cannot have been
+ * voted on yet. `participationRate` is `proposalsVoted / eligibleProposals` as
+ * a percentage with one decimal, and is 0 when there is nothing eligible.
+ */
+export interface GovernanceParticipationSummary {
+  account: string;
+  /** Proposals examined. */
+  totalProposals: number;
+  /** Proposals that reached a voting window. */
+  eligibleProposals: number;
+  /** Distinct proposals this account voted on, for or against. */
+  proposalsVoted: number;
+  /** Proposals this account cast a for-vote on. */
+  votesFor: number;
+  /** Proposals this account cast an against-vote on. */
+  votesAgainst: number;
+  /** Sum of the voting power committed across every vote. */
+  votingPowerUsed: bigint;
+  /** Participation percentage (0-100) over `eligibleProposals`. */
+  participationRate: number;
+  /** Proposals this account authored. */
+  proposalsCreated: number;
+  /** IDs of the proposals this account voted on, ascending by history order. */
+  votedProposalIds: number[];
+}
+
+/**
+ * `scValToNative` surfaces voter maps as either a JS `Map` or a plain object
+ * depending on the SDK version, so both shapes are accepted here.
+ */
+type VoterWeights = Record<string, bigint> | Map<string, bigint> | null | undefined;
+
+/**
+ * Normalize a raw voter weight. Values that do not look like an integer
+ * amount are treated as a zero-weight vote rather than throwing, because a
+ * single malformed entry must not take down a whole participation report.
+ */
+function toVotingWeight(raw: unknown): bigint {
+  if (typeof raw === 'bigint') {
+    return raw;
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return BigInt(Math.trunc(raw));
+  }
+  if (typeof raw === 'string' && /^-?\d+$/.test(raw.trim())) {
+    return BigInt(raw.trim());
+  }
+  return 0n;
+}
+
+/**
+ * Read one account's weight out of a proposal's voter map. Returns `undefined`
+ * when the account is absent, which is what distinguishes "did not vote" from
+ * "voted with zero weight".
+ */
+function readVoterWeight(voters: VoterWeights, account: string): bigint | undefined {
+  if (voters === null || voters === undefined) {
+    return undefined;
+  }
+  if (voters instanceof Map) {
+    return voters.has(account) ? toVotingWeight(voters.get(account)) : undefined;
+  }
+  if (typeof voters === 'object') {
+    const record = voters as Record<string, unknown>;
+    if (!Object.prototype.hasOwnProperty.call(record, account)) {
+      return undefined;
+    }
+    return toVotingWeight(record[account]);
+  }
+  return undefined;
+}
+
+/**
+ * Summarize one account's participation over a proposal history.
+ *
+ * This is pure so callers can reuse a proposal list they already hold (the UI
+ * does) without another RPC sweep. An account that appears in both voter maps
+ * of a proposal - which a re-vote can produce - is counted once toward
+ * `proposalsVoted` but its weight is counted on both sides.
+ *
+ * @throws TypeError when `account` is empty or `proposals` is not an array.
+ */
+export function summarizeGovernanceParticipation(
+  account: string,
+  proposals: readonly GovernanceProposal[]
+): GovernanceParticipationSummary {
+  if (typeof account !== 'string' || account.trim().length === 0) {
+    throw new TypeError(
+      'Governance participation summary requires a non-empty account address'
+    );
+  }
+  if (!Array.isArray(proposals)) {
+    throw new TypeError('Governance participation summary requires an array of proposals');
+  }
+
+  const address = account.trim();
+  let eligibleProposals = 0;
+  let proposalsVoted = 0;
+  let votesFor = 0;
+  let votesAgainst = 0;
+  let proposalsCreated = 0;
+  let votingPowerUsed = 0n;
+  const votedProposalIds: number[] = [];
+
+  for (const proposal of proposals) {
+    if (proposal.state !== ProposalState.Pending) {
+      eligibleProposals += 1;
+    }
+    if (proposal.proposer === address) {
+      proposalsCreated += 1;
+    }
+
+    const forWeight = readVoterWeight(proposal.forVoters, address);
+    const againstWeight = readVoterWeight(proposal.againstVoters, address);
+    if (forWeight === undefined && againstWeight === undefined) {
+      continue;
+    }
+
+    proposalsVoted += 1;
+    votedProposalIds.push(proposal.id);
+    if (forWeight !== undefined) {
+      votesFor += 1;
+      votingPowerUsed += forWeight;
+    }
+    if (againstWeight !== undefined) {
+      votesAgainst += 1;
+      votingPowerUsed += againstWeight;
+    }
+  }
+
+  return {
+    account: address,
+    totalProposals: proposals.length,
+    eligibleProposals,
+    proposalsVoted,
+    votesFor,
+    votesAgainst,
+    votingPowerUsed,
+    participationRate:
+      eligibleProposals === 0
+        ? 0
+        : Math.round((proposalsVoted / eligibleProposals) * 1000) / 10,
+    proposalsCreated,
+    votedProposalIds,
+  };
+}
+
+/**
  * Call data for proposal execution
  */
 export interface CallData {
@@ -191,10 +382,65 @@ export interface LockInfo {
 export interface SubmittedTransaction {
   hash: string;
   success: boolean;
+  /** Final transaction status, or an explicit TIMEOUT when confirmation expired. */
+  status?: TransactionStatus | string;
   /** Ledger the transaction was included in, once known. */
   ledger?: number;
   /** Why it did not succeed, when `success` is false. */
   error?: string;
+  /** Total fee charged in stroops, when available. */
+  fee?: string;
+  feeCharged?: string;
+  baseFee?: string;
+  maxFee?: string;
+  feeBump?: boolean;
+  feeSource?: string;
+  innerFee?: string;
+  envelopeXdr?: string;
+  resultXdr?: string;
+  resultMetaXdr?: string;
+  returnValueXdr?: string;
+  /** Normalized metadata extracted from the RPC responses and transaction envelope. */
+  metadata?: TransactionMetadata;
+  /** Explicit timeout metadata for bounded confirmation polling. */
+  timedOut?: boolean;
+  timeoutMs?: number;
+  /** Machine-readable failure code (for example CONFIRMATION_TIMEOUT). */
+  code?: string;
+}
+
+export interface SubmitTransactionOptions {
+  /** How long to wait for inclusion (default 60s). */
+  timeoutMs?: number;
+  /** Delay between confirmation polls (default 1s). */
+  pollIntervalMs?: number;
+  /** Opt in to an endpoint health check before submitting the transaction. */
+  rpcHealthCheck?: RpcHealthCheckOptions;
+}
+
+function toSubmittedTransaction(result: TransactionResult): SubmittedTransaction {
+  return {
+    hash: result.hash,
+    success: result.success,
+    status: result.status,
+    ledger: result.ledger,
+    error: result.error,
+    fee: result.fee,
+    feeCharged: result.feeCharged,
+    baseFee: result.baseFee,
+    maxFee: result.maxFee,
+    feeBump: result.feeBump,
+    feeSource: result.feeSource,
+    innerFee: result.innerFee,
+    envelopeXdr: result.envelopeXdr,
+    resultXdr: result.resultXdr,
+    resultMetaXdr: result.resultMetaXdr,
+    returnValueXdr: result.returnValueXdr,
+    metadata: result.metadata,
+    timedOut: result.timedOut,
+    timeoutMs: result.timeoutMs,
+    code: result.code,
+  };
 }
 
 /**
@@ -229,6 +475,9 @@ export class GovernanceSDK {
   private votingEscrowContractId: string;
   private stakingContractId: string;
   private feeDistributorContractId: string;
+  private confirmationTimeoutMs: number;
+  private confirmationPollIntervalMs: number;
+  private intentCoordinator = new TransactionIntentCoordinator();
 
   /**
    * @param sorobanRpcUrl Soroban RPC endpoint for the target network.
@@ -237,16 +486,25 @@ export class GovernanceSDK {
    * @param contracts Optional contract ID overrides. Anything omitted falls
    *   back to `DEFAULT_GOVERNANCE_CONTRACTS` (environment-driven). Browser
    *   callers must pass these explicitly since they cannot read `process.env`.
+   * @param options Optional client-wide transaction confirmation timing defaults.
    */
   constructor(
     sorobanRpcUrl: string,
     networkPassphrase: string,
     keypair?: Keypair,
-    contracts: Partial<GovernanceContracts> = {}
+    contracts: Partial<GovernanceContracts> = {},
+    options: { confirmationTimeoutMs?: number; confirmationPollIntervalMs?: number } = {}
   ) {
+    const confirmationTimeoutMs = options.confirmationTimeoutMs ?? 60_000;
+    const confirmationPollIntervalMs =
+      options.confirmationPollIntervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
+    validateConfirmationTiming(confirmationTimeoutMs, confirmationPollIntervalMs);
+
     this.server = new SorobanRpc.Server(sorobanRpcUrl);
     this.networkPassphrase = networkPassphrase;
     this.keypair = keypair;
+    this.confirmationTimeoutMs = confirmationTimeoutMs;
+    this.confirmationPollIntervalMs = confirmationPollIntervalMs;
     this.governanceContractId = contracts.governance || DEFAULT_GOVERNANCE_CONTRACTS.governance;
     this.votingEscrowContractId = contracts.votingEscrow || DEFAULT_GOVERNANCE_CONTRACTS.votingEscrow;
     this.stakingContractId = contracts.staking || DEFAULT_GOVERNANCE_CONTRACTS.staking;
@@ -264,6 +522,37 @@ export class GovernanceSDK {
       staking: this.stakingContractId,
       feeDistributor: this.feeDistributorContractId,
     };
+  }
+
+  /**
+   * Rotate a single protocol contract address at runtime (e.g. after a
+   * governance-approved upgrade). Only the named role is changed; all other
+   * roles keep their current values. The new ID must be a configured value.
+   *
+   * @throws if `contractId` is not a configured (non-placeholder) address.
+   */
+  rotateContract(role: keyof GovernanceContracts, contractId: string): void {
+    if (!isContractConfigured(contractId)) {
+      throw new Error(
+        `rotateContract: refusing to set "${role}" to an unconfigured contract ID`
+      );
+    }
+    switch (role) {
+      case 'governance':
+        this.governanceContractId = contractId;
+        break;
+      case 'votingEscrow':
+        this.votingEscrowContractId = contractId;
+        break;
+      case 'staking':
+        this.stakingContractId = contractId;
+        break;
+      case 'feeDistributor':
+        this.feeDistributorContractId = contractId;
+        break;
+      default:
+        throw new Error(`rotateContract: unknown contract role "${String(role)}"`);
+    }
   }
 
   // Validating accessors. Every call site reads the contract through these so
@@ -301,10 +590,83 @@ export class GovernanceSDK {
   }
 
   /**
+   * Build a read-only audit view of proposal lifecycle events.
+   *
+   * Events are read from the governance contract's `get_proposal_events`
+   * entrypoint. Boundary behavior: an unknown proposal ID yields an empty
+   * event list rather than an error; a non-positive or non-integer ID is
+   * rejected; `limit` is clamped to [1, 500] and `truncated` reports when more
+   * events existed. Failure behavior: RPC/simulation errors are propagated.
+   */
+  async getProposalAuditView(
+    proposalId: number,
+    options: { limit?: number; fromLedger?: number } = {}
+  ): Promise<ProposalAuditView> {
+    if (!Number.isInteger(proposalId) || proposalId <= 0) {
+      throw new Error('proposalId must be a positive integer');
+    }
+    const limit = Math.min(Math.max(options.limit ?? 100, 1), 500);
+    const fromLedger = options.fromLedger ?? 0;
+
+    const raw = await this.simulateCall(
+      this.governanceContract,
+      'get_proposal_events',
+      { proposal_id: proposalId, from_ledger: fromLedger, limit: limit + 1 }
+    );
+
+    const list: any[] = Array.isArray(raw) ? raw : [];
+    const truncated = list.length > limit;
+    const events: ProposalLifecycleEvent[] = list.slice(0, limit).map((e: any) => ({
+      proposalId,
+      type: e.type,
+      actor: e.actor,
+      state: e.state,
+      ledger: e.ledger !== undefined ? Number(e.ledger) : undefined,
+      timestamp: e.timestamp !== undefined ? Number(e.timestamp) : undefined,
+      details: e.details,
+    }));
+
+    return { proposalId, events, truncated };
+  }
+
+  /**
    * Set the keypair for signing transactions
    */
   setKeypair(keypair: Keypair): void {
     this.keypair = keypair;
+  }
+
+  /**
+   * Safely rotate the signer used by this client.
+   *
+   * Validates the new keypair before swapping it in, so a failed rotation
+   * never leaves the client without a usable signer. Returns the previous
+   * signer (if any) so callers can confirm or roll back the rotation.
+   *
+   * Failure behaviour:
+   * - `null` / `undefined` new keypair: throws, current signer is kept.
+   * - Keypair that cannot produce a public key: throws, current signer is kept.
+   * - Rotating to the same public key as the current signer: no-op, returns
+   *   the current signer unchanged.
+   */
+  rotateKeypair(next: Keypair): Keypair | undefined {
+    if (!next) {
+      throw new Error('rotateKeypair: a new keypair is required');
+    }
+    let nextKey: string;
+    try {
+      nextKey = next.publicKey();
+    } catch (error) {
+      throw new Error(
+        `rotateKeypair: supplied keypair is unusable: ${(error as Error).message}`
+      );
+    }
+    const previous = this.keypair;
+    if (previous && previous.publicKey() === nextKey) {
+      return previous;
+    }
+    this.keypair = next;
+    return previous;
   }
 
   /**
@@ -335,7 +697,7 @@ export class GovernanceSDK {
       );
       return BigInt(result);
     } catch (error) {
-      console.error('Error getting token balance:', error);
+      sdkLogger.error('Error getting token balance:', error);
       throw error;
     }
   }
@@ -352,7 +714,7 @@ export class GovernanceSDK {
       );
       return BigInt(result);
     } catch (error) {
-      console.error('Error getting total supply:', error);
+      sdkLogger.error('Error getting total supply:', error);
       throw error;
     }
   }
@@ -507,7 +869,7 @@ export class GovernanceSDK {
       );
       return BigInt(result);
     } catch (error) {
-      console.error('Error getting voting power:', error);
+      sdkLogger.error('Error getting voting power:', error);
       throw error;
     }
   }
@@ -529,7 +891,7 @@ export class GovernanceSDK {
       );
       return BigInt(result);
     } catch (error) {
-      console.error('Error getting boosted balance:', error);
+      sdkLogger.error('Error getting boosted balance:', error);
       throw error;
     }
   }
@@ -551,7 +913,7 @@ export class GovernanceSDK {
       );
       return Number(result);
     } catch (error) {
-      console.error('Error getting boost multiplier:', error);
+      sdkLogger.error('Error getting boost multiplier:', error);
       throw error;
     }
   }
@@ -586,7 +948,7 @@ export class GovernanceSDK {
         boostMultiplier
       };
     } catch (error) {
-      console.error('Error getting lock info:', error);
+      sdkLogger.error('Error getting lock info:', error);
       throw error;
     }
   }
@@ -690,7 +1052,7 @@ export class GovernanceSDK {
       );
       return BigInt(result);
     } catch (error) {
-      console.error('Error getting pending rewards:', error);
+      sdkLogger.error('Error getting pending rewards:', error);
       throw error;
     }
   }
@@ -712,7 +1074,7 @@ export class GovernanceSDK {
       );
       return BigInt(result);
     } catch (error) {
-      console.error('Error getting stake balance:', error);
+      sdkLogger.error('Error getting stake balance:', error);
       throw error;
     }
   }
@@ -757,7 +1119,7 @@ export class GovernanceSDK {
         transactions.push(tx);
       } catch (error) {
         // Week may have already been claimed
-        console.log(`Week ${week} already claimed or not available`);
+        sdkLogger.log(`Week ${week} already claimed or not available`);
       }
     }
 
@@ -781,7 +1143,7 @@ export class GovernanceSDK {
       );
       return BigInt(result);
     } catch (error) {
-      console.error('Error getting claimable fees:', error);
+      sdkLogger.error('Error getting claimable fees:', error);
       throw error;
     }
   }
@@ -798,7 +1160,7 @@ export class GovernanceSDK {
       );
       return BigInt(result);
     } catch (error) {
-      console.error('Error getting total fees:', error);
+      sdkLogger.error('Error getting total fees:', error);
       throw error;
     }
   }
@@ -982,7 +1344,7 @@ export class GovernanceSDK {
         passed: hasPassed
       };
     } catch (error) {
-      console.error('Error getting proposal:', error);
+      sdkLogger.error('Error getting proposal:', error);
       throw error;
     }
   }
@@ -1038,6 +1400,37 @@ export class GovernanceSDK {
   }
 
   /**
+   * Summarize one account's governance participation.
+   *
+   * Pass `options.proposals` to reuse a history the caller already fetched
+   * (the UI does, to avoid a second RPC sweep); otherwise the history is read
+   * through {@link getAllProposals}, bounded by `options.maxProposals`.
+   * Invalid input fails before any RPC request.
+   */
+  async getParticipationSummary(
+    account: string,
+    options: { proposals?: GovernanceProposal[]; maxProposals?: number } = {}
+  ): Promise<GovernanceParticipationSummary> {
+    if (typeof account !== 'string' || account.trim().length === 0) {
+      throw new TypeError(
+        'Governance participation summary requires a non-empty account address'
+      );
+    }
+
+    if (options.proposals !== undefined) {
+      return summarizeGovernanceParticipation(account, options.proposals);
+    }
+
+    const maxProposals = options.maxProposals ?? 1000;
+    if (!Number.isSafeInteger(maxProposals) || maxProposals < 1) {
+      throw new RangeError('maxProposals must be a positive integer');
+    }
+
+    const proposals = await this.getAllProposals(maxProposals);
+    return summarizeGovernanceParticipation(account, proposals);
+  }
+
+  /**
    * Get proposals by state
    */
   async getProposalsByState(state: ProposalState): Promise<GovernanceProposal[]> {
@@ -1087,7 +1480,7 @@ export class GovernanceSDK {
         insuranceReserveTarget: Number(insuranceReserve)
       };
     } catch (error) {
-      console.error('Error getting protocol parameters:', error);
+      sdkLogger.error('Error getting protocol parameters:', error);
       throw error;
     }
   }
@@ -1159,12 +1552,8 @@ export class GovernanceSDK {
         .build()
     );
 
-    if (
-      simResult.result &&
-      (simResult.result as any).status === 'SUCCESS' &&
-      (simResult.result as any).returnValue
-    ) {
-      return scValToNative((simResult.result as any).returnValue);
+    if (!SorobanRpc.Api.isSimulationError(simResult)) {
+      return scValToNative(simulationReturnValue(simResult));
     }
     return null;
   }
@@ -1222,55 +1611,101 @@ export class GovernanceSDK {
    */
   async submitTransaction(
     transaction: Transaction,
-    options: { timeoutMs?: number; pollIntervalMs?: number } = {}
+    options: SubmitTransactionOptions = {}
   ): Promise<SubmittedTransaction> {
-    const timeoutMs = options.timeoutMs ?? 60_000;
-    const pollIntervalMs = options.pollIntervalMs ?? 1_000;
+    const timeoutMs = options.timeoutMs ?? this.confirmationTimeoutMs;
+    const pollIntervalMs = options.pollIntervalMs ?? this.confirmationPollIntervalMs;
+    validateConfirmationTiming(timeoutMs, pollIntervalMs);
 
-    const sendResult = await this.server.sendTransaction(transaction);
-    const hash = sendResult.hash;
-
-    if (sendResult.status === 'ERROR') {
-      return {
-        hash,
-        success: false,
-        error: 'The RPC rejected this transaction (status ERROR).',
-      };
-    }
-
-    if (sendResult.status === 'TRY_AGAIN_LATER') {
-      return {
-        hash,
-        success: false,
-        error: 'The RPC asked us to retry later (status TRY_AGAIN_LATER).',
-      };
-    }
-
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const poll = await this.server.getTransaction(hash);
-
-      if (poll.status === 'SUCCESS') {
-        return { hash, success: true, ledger: poll.ledger };
+    const intent = createTransactionIntentFromTransaction(transaction);
+    return this.intentCoordinator.run(intent, async () => {
+      if (options.rpcHealthCheck) {
+        await checkRpcHealth(this.server, options.rpcHealthCheck);
       }
-      if (poll.status === 'FAILED') {
-        return {
+
+      const sendResult = await this.server.sendTransaction(transaction);
+      const hash = sendResult.hash;
+      const status = sendResult.status as string;
+
+      if (sendResult.status === 'ERROR') {
+        return toSubmittedTransaction(
+          buildTransactionResult({
+            hash,
+            sendResponse: sendResult,
+            transaction,
+            success: false,
+            status,
+            error: xdrToBase64(sendResult.errorResult) ?? 'Transaction submission failed',
+          }),
+        );
+      }
+
+      if (status === 'TRY_AGAIN_LATER') {
+        return toSubmittedTransaction(
+          buildTransactionResult({
+            hash,
+            sendResponse: sendResult,
+            transaction,
+            success: false,
+            status,
+            code: 'TRY_AGAIN_LATER',
+            error: 'The RPC asked us to retry later (status TRY_AGAIN_LATER).',
+          }),
+        );
+      }
+
+      if (status === 'SUCCESS') {
+        return toSubmittedTransaction(
+          buildTransactionResult({
+            hash,
+            sendResponse: sendResult,
+            transaction,
+            success: true,
+            status,
+          }),
+        );
+      }
+
+      const confirmation = await confirmTransactionWithResult(this.server, hash, {
+        timeoutMs,
+        intervalMs: pollIntervalMs,
+      });
+
+      if (confirmation.timedOut || !confirmation.response) {
+        return toSubmittedTransaction(
+          buildTransactionResult({
+            hash,
+            sendResponse: sendResult,
+            transaction,
+            success: false,
+            status: 'TIMEOUT',
+            timedOut: true,
+            timeoutMs,
+            code: 'CONFIRMATION_TIMEOUT',
+            error: `Timed out after ${timeoutMs}ms waiting for the transaction to be included.`,
+          }),
+        );
+      }
+
+      const poll = confirmation.response;
+      const confirmedStatus = poll.status as string;
+      const success = poll.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS;
+      return toSubmittedTransaction(
+        buildTransactionResult({
           hash,
-          success: false,
-          ledger: poll.ledger,
-          error: 'The transaction was included but failed on chain.',
-        };
-      }
-
-      // NOT_FOUND: still waiting for the next ledger close.
-      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-    }
-
-    return {
-      hash,
-      success: false,
-      error: `Timed out after ${timeoutMs}ms waiting for the transaction to be included.`,
-    };
+          sendResponse: sendResult,
+          getResponse: poll,
+          transaction,
+          success,
+          status: confirmedStatus,
+          error: success
+            ? undefined
+            : confirmedStatus === SorobanRpc.Api.GetTransactionStatus.FAILED
+              ? 'The transaction was included but failed on chain.'
+              : `Unexpected confirmation status: ${confirmedStatus}`,
+        }),
+      );
+    });
   }
 }
 

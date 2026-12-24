@@ -1,5 +1,8 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useWalletPrompt } from '../hooks/useWalletPrompt';
+'use client';
+
+import React, { useState, useEffect, useMemo, useCallback, useId } from 'react';
 import {
     PieChart,
     Pie,
@@ -25,6 +28,9 @@ import {
     FaChevronUp,
     FaInfoCircle
 } from 'react-icons/fa';
+import { isTimestampInDateRange } from '../lib/dateRange';
+import { buildTokenShareView } from '../lib/chartSummary';
+import { ChartSummary } from './ui/chart-summary';
 
 // Types
 interface RewardStream {
@@ -118,6 +124,8 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
     horizonServer,
     networkPassphrase,
     onGetQuote,
+    vaultFeeRateBps,
+    vaultFeesEarnedUsd,
 }) => {
     // State
     const [isLoading, setIsLoading] = useState<boolean>(false);
@@ -129,11 +137,28 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
     const [convertToToken, setConvertToToken] = useState<string>('USDC');
     const [autoCompoundConfigs, setAutoCompoundConfigs] = useState<Map<string, AutoCompoundConfig>>(new Map());
     const [rewardHistory, setRewardHistory] = useState<RewardHistoryEntry[]>([]);
+    const [historyStartDate, setHistoryStartDate] = useState('');
+    const [historyEndDate, setHistoryEndDate] = useState('');
+    const historyId = useId();
+    const pieSummaryId = useId();
     const [error, setError] = useState<string | null>(null);
     const [success, setSuccess] = useState<string | null>(null);
     const [swapQuote, setSwapQuote] = useState<SwapQuote | null>(null);
     const [isLoadingQuote, setIsLoadingQuote] = useState<boolean>(false);
     const [quoteError, setQuoteError] = useState<string | null>(null);
+
+    const filteredRewardHistory = useMemo(
+        () =>
+            rewardHistory.filter(entry =>
+                isTimestampInDateRange(entry.timestamp, {
+                    startDate: historyStartDate,
+                    endDate: historyEndDate
+                })
+            ),
+        [rewardHistory, historyStartDate, historyEndDate]
+    );
+    const invalidHistoryRange =
+        Boolean(historyStartDate && historyEndDate) && historyStartDate > historyEndDate;
 
     // Calculate total USD value
     const totalUsdValue = useMemo(() => {
@@ -152,6 +177,17 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                 fill: TOKEN_COLORS[reward.tokenSymbol] || TOKEN_COLORS.default
             }));
     }, [pendingRewards]);
+
+    // Text summary and percent per token, from the same values the pie draws
+    const pieView = useMemo(
+        () => buildTokenShareView('Reward distribution', pieChartData),
+        [pieChartData]
+    );
+    // `sharePercent` is per entry; recharts reserves the name `percent`
+    const pieData = useMemo(
+        () => pieChartData.map((entry, index) => ({ ...entry, sharePercent: pieView.percents[index] })),
+        [pieChartData, pieView]
+    );
 
     // Handle stream selection
     const handleStreamToggle = useCallback((index: number) => {
@@ -310,7 +346,7 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
             'Type'
         ];
 
-        const rows = rewardHistory.map(entry => [
+        const rows = filteredRewardHistory.map(entry => [
             entry.timestamp.toString(),
             new Date(entry.timestamp).toISOString(),
             entry.streamIndex.toString(),
@@ -334,7 +370,7 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
         a.download = `reward-history-${user}-${Date.now()}.csv`;
         a.click();
         URL.revokeObjectURL(url);
-    }, [rewardHistory, user]);
+    }, [filteredRewardHistory, user]);
 
     // Format amount
     const formatAmount = useCallback((amount: string | number, decimals: number = 7) => {
@@ -405,6 +441,50 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                 </div>
             )}
 
+            <section className="card vault-fee-reward-report" aria-labelledby="vault-fee-reward-heading">
+                <div className="card-header">
+                    <h3 id="vault-fee-reward-heading">Vault fee &amp; reward breakdown</h3>
+                    <span className="text-muted">Vault: {vault}</span>
+                </div>
+                <div className="summary-grid">
+                    <div className="summary-item">
+                        <span className="summary-label">Vault fee rate</span>
+                        <strong>{typeof vaultFeeRateBps === 'number' && Number.isFinite(vaultFeeRateBps)
+                            ? (vaultFeeRateBps / 100).toFixed(2) + '%'
+                            : 'Unavailable'}</strong>
+                    </div>
+                    <div className="summary-item">
+                        <span className="summary-label">Fees earned (USD)</span>
+                        <strong>{typeof vaultFeesEarnedUsd === 'number' && Number.isFinite(vaultFeesEarnedUsd)
+                            ? formatUsd(vaultFeesEarnedUsd)
+                            : 'Not reported'}</strong>
+                    </div>
+                    <div className="summary-item">
+                        <span className="summary-label">Pending rewards (USD)</span>
+                        <strong>{formatUsd(totalPendingRewards)}</strong>
+                    </div>
+                </div>
+                <h4>Pending rewards by token</h4>
+                {pendingRewards.length === 0 ? (
+                    <p className="no-rewards" role="status">No pending rewards for this vault.</p>
+                ) : (
+                    <div className="rewards-table-container">
+                        <table className="rewards-table">
+                            <thead><tr><th scope="col">Token</th><th scope="col">Amount</th><th scope="col">USD value</th></tr></thead>
+                            <tbody>
+                                {pendingRewards.map((reward) => (
+                                    <tr key={reward.token}>
+                                        <td>{reward.tokenSymbol}</td>
+                                        <td>{formatAmount(reward.amountNormalized)}</td>
+                                        <td>{formatUsd(reward.usdValue)}</td>
+                                    </tr>
+                                ))}
+                            </tbody>
+                        </table>
+                    </div>
+                )}
+            </section>
+
             <div className="dashboard-content">
                 {/* Left Column - Pie Chart and Summary */}
                 <div className="dashboard-left">
@@ -416,18 +496,27 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                         </div>
                         <div className="chart-container">
                             {pieChartData.length > 0 ? (
+                                <>
+                                <div
+                                    role="img"
+                                    aria-label="Donut chart of pending rewards by token."
+                                    aria-describedby={pieSummaryId}
+                                >
                                 <ResponsiveContainer width="100%" height={250}>
                                     <PieChart>
                                         <Pie
-                                            data={pieChartData}
+                                            data={pieData}
                                             cx="50%"
                                             cy="50%"
                                             innerRadius={CHART_CONFIG.innerRadius}
                                             outerRadius={CHART_CONFIG.outerRadius}
                                             paddingAngle={CHART_CONFIG.paddingAngle}
                                             dataKey="value"
+                                            label={({ payload }: { payload: { name: string; sharePercent: number } }) =>
+                                                `${payload.name} ${payload.sharePercent}%`
+                                            }
                                         >
-                                            {pieChartData.map((entry, index) => (
+                                            {pieData.map((entry, index) => (
                                                 <Cell
                                                     key={`cell-${index}`}
                                                     fill={entry.fill}
@@ -452,12 +541,31 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                                             height={36}
                                             formatter={(value, entry: any) => (
                                                 <span style={{ color: '#fff' }}>
-                                                    {value} ({formatUsd(entry.payload.usdValue)})
+                                                    {value} {entry.payload.sharePercent}% ({formatUsd(entry.payload.usdValue)})
                                                 </span>
                                             )}
                                         />
                                     </PieChart>
                                 </ResponsiveContainer>
+                                </div>
+                                <ChartSummary
+                                    id={pieSummaryId}
+                                    summary={pieView.summary}
+                                    style={{ color: 'inherit' }}
+                                    table={{
+                                        caption: 'Pending rewards by token',
+                                        headers: ['Token', 'Share', 'Amount', 'Value'],
+                                        rows: pieView.rows.map(row => ({
+                                            header: row.name,
+                                            cells: [
+                                                `${row.percent}%`,
+                                                `${formatAmount(row.value)} ${row.name}`,
+                                                formatUsd(row.usdValue)
+                                            ]
+                                        }))
+                                    }}
+                                />
+                                </>
                             ) : (
                                 <div className="no-rewards">
                                     <FaCoins />
@@ -790,11 +898,53 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                             <button className="close-btn" onClick={() => setShowHistoryPanel(false)}>×</button>
                         </div>
                         <div className="modal-content">
+                            <div className="history-date-range">
+                                <div>
+                                    <label htmlFor={`${historyId}-start`}>Start date</label>
+                                    <input
+                                        id={`${historyId}-start`}
+                                        type="date"
+                                        value={historyStartDate}
+                                        max={historyEndDate || undefined}
+                                        onChange={event => setHistoryStartDate(event.target.value)}
+                                    />
+                                </div>
+                                <div>
+                                    <label htmlFor={`${historyId}-end`}>End date</label>
+                                    <input
+                                        id={`${historyId}-end`}
+                                        type="date"
+                                        value={historyEndDate}
+                                        min={historyStartDate || undefined}
+                                        onChange={event => setHistoryEndDate(event.target.value)}
+                                    />
+                                </div>
+                                <button
+                                    className="btn btn-secondary"
+                                    type="button"
+                                    onClick={() => {
+                                        setHistoryStartDate('');
+                                        setHistoryEndDate('');
+                                    }}
+                                    disabled={!historyStartDate && !historyEndDate}
+                                >
+                                    Clear dates
+                                </button>
+                            </div>
+                            {invalidHistoryRange ? (
+                                <p role="alert" className="history-range-error">
+                                    End date must be on or after the start date.
+                                </p>
+                            ) : (
+                                <p className="history-range-summary" aria-live="polite">
+                                    Showing {filteredRewardHistory.length} of {rewardHistory.length} reward entries.
+                                </p>
+                            )}
                             <div className="history-actions">
                                 <button
                                     className="btn btn-secondary"
                                     onClick={handleExportCSV}
-                                    disabled={rewardHistory.length === 0}
+                                    disabled={filteredRewardHistory.length === 0 || invalidHistoryRange}
                                 >
                                     <FaDownload />
                                     Export CSV
@@ -820,8 +970,14 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                                                     No reward history available
                                                 </td>
                                             </tr>
+                                        ) : filteredRewardHistory.length === 0 ? (
+                                            <tr>
+                                                <td colSpan={6} className="no-history">
+                                                    No reward entries match the selected date range
+                                                </td>
+                                            </tr>
                                         ) : (
-                                            rewardHistory.map((entry, idx) => (
+                                            filteredRewardHistory.map((entry, idx) => (
                                                 <tr key={idx}>
                                                     <td>{new Date(entry.timestamp).toLocaleDateString()}</td>
                                                     <td>
@@ -1359,6 +1515,42 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
           margin-bottom: 16px;
         }
 
+        .history-date-range {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: flex-end;
+          gap: 12px;
+          margin-bottom: 12px;
+        }
+
+        .history-date-range label {
+          display: block;
+          margin-bottom: 6px;
+          font-size: 13px;
+        }
+
+        .history-date-range input {
+          padding: 8px;
+          background: #1f2937;
+          border: 1px solid #4b5563;
+          border-radius: 6px;
+          color: #fff;
+        }
+
+        .history-range-summary,
+        .history-range-error {
+          margin-bottom: 12px;
+          font-size: 13px;
+        }
+
+        .history-range-summary {
+          color: #9ca3af;
+        }
+
+        .history-range-error {
+          color: #fca5a5;
+        }
+
         .history-table-container {
           overflow-x: auto;
         }
@@ -1461,6 +1653,10 @@ export interface RewardDashboardProps {
      * estimates instead of displaying fabricated 1:1 conversions.
      */
     onGetQuote?: (input: SwapQuoteInput[], targetToken: string) => Promise<SwapQuote>;
+    /** Vault fee rate in basis points, supplied from on-chain vault info. */
+    vaultFeeRateBps?: number;
+    /** Realized fee revenue in USD; omitted when the data source cannot report it. */
+    vaultFeesEarnedUsd?: number;
 }
 
 export default RewardDashboard;

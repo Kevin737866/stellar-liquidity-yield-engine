@@ -1,6 +1,18 @@
 import { Address, Horizon } from 'stellar-sdk';
 import axios from 'axios';
+import { safeLogText } from './logRedaction';
 import { WriteRateLimiter } from './utils/rateLimiter';
+import { BoundedCache, type BoundedCacheStats } from './utils/boundedCache';
+import { sdkLogger } from './logRedaction';
+
+/**
+ * Default number of scanned pools retained in `ArbitrageScanner`'s cache.
+ *
+ * A scan reads at most 200 pools (Horizon's page limit), so the default keeps
+ * every pool from several scans without allowing an unbounded map to grow in a
+ * long-running keeper.
+ */
+export const DEFAULT_POOL_CACHE_CAPACITY = 500;
 
 export interface Opportunity {
   pool_id: string;
@@ -16,7 +28,7 @@ export interface Opportunity {
   net_profit: bigint;
   apy_delta: number;
   recommended: boolean;
-  confidence: number; // 0-100, confidence score based on data age and sample size
+  confidence?: number; // 0-100, confidence score based on data age and sample size
 }
 
 export interface RoundTripCostEstimate {
@@ -57,7 +69,7 @@ export interface PoolMetrics {
   reserve_b: bigint;
   volatility_24h: number;
   volatility_7d: number;
-  confidence: number; // 0-100, confidence score based on data age and sample size
+  confidence?: number; // 0-100, confidence score based on data age and sample size
 }
 
 /**
@@ -95,6 +107,10 @@ export function calculateConfidence(
   maxSampleSize: number = 50,
   halfLifeSeconds: number = 86400, // 24 hours
 ): number {
+  // No observations means no evidence, regardless of how recent the
+  // (nonexistent) observation is.
+  if (sampleSize <= 0) return 0;
+
   // Sample size component: 0-50 points maps to 0-50 confidence
   const sampleScore = Math.min(sampleSize / maxSampleSize, 1) * 50;
   
@@ -150,23 +166,59 @@ export function realizedVolatilityBp(
  * returned so the pool is skipped instead of being risk-assessed on
  * fabricated numbers.
  */
+/** Minimal fetch-compatible response shape used by the SDK (#414). */
+export interface SdkHttpResponse {
+  ok: boolean;
+  status: number;
+  json(): Promise<any>;
+}
+
+/** Caller-supplied HTTP function, for example `globalThis.fetch`, a proxy, or a test double (#414). */
+export type SdkFetch = (url: string, init?: { headers?: Record<string, string> }) => Promise<SdkHttpResponse>;
+
 export class HorizonVolatilitySource implements VolatilitySource {
   private horizonServer: Horizon.Server;
+  private horizonUrl: string;
+  private fetchImpl?: SdkFetch;
   private now: () => number;
 
-  constructor(horizonUrl: string = 'https://horizon.stellar.org', options?: { now?: () => number }) {
+  /**
+   * With `options.fetch`, trades are requested through that function, so callers
+   * control transport, timeouts and proxies. Without it, the stellar-sdk Horizon client is used.
+   */
+  constructor(
+    horizonUrl: string = 'https://horizon.stellar.org',
+    options?: { now?: () => number; fetch?: SdkFetch },
+  ) {
+    this.horizonUrl = horizonUrl.replace(/\/+$/, '');
     this.horizonServer = new Horizon.Server(horizonUrl);
+    this.fetchImpl = options?.fetch;
     this.now = options?.now ?? (() => Date.now());
   }
 
-  async getVolatility(poolId: string): Promise<VolatilityMetrics | null> {
-    try {
-      const trades = await this.horizonServer
+  private async fetchTrades(poolId: string): Promise<any[]> {
+    if (!this.fetchImpl) {
+      const page = await this.horizonServer
         .trades()
         .forLiquidityPool(poolId)
         .order('desc')
         .limit(200)
         .call();
+      return page.records;
+    }
+    const url = `${this.horizonUrl}/liquidity_pools/${encodeURIComponent(poolId)}/trades?order=desc&limit=200`;
+    const response = await this.fetchImpl(url, { headers: { accept: 'application/json' } });
+    if (!response.ok) {
+      throw new Error(`Horizon trades request failed with HTTP ${response.status}`);
+    }
+    const body = await response.json();
+    return Array.isArray(body?._embedded?.records) ? body._embedded.records : [];
+  }
+
+  async getVolatility(poolId: string): Promise<VolatilityMetrics | null> {
+    try {
+      const records = await this.fetchTrades(poolId);
+      const trades = { records };
 
       const nowSec = Math.floor(this.now() / 1000);
       const cutoff24h = nowSec - 24 * 60 * 60;
@@ -199,7 +251,10 @@ export class HorizonVolatilitySource implements VolatilitySource {
         sampleSize_7d: windowPrices.length,
       };
     } catch (error) {
-      console.error(`Failed to fetch price history for pool ${poolId}:`, error);
+      // Pool IDs are hashes; the error text may include account IDs. Redacted when opted in (#416).
+      sdkLogger.error(
+        safeLogText(`Failed to fetch price history for pool ${poolId}: ${error instanceof Error ? error.message : String(error)}`),
+      );
       return null;
     }
   }
@@ -209,7 +264,7 @@ export class ArbitrageScanner {
   private horizonServer: Horizon.Server;
   private volatilitySource: VolatilitySource;
   private roundTripCostEstimator?: RoundTripCostEstimator;
-  private poolCache: Map<string, PoolMetrics> = new Map();
+  private poolCache: BoundedCache<string, PoolMetrics>;
   private lastScanTime: number = 0;
   private cacheExpiry: number = 60000; // 60 seconds
 
@@ -218,11 +273,24 @@ export class ArbitrageScanner {
     options: {
       volatilitySource?: VolatilitySource;
       roundTripCostEstimator?: RoundTripCostEstimator;
+      /** Maximum pools retained in the scan cache. Default 500. */
+      cacheCapacity?: number;
+      /** Optional per-entry TTL in ms; omitted means entries never expire. */
+      cacheTtlMs?: number;
     } = {},
   ) {
     this.horizonServer = new Horizon.Server(horizonUrl);
     this.volatilitySource = options.volatilitySource ?? new HorizonVolatilitySource(horizonUrl);
     this.roundTripCostEstimator = options.roundTripCostEstimator;
+    this.poolCache = new BoundedCache<string, PoolMetrics>({
+      capacity: options.cacheCapacity ?? DEFAULT_POOL_CACHE_CAPACITY,
+      ttlMs: options.cacheTtlMs,
+    });
+  }
+
+  /** Cache counters, useful for keeper health/metrics endpoints. */
+  get cacheStats(): BoundedCacheStats {
+    return this.poolCache.stats;
   }
 
   /**
@@ -255,7 +323,7 @@ export class ArbitrageScanner {
       this.lastScanTime = now;
       return poolMetrics;
     } catch (error) {
-      console.error('Error scanning pools:', error);
+      sdkLogger.error('Error scanning pools:', error);
       return [];
     }
   }
@@ -339,7 +407,7 @@ export class ArbitrageScanner {
       !scanOptions.investmentAsset ||
       !scanOptions.sourcePoolId
     ) {
-      console.warn(
+      sdkLogger.warn(
         'Skipping arbitrage opportunities because a valid investment and round-trip cost estimator are required',
       );
       return opportunities;
@@ -352,13 +420,13 @@ export class ArbitrageScanner {
         !Number.isSafeInteger(pool.volatility_24h) ||
         pool.volatility_24h < 0
       ) {
-        console.warn(`Skipping pool ${pool.pool_id}: invalid APY or risk metrics`);
+        sdkLogger.warn(`Skipping pool ${pool.pool_id}: invalid APY or risk metrics`);
         continue;
       }
 
       const apy_delta = Math.max(0, pool.current_apy - currentVaultApy);
       if (!Number.isSafeInteger(apy_delta)) {
-        console.warn(`Skipping pool ${pool.pool_id}: APY difference exceeds safe precision`);
+        sdkLogger.warn(`Skipping pool ${pool.pool_id}: APY difference exceeds safe precision`);
         continue;
       }
 
@@ -373,7 +441,7 @@ export class ArbitrageScanner {
             destinationPoolId: pool.pool_id,
           });
         } catch (error) {
-          console.error(`Failed to estimate round-trip costs for pool ${pool.pool_id}:`, error);
+          sdkLogger.error(`Failed to estimate round-trip costs for pool ${pool.pool_id}:`, error);
           continue;
         }
 
@@ -387,7 +455,7 @@ export class ArbitrageScanner {
           estimate.executionCost < BigInt(0) ||
           estimate.protocolCost < BigInt(0)
         ) {
-          console.warn(
+          sdkLogger.warn(
             `Skipping pool ${pool.pool_id}: round-trip cost estimate is unavailable, invalid, or in incompatible units`,
           );
           continue;
@@ -418,6 +486,7 @@ export class ArbitrageScanner {
           net_profit,
           apy_delta,
           recommended: netApyDelta >= minApyDelta * 2,
+          confidence: pool.confidence,
         });
       }
     }
@@ -555,8 +624,8 @@ export class ArbitrageExecutor {
         // 3. Submit to network
         // 4. Wait for confirmation
 
-        console.log(`Executing arbitrage: ${currentPoolId} -> ${opportunity.pool_id}`);
-        console.log(`Amount: ${amount}, Projected APY gain: ${opportunity.apy_delta} bp`);
+        sdkLogger.log(`Executing arbitrage: ${currentPoolId} -> ${opportunity.pool_id}`);
+        sdkLogger.log(`Amount: ${amount}, Projected APY gain: ${opportunity.apy_delta} bp`);
 
         // Simulated successful execution
         const txHash = `tx_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
@@ -648,8 +717,20 @@ export class ArbitrageOptimizer {
         b.investment_amount > BigInt(0)
           ? Number((b.net_profit * BigInt(10000)) / b.investment_amount)
           : Number.NEGATIVE_INFINITY;
-      const scoreA = netApyDeltaA - a.il_risk * riskFactor;
-      const scoreB = netApyDeltaB - b.il_risk * riskFactor;
+      // Without a cost estimate, fall back to the raw APY delta so the ranking
+      // still reflects the opportunity's upside.
+      const baseA = Number.isFinite(netApyDeltaA)
+        ? netApyDeltaA
+        : a.apy_delta;
+      const baseB = Number.isFinite(netApyDeltaB)
+        ? netApyDeltaB
+        : b.apy_delta;
+      // Confidence is a small tie-breaker; it must not overwhelm a real risk
+      // difference between two otherwise comparable opportunities.
+      const confidenceA = (a.confidence ?? 100) * 0.1;
+      const confidenceB = (b.confidence ?? 100) * 0.1;
+      const scoreA = baseA + confidenceA - a.il_risk * riskFactor;
+      const scoreB = baseB + confidenceB - b.il_risk * riskFactor;
       return scoreB - scoreA;
     });
   }

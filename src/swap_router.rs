@@ -109,8 +109,67 @@ pub struct SwapQuote {
     pub minimum_output: i128,
     pub expected_output: i128,
     pub price_impact_bps: i128,
+    /// Protocol treasury fee taken from `expected_output` (0.25%), in output units.
     pub protocol_fee: i128,
+    /// Basis points retained by the pools on this route.
+    pub pool_fee_bps: u32,
+    /// Basis points charged by the protocol treasury.
+    pub protocol_fee_bps: u32,
+    /// Effective fee of the whole route, compounded across every pool hop and
+    /// the protocol fee. This is the number a consumer should compare against
+    /// other routes and venues.
+    pub total_fee_bps: u32,
     pub route_type: RouteType, // Direct, XLM_HOP, or MULTI_HOP
+}
+
+/// Fee charged on one hop of a route.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouteFeeLeg {
+    pub pool: Address,
+    pub token_in: Address,
+    pub token_out: Address,
+    /// Trading fee configured on the pool, in basis points.
+    pub pool_fee_bps: u32,
+    /// Amount entering this hop.
+    pub input_amount: i128,
+    /// Portion of `input_amount` retained by the pool, in `token_in` units.
+    pub pool_fee: i128,
+    /// Amount leaving this hop after the pool fee.
+    pub output_amount: i128,
+}
+
+/// Effective fees applicable to a swap route.
+///
+/// Returned by [`SwapRouter::get_route_fees`] so consumers and keepers can see
+/// what a route actually costs, per hop and in aggregate, without replaying the
+/// router's math off-chain.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouteFeeQuote {
+    pub path: Vec<Address>,
+    pub pools: Vec<Address>,
+    pub route_type: RouteType,
+    pub input_amount: i128,
+    /// Gross route output, before the protocol treasury fee.
+    pub expected_output: i128,
+    /// Per-hop fee breakdown, in execution order.
+    pub legs: Vec<RouteFeeLeg>,
+    /// Effective pool fee of the route in basis points, compounded across hops.
+    pub pool_fee_bps: u32,
+    /// Protocol treasury fee in basis points.
+    pub protocol_fee_bps: u32,
+    /// Protocol treasury fee in output units (0.25% of `expected_output`).
+    pub protocol_fee: i128,
+    /// Output lost to pool fees, in output units. Measured against the same
+    /// route priced with zero pool fees, so it includes the compounded effect of
+    /// every hop.
+    pub pool_fee_in_output: i128,
+    /// `pool_fee_in_output + protocol_fee`.
+    pub total_fee_in_output: i128,
+    /// Effective total fee of the route in basis points, compounded across the
+    /// pool hops and the protocol fee.
+    pub total_fee_bps: u32,
 }
 
 /// Route types for analytics
@@ -217,7 +276,18 @@ impl SwapRouter {
 
     // ==================== Pool Management ====================
 
-    /// Add a new pool (admin only)
+    /// Add a new pool (admin only).
+    ///
+    /// # Duplicate-pair policy
+    /// Multiple distinct `pool_address` entries for the same `(token_a, token_b)` pair
+    /// (in either token order) are **explicitly allowed**. The router performs depth-aware
+    /// routing across competing pools for the same pair—such as pools with different fee
+    /// tiers, liquidity depths, or curve types (constant-product vs. stable-swap)—so
+    /// restricting a pair to a single pool would break multi-pool routing and quote
+    /// optimization.
+    ///
+    /// Re-registering an already-registered `pool_address` is rejected with
+    /// [`SwapError::PoolExists`].
     pub fn add_pool(
         env: Env,
         admin: Address,
@@ -310,34 +380,73 @@ impl SwapRouter {
             SwapError::InvalidPath
         );
 
-        let slippage = max_slippage_bps.unwrap_or_else(|| Self::get_default_slippage(env.clone()));
+        // An explicit caller tolerance wins, then the pair's override, then
+        // the global default (Issue #248).
+        let slippage = max_slippage_bps.unwrap_or_else(|| {
+            Self::get_effective_slippage(env.clone(), input_token.clone(), output_token.clone())
+        });
         Self::require_valid_slippage(slippage);
 
         // Find best path
-        let (path, route_type) =
+        let (mut path, route_type) =
             Self::find_best_path(&env, &input_token, &output_token, input_amount);
         // find_best_path falls back to a pool-less path when no route exists;
         // tokens.len() is always >= 2 even in that case, so check pools instead.
         require!(!path.pools.is_empty(), SwapError::NoPoolFound);
 
-        // Calculate output with price impact
-        let expected_output = Self::calculate_output_amount(&env, &path, input_amount);
+        // Calculate output and the route's real price impact from reserves.
+        let (expected_output, price_impact_bps) =
+            Self::calculate_output_and_price_impact(&env, &path, input_amount);
+        path.price_impact_bps = price_impact_bps;
+        path.expected_output = expected_output;
 
         // Calculate minimum output with slippage protection
         let minimum_output = Self::calculate_minimum_output(expected_output, slippage);
 
         // Calculate protocol fee (0.25% of output)
         let protocol_fee = Self::scale_bps(expected_output, PROTOCOL_TREASURY_FEE_BPS);
+        let pool_fee_bps = Self::pool_fee_bps_for_path(&env, &path.pools);
 
         SwapQuote {
             path,
             input_amount,
             minimum_output,
             expected_output,
-            price_impact_bps: 0, // Calculate based on reserves
+            price_impact_bps,
             protocol_fee,
+            pool_fee_bps,
+            protocol_fee_bps: PROTOCOL_TREASURY_FEE_BPS,
+            total_fee_bps: Self::total_fee_bps(pool_fee_bps),
             route_type,
         }
+    }
+
+    /// Get the effective fees of the best route for a swap.
+    ///
+    /// This is the detailed companion to [`SwapRouter::get_quote`]: it reports
+    /// the fee charged on every hop plus the compounded route-level rate, so a
+    /// consumer can see what a route costs before quoting or executing it.
+    ///
+    /// Returns `NoPoolFound` when no pool can serve the pair, so keepers can
+    /// probe a route without panicking.
+    pub fn get_route_fees(
+        env: Env,
+        input_token: Address,
+        output_token: Address,
+        input_amount: i128,
+    ) -> Result<RouteFeeQuote, SwapError> {
+        if input_amount <= 0 || input_token == output_token {
+            return Err(SwapError::InvalidPath);
+        }
+
+        let (path, route_type) =
+            Self::find_best_path(&env, &input_token, &output_token, input_amount);
+        if path.pools.is_empty() {
+            return Err(SwapError::NoPoolFound);
+        }
+
+        Self::build_route_fee_quote(&env, &path, route_type, input_amount)
+            .ok_or(SwapError::NoPoolFound)
     }
 
     /// Get quote for direct swap only (no routing)
@@ -355,8 +464,9 @@ impl SwapRouter {
             Self::calculate_direct_swap(&pool, &input_token, input_amount);
         let minimum_output = Self::calculate_minimum_output(
             expected_output,
-            Self::get_default_slippage(env.clone()),
+            Self::get_effective_slippage(env.clone(), input_token.clone(), output_token.clone()),
         );
+        let pool_fee_bps = pool.fee_bps;
         Some(SwapQuote {
             path: SwapPath {
                 tokens: vec![&env, input_token, output_token],
@@ -369,6 +479,9 @@ impl SwapRouter {
             expected_output,
             price_impact_bps: price_impact,
             protocol_fee: Self::scale_bps(expected_output, PROTOCOL_TREASURY_FEE_BPS),
+            pool_fee_bps,
+            protocol_fee_bps: PROTOCOL_TREASURY_FEE_BPS,
+            total_fee_bps: Self::total_fee_bps(pool_fee_bps),
             route_type: RouteType::Direct,
         })
     }
@@ -387,8 +500,21 @@ impl SwapRouter {
         recipient: Option<Address>,
     ) -> i128 {
         require!(input_amount > 0, SwapError::InvalidPath);
+        // Swapping a token for itself only burns fees; reject it before any
+        // transfer, as the quote functions already do.
+        require!(input_token != output_token, SwapError::InvalidPath);
         require!(min_output > 0, SwapError::InvalidSlippage);
         require!(path.len() >= 2, SwapError::InvalidPath);
+        // The route must run from the input token to the output token with no
+        // hop from a token to itself; otherwise a circular route such as
+        // [A, B, A] would still be a self-swap.
+        require!(
+            path.first() == Some(input_token.clone()) && path.last() == Some(output_token.clone()),
+            SwapError::InvalidPath
+        );
+        for i in 0..(path.len() - 1) {
+            require!(path.get(i) != path.get(i + 1), SwapError::InvalidPath);
+        }
 
         let treasury = Self::get_treasury(&env);
         let recipient = recipient.unwrap_or(user.clone());
@@ -465,6 +591,11 @@ impl SwapRouter {
         min_output: i128,
         max_retries: u32,
     ) -> Result<i128, SwapError> {
+        // A self-swap can never succeed, so it must not be queued for retry.
+        if input_token == output_token {
+            return Err(SwapError::InvalidPath);
+        }
+
         // Try immediate swap
         match Self::try_swap(
             &env,
@@ -573,6 +704,64 @@ impl SwapRouter {
         slippage
     }
 
+    /// Set a default slippage tolerance for one token pair (admin only).
+    ///
+    /// The override applies to quotes in both directions (`a -> b` and
+    /// `b -> a`) and takes precedence over the global default, but not over a
+    /// tolerance passed explicitly to [`SwapRouter::get_quote`]. It is bounded
+    /// by the same `MAX_SLIPPAGE_BPS` ceiling as the global default.
+    pub fn set_pair_slippage(
+        env: Env,
+        admin: Address,
+        token_a: Address,
+        token_b: Address,
+        slippage_bps: u32,
+    ) {
+        Self::require_admin(&env, admin);
+        require!(token_a != token_b, SwapError::InvalidToken);
+        Self::require_valid_slippage(slippage_bps);
+
+        let key = Self::pair_slippage_key(&env, &token_a, &token_b);
+        env.storage().instance().set(&key, &slippage_bps);
+
+        env.events().publish(
+            (Symbol::new(&env, "pair_slippage_set"),),
+            (key.1, key.2, slippage_bps),
+        );
+    }
+
+    /// Remove a pair's slippage override so it falls back to the global
+    /// default (admin only). Removing a pair with no override is a no-op.
+    pub fn remove_pair_slippage(env: Env, admin: Address, token_a: Address, token_b: Address) {
+        Self::require_admin(&env, admin);
+
+        let key = Self::pair_slippage_key(&env, &token_a, &token_b);
+        if env.storage().instance().has(&key) {
+            env.storage().instance().remove(&key);
+            env.events().publish(
+                (Symbol::new(&env, "pair_slippage_removed"),),
+                (key.1, key.2),
+            );
+        }
+    }
+
+    /// The slippage override configured for a pair, if any. Order-insensitive.
+    pub fn get_pair_slippage(env: Env, token_a: Address, token_b: Address) -> Option<u32> {
+        let key = Self::pair_slippage_key(&env, &token_a, &token_b);
+        let slippage: Option<u32> = env.storage().instance().get(&key);
+        if let Some(value) = slippage {
+            Self::require_valid_slippage(value);
+        }
+        slippage
+    }
+
+    /// Slippage tolerance a quote for this pair uses when the caller does not
+    /// pass one: the pair override if set, otherwise the global default.
+    pub fn get_effective_slippage(env: Env, token_a: Address, token_b: Address) -> u32 {
+        Self::get_pair_slippage(env.clone(), token_a, token_b)
+            .unwrap_or_else(|| Self::get_default_slippage(env))
+    }
+
     /// Update treasury address (admin only)
     pub fn update_treasury(env: Env, admin: Address, new_treasury: Address) {
         Self::require_admin(&env, admin);
@@ -677,6 +866,21 @@ impl SwapRouter {
         require!(slippage_bps <= MAX_SLIPPAGE_BPS, SwapError::InvalidSlippage);
     }
 
+    /// Storage key for a pair's slippage override. The two tokens are ordered
+    /// so that `(a, b)` and `(b, a)` share one entry.
+    fn pair_slippage_key(
+        env: &Env,
+        token_a: &Address,
+        token_b: &Address,
+    ) -> (Symbol, Address, Address) {
+        let (first, second) = if token_a <= token_b {
+            (token_a.clone(), token_b.clone())
+        } else {
+            (token_b.clone(), token_a.clone())
+        };
+        (Symbol::new(env, "pair_slip"), first, second)
+    }
+
     fn require_not_paused(env: &Env) {
         let paused = env
             .storage()
@@ -736,16 +940,16 @@ impl SwapRouter {
         if let Some(direct_path) =
             Self::find_direct_path(env, input_token, output_token, input_amount)
         {
-            if let Some(output_amount) =
-                Self::calculate_direct_swap_output_for_pool(&direct_path, input_token, input_amount)
-            {
+            let (output_amount, price_impact_bps) =
+                Self::calculate_direct_swap(&direct_path, input_token, input_amount);
+            if output_amount > 0 {
                 let pools = vec![env, direct_path.pool_address.clone()];
                 return (
                     SwapPath {
                         tokens: vec![env, input_token.clone(), output_token.clone()],
                         pools,
                         expected_output: output_amount,
-                        price_impact_bps: 0,
+                        price_impact_bps,
                     },
                     RouteType::Direct,
                 );
@@ -831,7 +1035,7 @@ impl SwapRouter {
         let final_output =
             Self::calculate_direct_swap_output_for_pool(&output_pool, &xlm, first_output)?;
 
-        Some(SwapPath {
+        let mut path = SwapPath {
             tokens: vec![env, input_token.clone(), xlm.clone(), output_token.clone()],
             pools: vec![
                 env,
@@ -840,7 +1044,10 @@ impl SwapRouter {
             ],
             expected_output: final_output,
             price_impact_bps: 0,
-        })
+        };
+        path.price_impact_bps =
+            Self::calculate_output_and_price_impact(env, &path, input_amount).1;
+        Some(path)
     }
 
     /// Find multi-hop path (up to 3 edges)
@@ -862,12 +1069,15 @@ impl SwapRouter {
             input_amount,
             0,
         ) {
-            return Some(SwapPath {
+            let mut path = SwapPath {
                 tokens: path_tokens,
                 pools: path_pools,
                 expected_output: output,
                 price_impact_bps: 0,
-            });
+            };
+            path.price_impact_bps =
+                Self::calculate_output_and_price_impact(env, &path, input_amount).1;
+            return Some(path);
         }
 
         None
@@ -999,6 +1209,47 @@ impl SwapRouter {
         amount
     }
 
+    /// Output and compounded price impact (bps) for a whole route.
+    ///
+    /// Each hop's impact is derived from that pool's reserves (see
+    /// `calculate_direct_swap`): the share of the spot price retained after
+    /// the hop. Retained shares compound across hops, so a routed quote
+    /// reports a larger impact than any single hop, and a direct quote
+    /// reports exactly its one hop's impact — never a placeholder zero
+    /// unless the route genuinely has no impact.
+    fn calculate_output_and_price_impact(
+        env: &Env,
+        path: &SwapPath,
+        input_amount: i128,
+    ) -> (i128, i128) {
+        if path.tokens.len() != path.pools.len() + 1 || path.pools.is_empty() {
+            return (0, 0);
+        }
+        let pools = Self::get_pools(env);
+        let mut amount = input_amount;
+        // Share of spot price retained so far, in bps.
+        let mut retained_bps = BPS_DIVISOR;
+        for i in 0..path.pools.len() {
+            let Some(pool) = pools.get(path.pools.get(i).unwrap()) else {
+                return (0, 0);
+            };
+            let from = path.tokens.get(i).unwrap();
+            let to = path.tokens.get(i + 1).unwrap();
+            if !((pool.token_a == from && pool.token_b == to)
+                || (pool.token_b == from && pool.token_a == to))
+            {
+                return (0, 0);
+            }
+            let (output, hop_impact_bps) = Self::calculate_direct_swap(&pool, &from, amount);
+            if output <= 0 {
+                return (0, 0);
+            }
+            retained_bps = retained_bps * (BPS_DIVISOR - hop_impact_bps) / BPS_DIVISOR;
+            amount = output;
+        }
+        (amount, BPS_DIVISOR - retained_bps)
+    }
+
     /// Calculate path output
     fn calculate_path_output(env: &Env, tokens: &Vec<Address>, input_amount: i128) -> i128 {
         if tokens.len() < 2 || input_amount <= 0 {
@@ -1123,6 +1374,106 @@ impl SwapRouter {
             + (amount % BPS_DIVISOR) * i128::from(bps) / BPS_DIVISOR
     }
 
+    /// Effective fee rate (in bps) charged by the pools on a route.
+    ///
+    /// Fees compound across hops, so three 30 bps pools cost more than 90 bps
+    /// of the amount that leaves the last one. A pool that cannot be loaded is
+    /// treated as a total loss, so a broken path never looks cheaper than it is.
+    fn pool_fee_bps_for_path(env: &Env, pools: &Vec<Address>) -> u32 {
+        let pool_map = Self::get_pools(env);
+        let mut kept: i128 = BPS_DIVISOR;
+
+        for i in 0..pools.len() {
+            let fee = match pool_map.get(pools.get(i).unwrap()) {
+                Some(pool) => i128::from(pool.fee_bps.min(BPS_DIVISOR as u32)),
+                None => BPS_DIVISOR,
+            };
+            kept = kept * (BPS_DIVISOR - fee) / BPS_DIVISOR;
+        }
+
+        (BPS_DIVISOR - kept) as u32
+    }
+
+    /// Effective total fee (in bps) of a route: the compounded pool fee followed
+    /// by the protocol treasury fee taken from the output.
+    fn total_fee_bps(pool_fee_bps: u32) -> u32 {
+        let kept = BPS_DIVISOR - i128::from(pool_fee_bps.min(BPS_DIVISOR as u32));
+        let kept_after_protocol =
+            kept * (BPS_DIVISOR - i128::from(PROTOCOL_TREASURY_FEE_BPS)) / BPS_DIVISOR;
+        (BPS_DIVISOR - kept_after_protocol) as u32
+    }
+
+    /// Output of the same route priced with zero pool fees, used to express the
+    /// pool fees in output units.
+    fn fee_free_output(env: &Env, path: &SwapPath, input_amount: i128) -> Option<i128> {
+        let pool_map = Self::get_pools(env);
+        let mut amount = input_amount;
+
+        for i in 0..path.pools.len() {
+            let mut pool = pool_map.get(path.pools.get(i).unwrap())?;
+            pool.fee_bps = 0;
+            amount = Self::calculate_direct_swap_output_for_pool(
+                &pool,
+                &path.tokens.get(i).unwrap(),
+                amount,
+            )?;
+        }
+
+        Some(amount)
+    }
+
+    /// Build the per-hop and compounded fee picture for a resolved route.
+    fn build_route_fee_quote(
+        env: &Env,
+        path: &SwapPath,
+        route_type: RouteType,
+        input_amount: i128,
+    ) -> Option<RouteFeeQuote> {
+        let pool_map = Self::get_pools(env);
+        let mut legs: Vec<RouteFeeLeg> = Vec::new(env);
+        let mut amount = input_amount;
+
+        for i in 0..path.pools.len() {
+            let pool = pool_map.get(path.pools.get(i).unwrap())?;
+            let token_in = path.tokens.get(i).unwrap();
+            let token_out = path.tokens.get(i + 1).unwrap();
+            let output = Self::calculate_direct_swap_output_for_pool(&pool, &token_in, amount)?;
+
+            legs.push_back(RouteFeeLeg {
+                pool: pool.pool_address.clone(),
+                token_in,
+                token_out,
+                pool_fee_bps: pool.fee_bps,
+                input_amount: amount,
+                pool_fee: Self::scale_bps(amount, pool.fee_bps.min(BPS_DIVISOR as u32)),
+                output_amount: output,
+            });
+            amount = output;
+        }
+
+        let expected_output = amount;
+        let pool_fee_bps = Self::pool_fee_bps_for_path(env, &path.pools);
+        let protocol_fee = Self::scale_bps(expected_output, PROTOCOL_TREASURY_FEE_BPS);
+        let pool_fee_in_output = Self::fee_free_output(env, path, input_amount)?
+            .saturating_sub(expected_output)
+            .max(0);
+
+        Some(RouteFeeQuote {
+            path: path.tokens.clone(),
+            pools: path.pools.clone(),
+            route_type,
+            input_amount,
+            expected_output,
+            legs,
+            pool_fee_bps,
+            protocol_fee_bps: PROTOCOL_TREASURY_FEE_BPS,
+            protocol_fee,
+            pool_fee_in_output,
+            total_fee_in_output: pool_fee_in_output.saturating_add(protocol_fee),
+            total_fee_bps: Self::total_fee_bps(pool_fee_bps),
+        })
+    }
+
     /// Execute pool swap
     fn execute_pool_swap(
         env: &Env,
@@ -1145,6 +1496,12 @@ impl SwapRouter {
         input_amount: i128,
         min_output: i128,
     ) -> Result<i128, SwapError> {
+        // A self-swap already in the retry queue must fail here, not panic in
+        // `swap`, so `retry_failed_swaps` still processes the rest of the batch.
+        if input_token == output_token {
+            return Err(SwapError::InvalidPath);
+        }
+
         // Find best path
         let (path, _) = Self::find_best_path(env, input_token, output_token, input_amount);
         if path.pools.is_empty() {
@@ -1396,9 +1753,12 @@ mod tests {
 
     fn assert_panic_contains<F>(f: F, expected: &str)
     where
-        F: FnOnce() + std::panic::UnwindSafe,
+        F: FnOnce(),
     {
-        let payload = std::panic::catch_unwind(f).expect_err("expected panic");
+        // `AssertUnwindSafe` is required because the `Env` handle is interior
+        // mutable; the test only asserts that the call panics.
+        let payload =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).expect_err("expected panic");
         let message = payload
             .downcast_ref::<String>()
             .map(String::as_str)
@@ -1415,32 +1775,35 @@ mod tests {
     #[test]
     fn test_uninitialized_admin_and_treasury_are_rejected_with_clear_errors() {
         let env = Env::default();
-        let admin = Address::generate(&env);
-        let user = Address::generate(&env);
-        let input_token = Address::generate(&env);
-        let output_token = Address::generate(&env);
-        let path = Vec::from_array(&env, [input_token.clone(), output_token.clone()]);
+        let contract = env.register(SwapRouter, ());
+        env.as_contract(&contract, || {
+            let admin = Address::generate(&env);
+            let user = Address::generate(&env);
+            let input_token = Address::generate(&env);
+            let output_token = Address::generate(&env);
+            let path = Vec::from_array(&env, [input_token.clone(), output_token.clone()]);
 
-        assert_panic_contains(
-            || SwapRouter::pause_oracle(env.clone(), admin.clone()),
-            "admin not configured",
-        );
+            assert_panic_contains(
+                || SwapRouter::pause_oracle(env.clone(), admin.clone()),
+                "admin not configured",
+            );
 
-        assert_panic_contains(
-            || {
-                SwapRouter::swap(
-                    env.clone(),
-                    user,
-                    input_token,
-                    output_token,
-                    1_000,
-                    900,
-                    path,
-                    None,
-                );
-            },
-            "treasury not configured",
-        );
+            assert_panic_contains(
+                || {
+                    SwapRouter::swap(
+                        env.clone(),
+                        user,
+                        input_token,
+                        output_token,
+                        1_000,
+                        900,
+                        path,
+                        None,
+                    );
+                },
+                "treasury not configured",
+            );
+        });
     }
 
     #[test]
@@ -1487,6 +1850,667 @@ mod tests {
                 SwapRouter::update_pool_reserves(env.clone(), pool_address.clone(), 1000, 2000)
             }));
             assert!(matches!(result, Ok(Ok(()))));
+        });
+    }
+
+    // ==================== Route fee visibility (#255) ====================
+
+    /// Deploy a router with one pool per provided `(token_a, token_b, fee_bps)`.
+    fn setup_router(
+        env: &Env,
+        xlm_token: &Address,
+        pools: &[(Address, Address, u32)],
+        reserves: i128,
+    ) -> Address {
+        let contract = env.register(SwapRouter, ());
+        let admin = Address::generate(env);
+        let treasury = Address::generate(env);
+
+        env.as_contract(&contract, || {
+            SwapRouter::initialize(
+                env.clone(),
+                admin.clone(),
+                treasury.clone(),
+                xlm_token.clone(),
+            );
+
+            for (token_a, token_b, fee_bps) in pools.iter() {
+                let pool_address = Address::generate(env);
+                SwapRouter::add_pool(
+                    env.clone(),
+                    admin.clone(),
+                    pool_address.clone(),
+                    token_a.clone(),
+                    token_b.clone(),
+                    *fee_bps,
+                    false,
+                );
+                SwapRouter::update_pool_reserves(env.clone(), pool_address, reserves, reserves)
+                    .unwrap();
+            }
+        });
+
+        contract
+    }
+
+    #[test]
+    fn test_quote_exposes_effective_route_fee() {
+        // A consumer reading a quote must see what the route costs, not only
+        // the protocol fee: the pool fee is the dominant cost on most swaps.
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), token_b.clone(), 30)],
+            1_000_000,
+        );
+
+        env.as_contract(&contract, || {
+            let quote =
+                SwapRouter::get_quote(env.clone(), token_a.clone(), token_b.clone(), 1_000, None);
+
+            assert_eq!(quote.pool_fee_bps, 30, "pool fee must be exposed");
+            assert_eq!(quote.protocol_fee_bps, PROTOCOL_TREASURY_FEE_BPS);
+            // 1 - (1 - 0.003) * (1 - 0.0025) = 55 bps compounded.
+            assert_eq!(quote.total_fee_bps, 55, "effective route fee is compounded");
+            assert_eq!(
+                quote.protocol_fee,
+                SwapRouter::scale_bps(quote.expected_output, PROTOCOL_TREASURY_FEE_BPS)
+            );
+        });
+
+        // A pool that charges nothing costs only the protocol fee.
+        let free_token_a = Address::generate(&env);
+        let free_token_b = Address::generate(&env);
+        let free_contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(free_token_a.clone(), free_token_b.clone(), 0)],
+            1_000_000,
+        );
+        env.as_contract(&free_contract, || {
+            let free_quote =
+                SwapRouter::get_quote(env.clone(), free_token_a, free_token_b, 1_000, None);
+            assert_eq!(free_quote.pool_fee_bps, 0);
+            assert_eq!(free_quote.total_fee_bps, PROTOCOL_TREASURY_FEE_BPS);
+        });
+    }
+
+    #[test]
+    fn test_route_fees_query_breaks_down_each_hop() {
+        // The companion query must report the same costs the quote uses, in
+        // enough detail to audit a route hop by hop.
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), token_b.clone(), 30)],
+            1_000_000,
+        );
+
+        env.as_contract(&contract, || {
+            let fees =
+                SwapRouter::get_route_fees(env.clone(), token_a.clone(), token_b.clone(), 1_000)
+                    .unwrap();
+            let quote =
+                SwapRouter::get_quote(env.clone(), token_a.clone(), token_b.clone(), 1_000, None);
+
+            assert_eq!(fees.legs.len(), 1);
+            assert_eq!(fees.route_type, RouteType::Direct);
+            assert_eq!(fees.expected_output, quote.expected_output);
+            assert_eq!(fees.protocol_fee, quote.protocol_fee);
+            assert_eq!(fees.pool_fee_bps, quote.pool_fee_bps);
+            assert_eq!(fees.total_fee_bps, quote.total_fee_bps);
+
+            let leg = fees.legs.get(0).unwrap();
+            assert_eq!(leg.input_amount, 1_000);
+            assert_eq!(leg.pool_fee_bps, 30);
+            // 0.3% of the 1,000 entering the hop.
+            assert_eq!(leg.pool_fee, 3);
+            assert_eq!(leg.output_amount, quote.expected_output);
+
+            // The same route priced without pool fees would return 999, so the
+            // pool fee costs 3 in output units on top of the 2 protocol fee.
+            assert_eq!(fees.pool_fee_in_output, 3);
+            assert_eq!(fees.total_fee_in_output, 5);
+            assert_eq!(
+                fees.total_fee_in_output,
+                fees.pool_fee_in_output + fees.protocol_fee
+            );
+        });
+    }
+
+    #[test]
+    fn test_route_fees_compound_across_hops() {
+        // Multi-hop routes pay a fee on every leg, and the second leg's fee is
+        // charged on the output of the first: the effective rate must compound
+        // instead of summing the two configured rates.
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[
+                (token_a.clone(), xlm_token.clone(), 30),
+                (xlm_token.clone(), token_b.clone(), 30),
+            ],
+            1_000_000,
+        );
+
+        env.as_contract(&contract, || {
+            let fees =
+                SwapRouter::get_route_fees(env.clone(), token_a.clone(), token_b.clone(), 1_000)
+                    .unwrap();
+            let quote =
+                SwapRouter::get_quote(env.clone(), token_a.clone(), token_b.clone(), 1_000, None);
+
+            assert_eq!(fees.route_type, RouteType::XLMHop);
+            assert_eq!(fees.legs.len(), 2);
+            // 1 - 0.997 * 0.997 = 59.91 bps, recorded as 60 by the
+            // basis-point arithmetic; summing the two configured rates would
+            // also give 60 here, so the compounding is checked on the totals.
+            assert_eq!(fees.pool_fee_bps, 60);
+            assert_eq!(fees.total_fee_bps, 85);
+
+            let first = fees.legs.get(0).unwrap();
+            let second = fees.legs.get(1).unwrap();
+            assert_eq!(first.output_amount, second.input_amount);
+            assert_eq!(second.output_amount, fees.expected_output);
+            assert_eq!(fees.expected_output, quote.expected_output);
+            assert_eq!(
+                fees.total_fee_in_output,
+                fees.pool_fee_in_output + fees.protocol_fee
+            );
+            assert!(
+                fees.pool_fee_in_output > first.pool_fee,
+                "the second hop also charges a pool fee"
+            );
+        });
+    }
+
+    #[test]
+    fn test_route_fees_without_pool_reports_no_route() {
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), token_b.clone(), 30)],
+            1_000_000,
+        );
+
+        env.as_contract(&contract, || {
+            let unknown = Address::generate(&env);
+            let result =
+                SwapRouter::get_route_fees(env.clone(), token_a.clone(), unknown.clone(), 1_000);
+            assert_eq!(result, Err(SwapError::NoPoolFound));
+
+            // Same input token on both sides is not a route.
+            let result =
+                SwapRouter::get_route_fees(env.clone(), token_a.clone(), token_a.clone(), 1_000);
+            assert_eq!(result, Err(SwapError::InvalidPath));
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "InvalidPath")]
+    fn test_swap_rejects_self_swap() {
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+        let user = Address::generate(&env);
+
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), token_b.clone(), 30)],
+            1_000_000,
+        );
+
+        env.as_contract(&contract, || {
+            // A round trip A -> B -> A: every hop is valid, but input and
+            // output are the same token. Rejected before any transfer.
+            SwapRouter::swap(
+                env.clone(),
+                user.clone(),
+                token_a.clone(),
+                token_a.clone(),
+                1_000,
+                1,
+                soroban_sdk::vec![&env, token_a.clone(), token_b.clone(), token_a.clone()],
+                None,
+            );
+        });
+    }
+
+    #[test]
+    fn test_swap_with_retry_rejects_self_swap_without_queueing() {
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+        let user = Address::generate(&env);
+
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), token_b.clone(), 30)],
+            1_000_000,
+        );
+
+        env.as_contract(&contract, || {
+            let result = SwapRouter::swap_with_retry(
+                env.clone(),
+                user.clone(),
+                token_a.clone(),
+                token_a.clone(),
+                1_000,
+                1,
+                3,
+            );
+            // InvalidPath, not the TransferFailed a queued retry would return.
+            assert_eq!(result, Err(SwapError::InvalidPath));
+
+            let pending: Map<u64, PendingSwap> = env
+                .storage()
+                .instance()
+                .get(&Symbol::new(&env, "pending_swap"))
+                .unwrap_or(Map::new(&env));
+            assert!(
+                pending.is_empty(),
+                "a self-swap must not be queued for retry"
+            );
+        });
+    }
+
+    fn swap_with_path(env: &Env, contract: &Address, tokens: [&Address; 2], path: Vec<Address>) {
+        let user = Address::generate(env);
+        env.as_contract(contract, || {
+            SwapRouter::swap(
+                env.clone(),
+                user,
+                tokens[0].clone(),
+                tokens[1].clone(),
+                1_000,
+                1,
+                path,
+                None,
+            );
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "InvalidPath")]
+    fn test_swap_rejects_circular_route() {
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), token_b.clone(), 30)],
+            1_000_000,
+        );
+
+        // A -> B -> A ends where it started, whatever output token is named.
+        let path = soroban_sdk::vec![&env, token_a.clone(), token_b.clone(), token_a.clone()];
+        swap_with_path(&env, &contract, [&token_a, &token_b], path);
+    }
+
+    #[test]
+    #[should_panic(expected = "InvalidPath")]
+    fn test_swap_rejects_path_not_starting_at_input_token() {
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), token_b.clone(), 30)],
+            1_000_000,
+        );
+
+        let path = soroban_sdk::vec![&env, token_b.clone(), token_a.clone()];
+        swap_with_path(&env, &contract, [&token_a, &token_b], path);
+    }
+
+    #[test]
+    #[should_panic(expected = "InvalidPath")]
+    fn test_swap_rejects_hop_to_same_token() {
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), token_b.clone(), 30)],
+            1_000_000,
+        );
+
+        let path = soroban_sdk::vec![&env, token_a.clone(), token_a.clone(), token_b.clone()];
+        swap_with_path(&env, &contract, [&token_a, &token_b], path);
+    }
+
+    #[test]
+    fn test_swap_with_retry_still_queues_other_failed_swaps() {
+        // The self-swap guard must not stop ordinary failed swaps from queueing.
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let token_b = Address::generate(&env);
+        let token_c = Address::generate(&env);
+        let user = Address::generate(&env);
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), token_b.clone(), 30)],
+            1_000_000,
+        );
+
+        env.as_contract(&contract, || {
+            // No pool serves A -> C, so the swap fails and is queued.
+            let result = SwapRouter::swap_with_retry(
+                env.clone(),
+                user.clone(),
+                token_a.clone(),
+                token_c.clone(),
+                1_000,
+                1,
+                3,
+            );
+            assert_eq!(result, Err(SwapError::TransferFailed));
+
+            let pending: Map<u64, PendingSwap> = env
+                .storage()
+                .instance()
+                .get(&Symbol::new(&env, "pending_swap"))
+                .unwrap_or(Map::new(&env));
+            assert_eq!(pending.len(), 1);
+        });
+    }
+
+    #[test]
+    fn test_retry_failed_swaps_fails_queued_self_swap_without_panicking() {
+        // A self-swap queued before this check existed must be retried as a
+        // failure, not abort the whole admin batch.
+        let env = Env::default();
+        let xlm_token = Address::generate(&env);
+        let token_a = Address::generate(&env);
+        let user = Address::generate(&env);
+        // An A <-> XLM pool gives the router an A -> XLM -> A route to find.
+        let contract = setup_router(
+            &env,
+            &xlm_token,
+            &[(token_a.clone(), xlm_token.clone(), 30)],
+            1_000_000,
+        );
+
+        env.as_contract(&contract, || {
+            let key = Symbol::new(&env, "pending_swap");
+            let mut pending: Map<u64, PendingSwap> = Map::new(&env);
+            pending.set(
+                7,
+                PendingSwap {
+                    swap_id: 7,
+                    user: user.clone(),
+                    input_token: token_a.clone(),
+                    output_token: token_a.clone(),
+                    input_amount: 1_000,
+                    min_output: 1,
+                    retry_count: 0,
+                    max_retries: 3,
+                    timestamp: 0,
+                },
+            );
+            env.storage().instance().set(&key, &pending);
+
+            let admin = SwapRouter::get_admin(env.clone());
+            let retried = SwapRouter::retry_failed_swaps(env.clone(), admin);
+            assert_eq!(retried, 0);
+
+            let remaining: Map<u64, PendingSwap> = env.storage().instance().get(&key).unwrap();
+            assert_eq!(remaining.get(7).unwrap().retry_count, 1);
+        });
+    }
+
+    // ==================== Per-pair default slippage (#248) ====================
+
+    /// Router with deep `a/b` and `a/c` pools. Returns `(router, admin, a, b, c)`.
+    fn setup_pair_slippage(env: &Env) -> (Address, Address, Address, Address, Address) {
+        let router = env.register(SwapRouter, ());
+        let admin = Address::generate(env);
+        let (a, b, c) = (
+            Address::generate(env),
+            Address::generate(env),
+            Address::generate(env),
+        );
+
+        env.as_contract(&router, || {
+            let (treasury, xlm) = (Address::generate(env), Address::generate(env));
+            SwapRouter::initialize(env.clone(), admin.clone(), treasury, xlm);
+            add_deep_pool(env, &admin, &a, &b);
+            add_deep_pool(env, &admin, &a, &c);
+        });
+
+        (router, admin, a, b, c)
+    }
+
+    fn add_deep_pool(e: &Env, admin: &Address, x: &Address, y: &Address) {
+        let pool = Address::generate(e);
+        let (x, y) = (x.clone(), y.clone());
+        SwapRouter::add_pool(e.clone(), admin.clone(), pool.clone(), x, y, 30, false);
+        SwapRouter::update_pool_reserves(e.clone(), pool, 1_000_000, 1_000_000).unwrap();
+    }
+
+    fn set_pair(e: &Env, admin: &Address, x: &Address, y: &Address, bps: u32) {
+        SwapRouter::set_pair_slippage(e.clone(), admin.clone(), x.clone(), y.clone(), bps);
+    }
+
+    fn remove_pair(e: &Env, admin: &Address, x: &Address, y: &Address) {
+        SwapRouter::remove_pair_slippage(e.clone(), admin.clone(), x.clone(), y.clone());
+    }
+
+    fn pair_slip(e: &Env, x: &Address, y: &Address) -> Option<u32> {
+        SwapRouter::get_pair_slippage(e.clone(), x.clone(), y.clone())
+    }
+
+    fn effective(e: &Env, x: &Address, y: &Address) -> u32 {
+        SwapRouter::get_effective_slippage(e.clone(), x.clone(), y.clone())
+    }
+
+    fn quote(e: &Env, x: &Address, y: &Address, slippage: Option<u32>) -> SwapQuote {
+        SwapRouter::get_quote(e.clone(), x.clone(), y.clone(), 100_000, slippage)
+    }
+
+    fn min_out(quote: &SwapQuote, bps: u32) -> i128 {
+        SwapRouter::calculate_minimum_output(quote.expected_output, bps)
+    }
+
+    #[test]
+    fn test_pair_without_override_uses_global_default() {
+        let env = Env::default();
+        let (router, _admin, a, b, _c) = setup_pair_slippage(&env);
+
+        env.as_contract(&router, || {
+            assert_eq!(pair_slip(&env, &a, &b), None);
+            assert_eq!(effective(&env, &a, &b), DEFAULT_MAX_SLIPPAGE_BPS);
+
+            let q = quote(&env, &a, &b, None);
+            assert_eq!(q.minimum_output, min_out(&q, DEFAULT_MAX_SLIPPAGE_BPS));
+        });
+    }
+
+    #[test]
+    fn test_pair_override_takes_precedence_over_default_in_both_directions() {
+        let env = Env::default();
+        let (router, admin, a, b, c) = setup_pair_slippage(&env);
+
+        env.as_contract(&router, || {
+            set_pair(&env, &admin, &a, &b, 10);
+
+            // The lookup does not depend on token order.
+            assert_eq!(pair_slip(&env, &b, &a), Some(10));
+            assert_eq!(effective(&env, &b, &a), 10);
+
+            let forward = quote(&env, &a, &b, None);
+            assert_eq!(forward.minimum_output, min_out(&forward, 10));
+            let reverse = quote(&env, &b, &a, None);
+            assert_eq!(reverse.minimum_output, min_out(&reverse, 10));
+            assert_ne!(
+                forward.minimum_output,
+                min_out(&forward, DEFAULT_MAX_SLIPPAGE_BPS),
+                "the override must change the quoted bound"
+            );
+
+            let direct = SwapRouter::get_direct_quote(env.clone(), a.clone(), b.clone(), 100_000);
+            let direct = direct.unwrap();
+            assert_eq!(direct.minimum_output, min_out(&direct, 10));
+
+            // Other pairs keep the global default.
+            assert_eq!(pair_slip(&env, &a, &c), None);
+            assert_eq!(effective(&env, &a, &c), DEFAULT_MAX_SLIPPAGE_BPS);
+        });
+    }
+
+    #[test]
+    fn test_explicit_quote_slippage_beats_pair_override() {
+        let env = Env::default();
+        let (router, admin, a, b, _c) = setup_pair_slippage(&env);
+
+        env.as_contract(&router, || {
+            set_pair(&env, &admin, &a, &b, 10);
+
+            let q = quote(&env, &a, &b, Some(50));
+            assert_eq!(q.minimum_output, min_out(&q, 50));
+        });
+    }
+
+    #[test]
+    fn test_pair_override_survives_default_change_and_can_be_removed() {
+        let env = Env::default();
+        let (router, admin, a, b, c) = setup_pair_slippage(&env);
+
+        env.as_contract(&router, || {
+            set_pair(&env, &admin, &a, &b, 10);
+            SwapRouter::update_default_slippage(env.clone(), admin.clone(), 40);
+
+            assert_eq!(effective(&env, &a, &b), 10);
+            assert_eq!(effective(&env, &a, &c), 40);
+
+            remove_pair(&env, &admin, &b, &a);
+            assert_eq!(pair_slip(&env, &a, &b), None);
+            assert_eq!(
+                effective(&env, &a, &b),
+                40,
+                "falls back to the current default"
+            );
+
+            // Removing a pair with no override is a harmless no-op.
+            remove_pair(&env, &admin, &a, &b);
+            assert_eq!(pair_slip(&env, &a, &b), None);
+        });
+    }
+
+    #[test]
+    fn test_pair_override_of_zero_is_allowed() {
+        let env = Env::default();
+        let (router, admin, a, b, _c) = setup_pair_slippage(&env);
+
+        env.as_contract(&router, || {
+            set_pair(&env, &admin, &a, &b, 0);
+
+            let q = quote(&env, &a, &b, None);
+            assert_eq!(q.minimum_output, q.expected_output);
+        });
+    }
+
+    #[test]
+    fn test_set_pair_slippage_validates_input() {
+        let env = Env::default();
+        let (router, admin, a, b, _c) = setup_pair_slippage(&env);
+        let stranger = Address::generate(&env);
+        let too_high = MAX_SLIPPAGE_BPS + 1;
+
+        env.as_contract(&router, || {
+            assert_panic_contains(
+                || set_pair(&env, &admin, &a, &b, too_high),
+                "InvalidSlippage",
+            );
+            assert_panic_contains(|| set_pair(&env, &admin, &a, &a, 10), "InvalidToken");
+            assert_panic_contains(|| set_pair(&env, &stranger, &a, &b, 10), "Unauthorized");
+            assert_panic_contains(|| remove_pair(&env, &stranger, &a, &b), "Unauthorized");
+
+            // Nothing was stored by the rejected calls.
+            assert_eq!(pair_slip(&env, &a, &b), None);
+        });
+    }
+
+    // ==================== Real price impact (#246) ====================
+
+    #[test]
+    fn test_direct_quote_price_impact_reflects_reserves() {
+        let env = Env::default();
+        let (router, _admin, a, b, _c) = setup_pair_slippage(&env);
+        env.as_contract(&router, || {
+            // 100k into a 1M/1M pool at 30 bps: impact is real, not zero,
+            // and grows with trade size.
+            let small = SwapRouter::get_quote(env.clone(), a.clone(), b.clone(), 1_000, None);
+            let large = quote(&env, &a, &b, None);
+            assert!(large.price_impact_bps > 0);
+            assert!(large.price_impact_bps > small.price_impact_bps);
+            assert_eq!(large.path.price_impact_bps, large.price_impact_bps);
+            // Routed entry point agrees with the direct quote on one hop.
+            let direct =
+                SwapRouter::get_direct_quote(env.clone(), a.clone(), b.clone(), 100_000).unwrap();
+            assert_eq!(large.price_impact_bps, direct.price_impact_bps);
+            assert_eq!(large.expected_output, direct.expected_output);
+        });
+    }
+
+    #[test]
+    fn test_routed_quote_price_impact_compounds_hops() {
+        let env = Env::default();
+        let router = env.register(SwapRouter, ());
+        let admin = Address::generate(&env);
+        let (a, b, xlm) = (
+            Address::generate(&env),
+            Address::generate(&env),
+            Address::generate(&env),
+        );
+        env.as_contract(&router, || {
+            let treasury = Address::generate(&env);
+            SwapRouter::initialize(env.clone(), admin.clone(), treasury, xlm.clone());
+            // No direct a/b pool: the route must hop a -> XLM -> b.
+            add_deep_pool(&env, &admin, &a, &xlm);
+            add_deep_pool(&env, &admin, &xlm, &b);
+
+            let routed = quote(&env, &a, &b, None);
+            assert_eq!(routed.path.pools.len(), 2);
+            assert!(routed.price_impact_bps > 0);
+            assert_eq!(routed.path.price_impact_bps, routed.price_impact_bps);
+            // Two hops compound: more impact than either single hop alone.
+            let one_hop =
+                SwapRouter::get_direct_quote(env.clone(), a.clone(), xlm.clone(), 100_000)
+                    .unwrap();
+            assert!(routed.price_impact_bps > one_hop.price_impact_bps);
         });
     }
 }

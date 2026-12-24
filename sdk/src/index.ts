@@ -1,14 +1,52 @@
 // Main exports for the Stellar Liquidity Yield Engine SDK
 
-import { Keypair, Networks } from 'stellar-sdk';
+import { Address, Keypair } from 'stellar-sdk';
 import { GovernanceSDK, type GovernanceContracts } from './governance';
+import { VaultClient } from './vaultClient';
+import { RebalancerClient } from './rebalancer';
+import {
+  DEFAULT_NETWORK,
+  DEFAULT_NETWORK_ENDPOINTS,
+  MAINNET_CONFIG,
+  NetworkConfigError,
+  TESTNET_CONFIG,
+  contractsFromEnv,
+  getNetworkPassphrase,
+  requiredEnvContract,
+  resolveNetworkConfig,
+  selectNetworkConfig,
+  type NetworkConfigErrorCode,
+  type NetworkEndpointDefaults,
+  type OptionalNetworkConfig,
+  type SupportedNetwork,
+} from './networkConfig';
 export * from './keeperBackoff';
+export * from './compatibility';
+export * from './rpcTelemetry';
+export * from './logRedaction';
+export * from './errors';
 export * from './types';
 export { VaultClient } from './vaultClient';
 export { RebalancerClient } from './rebalancer';
 export { YieldCalculator } from './yieldCalculator';
 export * from './insurance';
 export * from './utils';
+export {
+  DEFAULT_NETWORK,
+  DEFAULT_NETWORK_ENDPOINTS,
+  MAINNET_CONFIG,
+  NetworkConfigError,
+  TESTNET_CONFIG,
+  contractsFromEnv,
+  getNetworkPassphrase,
+  requiredEnvContract,
+  resolveNetworkConfig,
+  selectNetworkConfig,
+  type NetworkConfigErrorCode,
+  type NetworkEndpointDefaults,
+  type OptionalNetworkConfig,
+  type SupportedNetwork,
+};
 
 // Re-export commonly used types and classes for convenience
 export {
@@ -17,6 +55,7 @@ export {
   ArbitrageOptimizer,
   HorizonVolatilitySource,
   realizedVolatilityBp,
+  DEFAULT_POOL_CACHE_CAPACITY,
 } from './arbitrage';
 export type {
   VolatilitySource,
@@ -70,6 +109,7 @@ export type {
   MetricSample,
   MetricType,
 } from './keeperMetrics';
+export type { RpcLagReport, RpcLagOptions, RpcLagThresholds, LagSeverity, LedgerHeadSource } from './rpcSync';
 
 // Address-filtered contract event listener for off-chain keepers.
 // Operators running multiple contracts can restrict a single listener to only
@@ -78,13 +118,26 @@ export type {
 export {
   ContractEventListener,
   DEFAULT_PAGE_SIZE,
+  EVENT_CURSOR_KEY,
+  DEFAULT_MAX_EVENT_PAYLOAD_BYTES,
+  MAX_REPLAY_LEDGERS,
   CursorExpiredError,
+  ReplayRangeError,
+  eventPayloadSizeBytes,
   isCursorExpiredError,
   classifyCursorExpiration,
+  validateTopicPrefixes,
+  matchesTopicPrefix,
+  matchesAnyTopicPrefix,
 } from './eventListener';
 export type {
   PollResult,
   CursorExpirationReason,
+  ReplayErrorCode,
+  ReplayOptions,
+  ReplayResult,
+  EventSubscriptionHealth,
+  SubscriptionHealthStatus,
   ListenerConfig,
   EventSource,
   GetEventsFilter,
@@ -99,7 +152,12 @@ export type {
   EventHandlerMap,
   EventHandler,
   RawEventHandler,
+  CheckpointHandler,
   ListenerErrorEvent,
+  ListenerState,
+  ListenerStateTransitionReason,
+  ListenerStateTransition,
+  ListenerStateHandler,
 } from './eventListener';
 
 // Durable keeper state: checkpoints let a keeper resume exactly where it left
@@ -116,7 +174,43 @@ export {
 } from './persistence';
 export type { CheckpointStore, KeeperCheckpoint } from './persistence';
 
-// TEMP-VERIFY-DISABLED (pre-existing syntax error unrelated to this change, restored after check): export { AutoRebalancer, runScheduledRebalancer } from './bots/autoRebalancer';
+// Recovery planning after a failed contract upgrade. The operator runbook is
+// docs/RUNBOOK_FAILED_UPGRADE.md; this is its machine-checkable triage step.
+export {
+  UpgradeRecoveryInputError,
+  planUpgradeRecovery,
+  formatUpgradeRecoveryPlan,
+} from './upgradeRecovery';
+export type {
+  UpgradeFailurePhase,
+  LiveContractCode,
+  UpgradeRecoveryObservation,
+  UpgradeRecoveryOutcome,
+  UpgradeRecoveryPlan,
+  RecoverySeverity,
+  RecoveryStep,
+} from './upgradeRecovery';
+// Compatibility checks for contract storage migrations: run a captured storage
+// fixture through a migration ladder before shipping the wasm. The operator
+// procedure is docs/STORAGE_MIGRATION_COMPATIBILITY.md.
+export {
+  MigrationCompatibilityError,
+  assertMigrationCompatible,
+  checkMigrationCompatibility,
+  formatMigrationCompatibilityReport,
+  validateMigrationLadder,
+} from './storageMigrationCompat';
+export type {
+  MigrationCompatibilityIssue,
+  MigrationCompatibilityOptions,
+  MigrationCompatibilityResult,
+  MigrationIssueCode,
+  MigrationStep,
+  StorageFixture,
+  StoredEntry,
+} from './storageMigrationCompat';
+
+export { AutoRebalancer, runScheduledRebalancer } from './bots/autoRebalancer';
 
 // Governance SDK exports
 export {
@@ -125,7 +219,10 @@ export {
   GOVERNANCE_PAGE_SIZE,
   GOVERNANCE_MAX_PAGE_SIZE,
   paginateProposals,
+  summarizeGovernanceParticipation,
   type GovernanceProposal,
+  type SubmitTransactionOptions,
+  type SubmittedTransaction,
   type ProposalPage,
   type CallData,
   type LockInfo,
@@ -147,60 +244,36 @@ export {
   GOVERNANCE_CONSTANTS
 } from './governance';
 
-// Required contract IDs are read from the environment rather than hardcoded,
-// since a hardcoded placeholder address is not a usable/deployed contract.
-// Set these to the real contract IDs from your deployment before using a
-// network config - see the README / examples for the full variable list.
-function requiredEnvContract(name: string): string {
-  const value = process.env[name];
-  if (!value) {
-    throw new Error(
-      `Missing required environment variable ${name}: set it to a real deployed contract ID before using this network config.`
-    );
-  }
-  return value;
-}
-
-function contractsFromEnv() {
-  return {
-    get yieldEngine() { return requiredEnvContract('YIELD_ENGINE_CONTRACT_ID'); },
-    get rewardDistributor() { return requiredEnvContract('REWARD_DISTRIBUTOR_CONTRACT_ID'); },
-    get rebalanceEngine() { return requiredEnvContract('REBALANCE_ENGINE_CONTRACT_ID'); },
-    get strategyRegistry() { return requiredEnvContract('STRATEGY_REGISTRY_CONTRACT_ID'); },
-    get governanceToken() { return requiredEnvContract('GOVERNANCE_TOKEN_CONTRACT_ID'); },
-    get votingEscrow() { return requiredEnvContract('VOTING_ESCROW_CONTRACT_ID'); },
-    get stakingContract() { return requiredEnvContract('STAKING_CONTRACT_ID'); },
-    get feeDistributor() { return requiredEnvContract('FEE_DISTRIBUTOR_CONTRACT_ID'); }
-  };
-}
-
-// Network configurations
-//
-// Public endpoints are only defaults: every one of them can be pointed at a
-// custom RPC via the environment, which is what `Soroban_RPC_URL` /
-// `HORIZON_URL` in `.env.example` are for. See `.emdfile` for the convention.
-export const TESTNET_CONFIG = {
-  network: 'testnet' as const,
-  horizonUrl: process.env.HORIZON_URL || 'https://horizon-testnet.stellar.org',
-  sorobanRpcUrl: process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org',
-  contracts: contractsFromEnv()
-};
-
-export const MAINNET_CONFIG = {
-  network: 'mainnet' as const,
-  horizonUrl: process.env.MAINNET_HORIZON_URL || 'https://horizon.stellar.org',
-  sorobanRpcUrl: process.env.MAINNET_SOROBAN_RPC_URL || 'https://soroban.stellar.org',
-  contracts: contractsFromEnv()
-};
+// Migration checklist for protocol configuration changes. The operator
+// procedure is docs/CONFIG_MIGRATION_CHECKLIST.md.
+export {
+  PROTOCOL_CONFIG_BOUNDS,
+  buildConfigMigrationChecklist,
+  validateProtocolConfig,
+} from './configMigration';
+export type {
+  ConfigBound,
+  ConfigChangeScope,
+  ConfigMigrationChecklist,
+  ConfigValueChange,
+  ProtocolConfig,
+  ProtocolConfigChangeRequest,
+  ProtocolConfigField,
+} from './configMigration';
 
 // Utility functions
-export function createVaultClient(vaultAddress: string, network: 'testnet' | 'mainnet' = 'testnet') {
-  const config = network === 'testnet' ? TESTNET_CONFIG : MAINNET_CONFIG;
-  return new VaultClient(vaultAddress, config);
+export function createVaultClient(
+  vaultAddress: string | Address,
+  network: SupportedNetwork | OptionalNetworkConfig = DEFAULT_NETWORK,
+) {
+  const config = selectNetworkConfig(network);
+  return new VaultClient(vaultAddress as Address, config);
 }
 
-export function createRebalancerClient(network: 'testnet' | 'mainnet' = 'testnet') {
-  const config = network === 'testnet' ? TESTNET_CONFIG : MAINNET_CONFIG;
+export function createRebalancerClient(
+  network: SupportedNetwork | OptionalNetworkConfig = DEFAULT_NETWORK,
+) {
+  const config = selectNetworkConfig(network);
   return new RebalancerClient(config);
 }
 
@@ -219,14 +292,21 @@ export interface CreateGovernanceClientOptions {
    * callers must pass these explicitly.
    */
   contracts?: Partial<GovernanceContracts>;
+  /**
+   * Optional Soroban RPC endpoint override. When omitted, the public default
+   * (or environment override) for the selected network is used.
+   */
+  sorobanRpcUrl?: string;
 }
 
 export function createGovernanceClient(
-  network: 'testnet' | 'mainnet' = 'testnet',
+  network: SupportedNetwork = DEFAULT_NETWORK,
   options: CreateGovernanceClientOptions = {},
 ): GovernanceSDK {
-  const config = network === 'testnet' ? TESTNET_CONFIG : MAINNET_CONFIG;
-  const networkPassphrase = network === 'testnet' ? Networks.TESTNET : Networks.PUBLIC;
+  const networkPassphrase = getNetworkPassphrase(network);
+  const config = options.sorobanRpcUrl !== undefined
+    ? resolveNetworkConfig({ network, sorobanRpcUrl: options.sorobanRpcUrl })
+    : selectNetworkConfig(network);
   return new GovernanceSDK(
     config.sorobanRpcUrl,
     networkPassphrase,
@@ -235,8 +315,11 @@ export function createGovernanceClient(
   );
 }
 
+// SDK API compatibility: exported surface is covered by regression tests
+// (see sdk/tests/apiCompatibility.test.ts) so that removing or renaming a
+// public export is caught before a release ships.
+
 // Version - single source of truth from package.json
-// eslint-disable-next-line @typescript-eslint/no-var-requires
 export const VERSION: string = (() => {
   try {
     return require('../../package.json').version;
@@ -258,3 +341,24 @@ export {
   isContractEvent,
 } from './eventOrigin';
 export type { EventOrigin, LedgerEvent } from './eventOrigin';
+
+// Staged validation for contract upgrades: seven gates from preflight to
+// closeout, so promotion is refused until the wasm is installed, simulated,
+// exercised on a separate contract and approved. The operator procedure is
+// docs/STAGED_UPGRADE_VALIDATION.md.
+export {
+  StagedUpgradeValidationError,
+  WASM_HASH_PATTERN,
+  assertStagedUpgradeReady,
+  formatStagedUpgradePlan,
+  planStagedUpgrade,
+} from './stagedUpgrade';
+export type {
+  StagedUpgradeEvidence,
+  StagedUpgradePlan,
+  StagedUpgradeStage,
+  StagedUpgradeStageId,
+  StagedUpgradeStageStatus,
+} from './stagedUpgrade';
+export * from './networkPassphrase';
+export * from './abort';

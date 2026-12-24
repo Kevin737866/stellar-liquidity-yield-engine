@@ -5,6 +5,8 @@
  * should be retried with exponential backoff to reduce spurious failures.
  */
 
+import { isSdkBoundaryError } from '../errors';
+
 export interface RetryOptions {
   /** Maximum number of retry attempts. Defaults to 3. */
   maxRetries?: number;
@@ -25,6 +27,14 @@ export interface RetryResult<T> {
   result: T;
   /** Number of attempts made (1 = first attempt, no retries). */
   attempts: number;
+}
+
+/** Error thrown when retry configuration is outside its supported range. */
+export class RetryConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RetryConfigurationError';
+  }
 }
 
 /**
@@ -80,14 +90,23 @@ const TRANSIENT_ERROR_PATTERNS = [
  * Determine if an error is transient and should trigger a retry.
  */
 function isTransientError(error: Error): boolean {
+  // Respect normalized SDK boundary errors directly
+  if (isSdkBoundaryError(error)) {
+    return error.retryable;
+  }
+
   // Check error code
   if ('code' in error && TRANSIENT_ERROR_CODES.includes((error as any).code)) {
     return true;
   }
 
-  // Check HTTP status code
+  // Check HTTP status code (direct or axios response.status)
   if ('status' in error && typeof (error as any).status === 'number') {
     return TRANSIENT_HTTP_STATUS_CODES.includes((error as any).status);
+  }
+  const responseStatus = (error as any)?.response?.status;
+  if (typeof responseStatus === 'number') {
+    return TRANSIENT_HTTP_STATUS_CODES.includes(responseStatus);
   }
 
   // Check error message
@@ -118,6 +137,24 @@ function calculateDelay(
 }
 
 /**
+ * Validate retry options to ensure they are within acceptable bounds.
+ */
+function validateRetryOptions(opts: Required<RetryOptions>): void {
+  if (!Number.isInteger(opts.maxRetries) || opts.maxRetries < 0) {
+    throw new RetryConfigurationError('maxRetries must be a non-negative integer');
+  }
+  if (!Number.isFinite(opts.initialDelayMs) || opts.initialDelayMs < 0) {
+    throw new RetryConfigurationError('initialDelayMs must be a finite non-negative number');
+  }
+  if (!Number.isFinite(opts.backoffMultiplier) || opts.backoffMultiplier < 1) {
+    throw new RetryConfigurationError('backoffMultiplier must be a finite number greater than or equal to 1');
+  }
+  if (!Number.isFinite(opts.maxDelayMs) || opts.maxDelayMs < opts.initialDelayMs) {
+    throw new RetryConfigurationError('maxDelayMs must be finite and greater than or equal to initialDelayMs');
+  }
+}
+
+/**
  * Retry an async operation with exponential backoff for transient errors.
  *
  * @param fn - The async function to retry
@@ -130,6 +167,7 @@ export async function withRetry<T>(
   options: RetryOptions = {}
 ): Promise<RetryResult<T>> {
   const opts = { ...DEFAULT_RETRY_OPTIONS, ...options };
+  validateRetryOptions(opts);
   let lastError: Error;
 
   for (let attempt = 1; attempt <= opts.maxRetries + 1; attempt++) {
