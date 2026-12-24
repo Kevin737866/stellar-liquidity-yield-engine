@@ -106,6 +106,9 @@ pub enum VaultError {
     AmountAboveMaximum = 30,
     /// A configured maximum deposit amount is negative.
     NegativeMaximumDeposit = 31,
+    /// Claiming rewards from the pool during a harvest failed, or reported a
+    /// negative amount that cannot be reinvested.
+    HarvestClaimFailed = 32,
 }
 
 #[contracttype]
@@ -1074,10 +1077,8 @@ impl YieldVault {
                 (caller.clone(), net_rewards_a, net_rewards_b, fee_a, fee_b),
             );
         } else {
-            env.events().publish(
-                (Symbol::new(&env, "harvest_empty"),),
-                (caller.clone(),),
-            );
+            env.events()
+                .publish((Symbol::new(&env, "harvest_empty"),), (caller.clone(),));
         }
 
         // Per-user harvest bookkeeping. Only an address that already holds a
@@ -1670,6 +1671,59 @@ impl YieldVault {
     /// `harvest` derives from it, conservative until both prices are set.
     fn value_in_usd(env: &Env, amount_a: i128, amount_b: i128) -> i128 {
         amount_a * Self::get_price_a(env) + amount_b * Self::get_price_b(env)
+    }
+
+    /// Annualise the yield one harvest produced, clamp it, and blend it into the
+    /// vault's previously published APY.
+    ///
+    /// # Arguments
+    ///
+    /// * `previous_apy` - the currently published APY, in basis points.
+    /// * `reward_value` - USD value of the net rewards this harvest reinvested.
+    /// * `previous_value` - TVL immediately *before* the reinvestment, which is
+    ///   what those rewards were earned on.
+    /// * `elapsed` - seconds since the previous harvest.
+    ///
+    /// # Derivation
+    ///
+    /// The observed window is annualised into basis points
+    /// (`reward_value * SECONDS_PER_YEAR * 10_000 / (previous_value * elapsed)`)
+    /// and clamped to [`MAX_VAULT_APY_BPS`].
+    ///
+    /// Below [`MIN_APY_ELAPSED_SECS`] the window is too short to annualise - it
+    /// amplifies small reward fluctuations by up to millions of times - so the
+    /// previously published APY is returned untouched. The caller still
+    /// compounds rewards and updates TVL; only the reported rate is held.
+    ///
+    /// The very first observation has no baseline to smooth against, so the
+    /// clamped value is published directly. Every later observation is blended
+    /// by [`APY_SMOOTHING_WEIGHT_BPS`], which lets a single atypical interval
+    /// move the reported APY without redefining it.
+    ///
+    /// All arithmetic is unsigned and truncating, so the vault never publishes
+    /// an APY above what the observed window justifies.
+    fn compute_clamped_apy(
+        previous_apy: u32,
+        reward_value: i128,
+        previous_value: i128,
+        elapsed: u64,
+    ) -> u32 {
+        if elapsed < MIN_APY_ELAPSED_SECS || previous_value <= 0 || reward_value <= 0 {
+            return previous_apy;
+        }
+
+        let raw = (reward_value as u128)
+            .saturating_mul(SECONDS_PER_YEAR)
+            .saturating_mul(10_000u128)
+            / (previous_value as u128).saturating_mul(elapsed as u128);
+        let clamped = raw.min(MAX_VAULT_APY_BPS as u128);
+
+        if previous_apy == 0 {
+            return clamped as u32;
+        }
+        let smoothed = (previous_apy as u128) * (10_000u128 - APY_SMOOTHING_WEIGHT_BPS)
+            + clamped * APY_SMOOTHING_WEIGHT_BPS;
+        (smoothed / 10_000u128) as u32
     }
 
     /// Shares minted for a deposit worth `amount` at the vault's current share
@@ -4221,8 +4275,8 @@ mod tests {
         //    raw annualized APY would spike ~720x (~87,591 bps), but EWMA
         //    smoothing limits the jump to 25% of the delta.
         let prev_tvl = vault.get_tvl() as u128;
-        let expected_raw = (2_000u128 * SECONDS_PER_YEAR * 10_000u128)
-            / (prev_tvl * MIN_APY_ELAPSED_SECS as u128);
+        let expected_raw =
+            (2_000u128 * SECONDS_PER_YEAR * 10_000u128) / (prev_tvl * MIN_APY_ELAPSED_SECS as u128);
         let expected_clamped = expected_raw.min(MAX_VAULT_APY_BPS as u128);
         let expected_smoothed = ((baseline_apy as u128 * (10_000u128 - APY_SMOOTHING_WEIGHT_BPS)
             + expected_clamped * APY_SMOOTHING_WEIGHT_BPS)

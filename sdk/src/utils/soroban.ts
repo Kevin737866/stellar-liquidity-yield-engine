@@ -23,8 +23,31 @@ export function addressArg(value: Address | string): xdr.ScVal {
   return toAddress(value).toScVal();
 }
 
+/** Highest value representable by a Soroban `u32`. */
+export const MAX_U32 = 0xffff_ffff;
+
+/**
+ * Encode a value as a Soroban `u32` ScVal.
+ *
+ * The value must reach js-xdr's u32 writer as a JS `number`: handing it a
+ * `BigInt` produces an ScVal that looks correct but fails with
+ * `XDR Write Error: invalid u32 value` when the transaction is serialised.
+ * `u64Arg` and `i128Arg` do need `BigInt`, because those widths exceed
+ * `Number.MAX_SAFE_INTEGER`.
+ *
+ * @throws RangeError when the value is not an integer in `[0, 4294967295]`.
+ */
 export function u32Arg(value: number | bigint): xdr.ScVal {
-  return nativeToScVal(BigInt(value), { type: 'u32' });
+  const asBigInt = typeof value === 'bigint' ? value : BigInt(value);
+  if (asBigInt < 0n || asBigInt > BigInt(MAX_U32)) {
+    throw new RangeError(
+      `u32 argument ${value.toString()} is outside the accepted range 0..${MAX_U32}`,
+    );
+  }
+  if (typeof value === 'number' && !Number.isInteger(value)) {
+    throw new RangeError(`u32 argument ${value} must be an integer`);
+  }
+  return nativeToScVal(Number(asBigInt), { type: 'u32' });
 }
 
 export function u64Arg(value: number | bigint): xdr.ScVal {

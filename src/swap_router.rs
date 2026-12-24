@@ -1045,8 +1045,7 @@ impl SwapRouter {
             expected_output: final_output,
             price_impact_bps: 0,
         };
-        path.price_impact_bps =
-            Self::calculate_output_and_price_impact(env, &path, input_amount).1;
+        path.price_impact_bps = Self::calculate_output_and_price_impact(env, &path, input_amount).1;
         Some(path)
     }
 
@@ -2508,8 +2507,7 @@ mod tests {
             assert_eq!(routed.path.price_impact_bps, routed.price_impact_bps);
             // Two hops compound: more impact than either single hop alone.
             let one_hop =
-                SwapRouter::get_direct_quote(env.clone(), a.clone(), xlm.clone(), 100_000)
-                    .unwrap();
+                SwapRouter::get_direct_quote(env.clone(), a.clone(), xlm.clone(), 100_000).unwrap();
             assert!(routed.price_impact_bps > one_hop.price_impact_bps);
         });
     }

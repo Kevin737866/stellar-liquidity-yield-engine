@@ -39,6 +39,14 @@ import { TransactionIntentCoordinator } from "./utils/transactionIntent";
 import { buildTransactionResult, xdrToBase64 } from "./utils/transactionMetadata";
 import { parseContractError } from "./errors";
 import {
+  DEFAULT_QUERY_MAX_PAGE_SIZE,
+  collectItems,
+  collectPages,
+  paginateContractQuery,
+  type CollectedPages,
+  type IteratedPage,
+} from "./utils/paginate";
+import {
   addressArg,
   simulationReturnValue,
   u32Arg,
@@ -48,6 +56,36 @@ import {
   structArg,
   symbolArg,
 } from "./utils/soroban";
+
+/** Default page size used when walking rebalance history (#419). */
+export const DEFAULT_HISTORY_PAGE_SIZE = 100;
+
+/**
+ * Largest history page the rebalance contract accepts.
+ *
+ * `getHistoryPage` rejects limits above this with `INVALID_PAGINATION`, so the
+ * shared iterator clamps to it instead of sending a request the contract would
+ * refuse.
+ */
+export const MAX_HISTORY_PAGE_SIZE = 1000;
+
+/**
+ * Options for walking the full rebalance history (#419).
+ *
+ * These are the paging options of {@link paginateContractQuery} minus the ones
+ * that do not apply to this contract entrypoint (the fetcher and the mode are
+ * fixed).
+ */
+export interface IterateHistoryOptions {
+  /** Entries requested per contract call. Clamped to {@link MAX_HISTORY_PAGE_SIZE}. */
+  pageSize?: number;
+  /** Stop after this many pages; the result reports `complete: false`. */
+  maxPages?: number;
+  /** Stop once at least this many entries have been read. */
+  maxItems?: number;
+  /** Cancellation signal, checked before every page is requested. */
+  signal?: AbortSignal;
+}
 
 function wrapRebalanceFailure(
   error: unknown,
@@ -158,7 +196,10 @@ export class RebalancerClient extends EventEmitter {
         .setTimeout(options?.timeout || 30)
         .build();
 
-      const signedTx = adminKeyPair.sign(tx);
+      // A Stellar Keypair is signed *by the transaction*: `tx.sign(keypair)`.
+      // `Keypair.sign()` itself takes a Buffer of bytes, not a Transaction.
+      tx.sign(adminKeyPair as Keypair);
+      const signedTx = tx;
       const result = await this.submitTransaction(
         "create_strategy",
         adminKeyPair.publicKey(),
@@ -215,7 +256,10 @@ export class RebalancerClient extends EventEmitter {
         .setTimeout(options?.timeout || 30)
         .build();
 
-      const signedTx = adminKeyPair.sign(tx);
+      // A Stellar Keypair is signed *by the transaction*: `tx.sign(keypair)`.
+      // `Keypair.sign()` itself takes a Buffer of bytes, not a Transaction.
+      tx.sign(adminKeyPair as Keypair);
+      const signedTx = tx;
       return await this.submitTransaction(
         "update_strategy",
         adminKeyPair.publicKey(),
@@ -259,6 +303,7 @@ export class RebalancerClient extends EventEmitter {
               u32Arg(strategyId),
             ),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -360,6 +405,7 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("get_strategies"))
+          .setTimeout(30)
           .build(),
       );
 
@@ -391,6 +437,7 @@ export class RebalancerClient extends EventEmitter {
           .addOperation(
             this.contract.call("get_strategy", u32Arg(strategyId)),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -512,6 +559,91 @@ export class RebalancerClient extends EventEmitter {
   }
 
   /**
+   * Iterate the full rebalance history through the shared pagination iterator
+   * (#419), page by page, in chronological order.
+   *
+   * This is the replacement for hand-written
+   * `for (offset = 0; offset < total; offset += pageSize)` loops: termination,
+   * short pages and a source that stops advancing are all handled once, in
+   * {@link paginateContractQuery}, and the contract is read through the same
+   * `get_history_paginated` entrypoint as {@link getHistoryPage}.
+   *
+   * `getHistoryPage` and `getHistoryCount` are unchanged, so existing callers
+   * keep working; this simply composes them.
+   *
+   * ```ts
+   * for await (const page of client.iterateHistory({ pageSize: 50 })) {
+   *   render(page.items);        // page.items is RebalanceHistory[]
+   * }
+   *
+   * const history = await client.getAllHistory({ maxItems: 500 });
+   * ```
+   *
+   * Boundary behavior: `pageSize` is clamped to the contract's u32 limit, and
+   * `maxPages` / `maxItems` stop the iteration early. Use
+   * {@link getAllHistoryPage} when the caller must know whether the result was
+   * complete rather than truncated.
+   *
+   * Failure behavior: invalid pagination options throw `PaginationError` before
+   * any RPC call; an RPC or contract failure surfaces as the usual
+   * `RebalanceError` with code `GET_HISTORY_PAGE_ERROR`.
+   */
+  iterateHistory(
+    options: IterateHistoryOptions = {},
+  ): AsyncIterable<IteratedPage<RebalanceHistory>> {
+    const { pageSize = DEFAULT_HISTORY_PAGE_SIZE, ...rest } = options;
+
+    return paginateContractQuery<RebalanceHistory>({
+      ...rest,
+      mode: 'offset',
+      pageSize,
+      // The contract takes a u32 limit and offset, so a page size above the
+      // ceiling is clamped here rather than being rejected by the contract.
+      maxPageSize: Math.min(DEFAULT_QUERY_MAX_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE),
+      fetchPage: async ({ limit, cursor }) => {
+        const offset = Number(cursor);
+        const items = await this.getHistoryPage(limit, offset);
+        return { items, hasMore: items.length >= limit };
+      },
+    });
+  }
+
+  /**
+   * Read the rebalance history through the shared pagination iterator and
+   * report whether the result is complete (#419).
+   *
+   * Unlike {@link getHistory}, which returns the most recent `limit` entries,
+   * this walks every page. Use the returned `complete` flag instead of
+   * assuming the history was read in full.
+   *
+   * ```ts
+   * const page = await client.getAllHistoryPage({ pageSize: 100 });
+   * if (!page.complete) console.warn(`stopped early (${page.stoppedBy})`);
+   * ```
+   *
+   * @throws {PaginationError} for invalid options, a stalled cursor, or an
+   *   aborted signal; {@link RebalanceError} for RPC/contract failures.
+   */
+  async getAllHistoryPage(
+    options: IterateHistoryOptions = {},
+  ): Promise<CollectedPages<RebalanceHistory>> {
+    return collectPages(this.iterateHistory(options));
+  }
+
+  /**
+   * Read every rebalance history entry through the shared pagination iterator
+   * (#419), bounded by the same options as {@link iterateHistory}.
+   *
+   * Prefer {@link getAllHistoryPage} when the caller needs to distinguish a
+   * complete result from one truncated by `maxPages` or `maxItems`.
+   */
+  async getAllHistory(
+    options: IterateHistoryOptions = {},
+  ): Promise<RebalanceHistory[]> {
+    return collectItems(this.iterateHistory(options));
+  }
+
+  /**
    * Get current allocations for a strategy
    */
   async getCurrentAllocations(strategyId: number): Promise<PoolAllocation[]> {
@@ -532,6 +664,7 @@ export class RebalancerClient extends EventEmitter {
               u32Arg(strategyId),
             ),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -572,6 +705,7 @@ export class RebalancerClient extends EventEmitter {
               i128Arg(initialPriceRatio),
             ),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -775,6 +909,7 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("get_apy_keepers"))
+          .setTimeout(30)
           .build(),
       );
 
@@ -848,6 +983,7 @@ export class RebalancerClient extends EventEmitter {
           .addOperation(
             this.contract.call("get_pool_current_apy", addressArg(poolId)),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -878,6 +1014,7 @@ export class RebalancerClient extends EventEmitter {
           .addOperation(
             this.contract.call("get_pool_apy_record", addressArg(poolId)),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -983,17 +1120,15 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("is_known_pool", addressArg(poolId)))
+          .setTimeout(30)
           .build(),
       );
 
-      if (result.result?.status !== "SUCCESS") {
-        const simulationError = (result as { error?: string }).error;
-        throw new Error(
-          `Failed to check known pool${simulationError ? `: ${simulationError}` : ''}`,
-        );
+      if (SorobanRpc.Api.isSimulationError(result)) {
+        throw new Error(`Failed to check known pool: ${result.error}`);
       }
 
-      return Boolean(scValToNative(result.result.returnValue));
+      return Boolean(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Failed to check known pool", "IS_KNOWN_POOL_ERROR");
     }
@@ -1012,17 +1147,15 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("get_known_pools"))
+          .setTimeout(30)
           .build(),
       );
 
-      if (result.result?.status !== "SUCCESS") {
-        const simulationError = (result as { error?: string }).error;
-        throw new Error(
-          `Failed to get known pools${simulationError ? `: ${simulationError}` : ''}`,
-        );
+      if (SorobanRpc.Api.isSimulationError(result)) {
+        throw new Error(`Failed to get known pools: ${result.error}`);
       }
 
-      const pools = scValToNative(result.result.returnValue) as any[];
+      const pools = scValToNative(simulationReturnValue(result)) as any[];
       return Array.isArray(pools) ? pools.map((pool) => pool.toString()) : [];
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Failed to get known pools", "GET_KNOWN_POOLS_ERROR");
@@ -1077,17 +1210,15 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("get_max_apy_age"))
+          .setTimeout(30)
           .build(),
       );
 
-      if (result.result?.status !== "SUCCESS") {
-        const simulationError = (result as { error?: string }).error;
-        throw new Error(
-          `Failed to get max APY age${simulationError ? `: ${simulationError}` : ''}`,
-        );
+      if (SorobanRpc.Api.isSimulationError(result)) {
+        throw new Error(`Failed to get max APY age: ${result.error}`);
       }
 
-      return Number(scValToNative(result.result.returnValue));
+      return Number(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
       throw wrapRebalanceFailure(
         error,

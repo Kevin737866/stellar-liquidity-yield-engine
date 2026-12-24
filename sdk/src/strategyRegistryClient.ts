@@ -71,6 +71,7 @@ export class StrategyRegistryClient {
           }
         )
           .addOperation(contract.call('get_active_strategies'))
+          .setTimeout(30)
           .build()
       );
 

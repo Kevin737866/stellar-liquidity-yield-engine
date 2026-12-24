@@ -65,9 +65,12 @@ export const ImpermanentLossChart: React.FC<ImpermanentLossChartProps> = ({
 }) => {
   const [priceRatio, setPriceRatio] = useState(currentPriceRatio.toString());
   const [initialRatio, setInitialRatio] = useState(initialPriceRatio.toString());
+  // Seeded from the `timeElapsed` prop but editable in the "Time Elapsed (days)"
+  // field, so the edited value has to live in state rather than the prop.
+  const [elapsedDays, setElapsedDays] = useState(timeElapsed);
   const [volatility, setVolatility] = useState('20');
   const [timePeriod, setTimePeriod] = useState('30');
-  const [simulations, setSimulations] = useState(1000);
+  const [simulations, setSimulations] = useState('1000');
   const [simulationData, setSimulationData] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [historicalData, setHistoricalData] = useState<Array<{ timestamp: number; priceRatio: number; ilPercent: number }>>([]);
@@ -77,8 +80,8 @@ export const ImpermanentLossChart: React.FC<ImpermanentLossChartProps> = ({
   const currentIL = useMemo(() => {
     const ratio = parseFloat(priceRatio) || 1.0;
     const initial = parseFloat(initialRatio) || 1.0;
-    return YieldCalculator.calculateImpermanentLoss(initial, ratio, timeElapsed);
-  }, [priceRatio, initialRatio, timeElapsed]);
+    return YieldCalculator.calculateImpermanentLoss(initial, ratio, elapsedDays);
+  }, [priceRatio, initialRatio, elapsedDays]);
 
   // Generate chart data for different price ratios
   const chartData = useMemo(() => {
@@ -262,8 +265,8 @@ export const ImpermanentLossChart: React.FC<ImpermanentLossChartProps> = ({
                   <Input
                     id="time-elapsed"
                     type="number"
-                    value={timeElapsed}
-                    onChange={(e) => setTimeElapsed(parseInt(e.target.value) || 0)}
+                    value={elapsedDays}
+                    onChange={(e) => setElapsedDays(parseInt(e.target.value) || 0)}
                   />
                 </div>
               </div>

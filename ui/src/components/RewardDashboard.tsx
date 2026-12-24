@@ -458,7 +458,7 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                     </div>
                     <div className="summary-item">
                         <span className="summary-label">Pending rewards (USD)</span>
-                        <strong>{formatUsd(totalPendingRewards)}</strong>
+                        <strong>{formatUsd(totalUsdValue)}</strong>
                     </div>
                 </div>
                 <h4>Pending rewards by token</h4>
