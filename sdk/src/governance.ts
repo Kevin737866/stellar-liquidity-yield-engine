@@ -30,6 +30,22 @@ import type {
   TransactionStatus,
 } from './types';
 import { sdkLogger } from './logRedaction';
+import {
+  assertValidContractId,
+  getNetworkPassphrase,
+  isValidContractId,
+} from './networkConfig';
+import { resolveClientOptions, type SdkClientOptions } from './clientOptions';
+import {
+  CacheInvalidationHub,
+  createCacheInvalidationEvent,
+  type CacheInvalidationHook,
+} from './cacheInvalidation';
+import {
+  getSupportedContractMethodVersions,
+  supportsContractMethodVersion,
+  type SupportedMethodVersions,
+} from './methodVersions';
 
 // ===== Configuration =====
 
@@ -98,7 +114,11 @@ export interface ProposalAuditView {
 
 /** True when `contractId` is a usable, explicitly configured contract ID. */
 export function isContractConfigured(contractId: string | undefined | null): boolean {
-  return typeof contractId === 'string' && contractId.length > 0 && contractId !== UNCONFIGURED_CONTRACT;
+  return (
+    typeof contractId === 'string' &&
+    contractId !== UNCONFIGURED_CONTRACT &&
+    isValidContractId(contractId)
+  );
 }
 
 
@@ -443,6 +463,12 @@ function toSubmittedTransaction(result: TransactionResult): SubmittedTransaction
   };
 }
 
+export interface GovernanceClientRuntimeOptions {
+  confirmationTimeoutMs?: number;
+  confirmationPollIntervalMs?: number;
+  cacheInvalidation?: CacheInvalidationHook;
+}
+
 /**
  * Fee distribution info
  */
@@ -478,6 +504,7 @@ export class GovernanceSDK {
   private confirmationTimeoutMs: number;
   private confirmationPollIntervalMs: number;
   private intentCoordinator = new TransactionIntentCoordinator();
+  private readonly cacheInvalidation: CacheInvalidationHub;
 
   /**
    * @param sorobanRpcUrl Soroban RPC endpoint for the target network.
@@ -488,27 +515,85 @@ export class GovernanceSDK {
    *   callers must pass these explicitly since they cannot read `process.env`.
    * @param options Optional client-wide transaction confirmation timing defaults.
    */
+  constructor(options: SdkClientOptions);
   constructor(
     sorobanRpcUrl: string,
     networkPassphrase: string,
     keypair?: Keypair,
+    contracts?: Partial<GovernanceContracts>,
+    options?: GovernanceClientRuntimeOptions,
+  );
+  constructor(
+    sorobanRpcUrlOrOptions: string | SdkClientOptions,
+    networkPassphrase?: string,
+    keypair?: Keypair,
     contracts: Partial<GovernanceContracts> = {},
-    options: { confirmationTimeoutMs?: number; confirmationPollIntervalMs?: number } = {}
+    options: GovernanceClientRuntimeOptions = {}
   ) {
-    const confirmationTimeoutMs = options.confirmationTimeoutMs ?? 60_000;
+    let sorobanRpcUrl: string;
+    let resolvedPassphrase: string;
+    let baseKeypair: Keypair | undefined;
+    let resolvedContracts: Partial<GovernanceContracts>;
+    let centralTimeoutMs: number | undefined;
+    let centralPollIntervalMs: number | undefined;
+    let centralCacheHook: CacheInvalidationHook | undefined;
+
+    if (typeof sorobanRpcUrlOrOptions === 'string') {
+      sorobanRpcUrl = sorobanRpcUrlOrOptions;
+      resolvedPassphrase = networkPassphrase ?? getNetworkPassphrase('testnet');
+      baseKeypair = keypair;
+      resolvedContracts = contracts;
+    } else {
+      const central = resolveClientOptions(sorobanRpcUrlOrOptions);
+      sorobanRpcUrl = central.networkConfig.sorobanRpcUrl;
+      resolvedPassphrase = central.networkPassphrase;
+      baseKeypair = central.keypair;
+      resolvedContracts = sorobanRpcUrlOrOptions.governanceContracts ?? {};
+      centralTimeoutMs = central.confirmationTimeoutMs;
+      centralPollIntervalMs = central.confirmationPollIntervalMs;
+      centralCacheHook = central.cache.onInvalidate;
+    }
+
+    const confirmationTimeoutMs =
+      options.confirmationTimeoutMs ?? centralTimeoutMs ?? 60_000;
     const confirmationPollIntervalMs =
-      options.confirmationPollIntervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
+      options.confirmationPollIntervalMs ??
+      centralPollIntervalMs ??
+      DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
     validateConfirmationTiming(confirmationTimeoutMs, confirmationPollIntervalMs);
 
     this.server = new SorobanRpc.Server(sorobanRpcUrl);
-    this.networkPassphrase = networkPassphrase;
-    this.keypair = keypair;
+    this.networkPassphrase = resolvedPassphrase;
+    this.keypair = baseKeypair;
     this.confirmationTimeoutMs = confirmationTimeoutMs;
     this.confirmationPollIntervalMs = confirmationPollIntervalMs;
-    this.governanceContractId = contracts.governance || DEFAULT_GOVERNANCE_CONTRACTS.governance;
-    this.votingEscrowContractId = contracts.votingEscrow || DEFAULT_GOVERNANCE_CONTRACTS.votingEscrow;
-    this.stakingContractId = contracts.staking || DEFAULT_GOVERNANCE_CONTRACTS.staking;
-    this.feeDistributorContractId = contracts.feeDistributor || DEFAULT_GOVERNANCE_CONTRACTS.feeDistributor;
+    for (const [role, value] of Object.entries(resolvedContracts)) {
+      if (value) {
+        assertValidContractId(value, `governance ${role} contract ID`);
+      }
+    }
+    this.governanceContractId = resolvedContracts.governance || DEFAULT_GOVERNANCE_CONTRACTS.governance;
+    this.votingEscrowContractId = resolvedContracts.votingEscrow || DEFAULT_GOVERNANCE_CONTRACTS.votingEscrow;
+    this.stakingContractId = resolvedContracts.staking || DEFAULT_GOVERNANCE_CONTRACTS.staking;
+    this.feeDistributorContractId = resolvedContracts.feeDistributor || DEFAULT_GOVERNANCE_CONTRACTS.feeDistributor;
+    this.cacheInvalidation = new CacheInvalidationHub(
+      options.cacheInvalidation ?? centralCacheHook,
+    );
+  }
+
+  /** Register a hook invoked after a successful governance submission. */
+  onCacheInvalidate(hook: CacheInvalidationHook): () => void {
+    return this.cacheInvalidation.onInvalidate(hook);
+  }
+
+  /** Contract method versions understood by this client build. */
+  getSupportedMethodVersions(): SupportedMethodVersions {
+    return getSupportedContractMethodVersions('governance');
+  }
+
+  /** Whether this client supports a contract method at the requested version. */
+  supportsMethodVersion(method: string, version: number = 1): boolean {
+    return supportsContractMethodVersion('governance', method, version);
   }
 
   /**
@@ -532,7 +617,10 @@ export class GovernanceSDK {
    * @throws if `contractId` is not a configured (non-placeholder) address.
    */
   rotateContract(role: keyof GovernanceContracts, contractId: string): void {
-    if (!isContractConfigured(contractId)) {
+    if (contractId === UNCONFIGURED_CONTRACT || !isContractConfigured(contractId)) {
+      if (contractId && contractId !== UNCONFIGURED_CONTRACT) {
+        assertValidContractId(contractId, `governance ${role} contract ID`);
+      }
       throw new Error(
         `rotateContract: refusing to set "${role}" to an unconfigured contract ID`
       );
@@ -1655,7 +1743,7 @@ export class GovernanceSDK {
       }
 
       if (status === 'SUCCESS') {
-        return toSubmittedTransaction(
+        const result = toSubmittedTransaction(
           buildTransactionResult({
             hash,
             sendResponse: sendResult,
@@ -1664,6 +1752,8 @@ export class GovernanceSDK {
             status,
           }),
         );
+        await this.notifyCacheInvalidated(hash, result.ledger);
+        return result;
       }
 
       const confirmation = await confirmTransactionWithResult(this.server, hash, {
@@ -1690,7 +1780,7 @@ export class GovernanceSDK {
       const poll = confirmation.response;
       const confirmedStatus = poll.status as string;
       const success = poll.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS;
-      return toSubmittedTransaction(
+      const result = toSubmittedTransaction(
         buildTransactionResult({
           hash,
           sendResponse: sendResult,
@@ -1705,7 +1795,24 @@ export class GovernanceSDK {
               : `Unexpected confirmation status: ${confirmedStatus}`,
         }),
       );
+      if (success) {
+        await this.notifyCacheInvalidated(hash, result.ledger);
+      }
+      return result;
     });
+  }
+
+  private async notifyCacheInvalidated(
+    transactionHash: string,
+    ledger?: number,
+  ): Promise<void> {
+    await this.cacheInvalidation.notify(
+      createCacheInvalidationEvent('governance', 'submit_transaction', {
+        contractId: this.governanceContractId,
+        transactionHash,
+        ledger,
+      }),
+    );
   }
 }
 

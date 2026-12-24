@@ -37,12 +37,30 @@ import {
   assertWalletMatches,
   readWalletContext,
 } from './utils/walletGuard';
-import {
-  isConfirmationTimeoutError,
-} from './utils/transaction';
 import { TransactionIntentCoordinator } from './utils/transactionIntent';
 import { buildTransactionResult, xdrToBase64 } from './utils/transactionMetadata';
 import { parseContractError } from './errors';
+import {
+  checkRpcHealth,
+  DEFAULT_CONFIRMATION_POLL_INTERVAL_MS,
+  DEFAULT_CONFIRMATION_TIMEOUT_MS,
+  isConfirmationTimeoutError,
+  validateConfirmationTiming,
+  waitForTransaction,
+} from './utils/transaction';
+import { addressArg, simulationReturnValue, u32Arg, u64Arg } from './utils/soroban';
+import { resolveClientOptions, type SdkClientOptions } from './clientOptions';
+import { assertValidContractId } from './networkConfig';
+import {
+  CacheInvalidationHub,
+  createCacheInvalidationEvent,
+  type CacheInvalidationHook,
+} from './cacheInvalidation';
+import {
+  getSupportedContractMethodVersions,
+  supportsContractMethodVersion,
+  type SupportedMethodVersions,
+} from './methodVersions';
 
 function wrapVaultFailure(error: unknown, message: string, code: string): Error {
   if (error instanceof WalletMismatchError || isConfirmationTimeoutError(error)) return error;
@@ -55,14 +73,25 @@ function wrapVaultFailure(error: unknown, message: string, code: string): Error 
     contractErrorName: contractError?.name,
   });
 }
-import {
-  checkRpcHealth,
-  DEFAULT_CONFIRMATION_POLL_INTERVAL_MS,
-  DEFAULT_CONFIRMATION_TIMEOUT_MS,
-  validateConfirmationTiming,
-  waitForTransaction
-} from './utils/transaction';
-import { addressArg, simulationReturnValue, toAddress, u32Arg, u64Arg } from './utils/soroban';
+function isResolvedVaultConfig(value: VaultClientConfig | SdkClientOptions): value is VaultClientConfig {
+  if (!value || typeof value !== 'object') return false;
+  const record = value as Record<string, unknown>;
+  const hasClientField = [
+    'confirmationTimeoutMs',
+    'confirmationPollIntervalMs',
+    'rpcHealthCheck',
+    'telemetry',
+    'simulationSource',
+    'keypair',
+    'signer',
+    'cache',
+  ].some((key) => key in record);
+  return (
+    typeof record.network === 'string' &&
+    typeof record.sorobanRpcUrl === 'string' &&
+    !hasClientField
+  );
+}
 
 export class VaultClient extends EventEmitter {
   private contract: Contract;
@@ -72,31 +101,73 @@ export class VaultClient extends EventEmitter {
   private confirmationTimeoutMs: number;
   private confirmationPollIntervalMs: number;
   private intentCoordinator = new TransactionIntentCoordinator();
+  private readonly vaultContractId: string;
+  private readonly cacheInvalidation: CacheInvalidationHub;
 
   constructor(
-    vaultAddress: Address,
-    networkConfig: VaultClientConfig,
+    vaultAddress: Address | string,
+    networkConfigOrOptions: VaultClientConfig | SdkClientOptions,
     options: VaultClientOptions = {}
   ) {
     super();
+    const vaultContractId = assertValidContractId(
+      vaultAddress.toString(),
+      'vault address',
+    );
+    let networkConfig: VaultClientConfig;
+    let clientOptions = options;
+    if (isResolvedVaultConfig(networkConfigOrOptions)) {
+      networkConfig = networkConfigOrOptions;
+    } else {
+      const resolved = resolveClientOptions(networkConfigOrOptions as SdkClientOptions);
+      networkConfig = resolved.networkConfig;
+      clientOptions = {
+        ...options,
+        simulationSource: options.simulationSource ?? resolved.simulationSource,
+        confirmationTimeoutMs:
+          options.confirmationTimeoutMs ?? resolved.confirmationTimeoutMs,
+        confirmationPollIntervalMs:
+          options.confirmationPollIntervalMs ?? resolved.confirmationPollIntervalMs,
+        telemetry: options.telemetry ?? resolved.telemetry,
+        cacheInvalidation: options.cacheInvalidation ?? resolved.cache.onInvalidate,
+      };
+    }
+
     const confirmationTimeoutMs =
-      options.confirmationTimeoutMs ?? DEFAULT_CONFIRMATION_TIMEOUT_MS;
+      clientOptions.confirmationTimeoutMs ?? DEFAULT_CONFIRMATION_TIMEOUT_MS;
     const confirmationPollIntervalMs =
-      options.confirmationPollIntervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
+      clientOptions.confirmationPollIntervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
     validateConfirmationTiming(confirmationTimeoutMs, confirmationPollIntervalMs);
 
-    this.contract = new Contract(vaultAddress.toString());
+    this.vaultContractId = vaultContractId;
+    this.contract = new Contract(vaultContractId);
     this.server = guardRpcServer(
       instrumentRpcServer(
         new SorobanRpc.Server(networkConfig.sorobanRpcUrl),
-        options.telemetry,
+        clientOptions.telemetry,
       ),
-      options.signal,
+      clientOptions.signal,
     );
     this.networkConfig = networkConfig;
-    this.simulationSource = options.simulationSource;
+    this.simulationSource = clientOptions.simulationSource;
     this.confirmationTimeoutMs = confirmationTimeoutMs;
     this.confirmationPollIntervalMs = confirmationPollIntervalMs;
+    this.cacheInvalidation = new CacheInvalidationHub(clientOptions.cacheInvalidation);
+  }
+
+  /** Register a hook invoked after every successful vault write. */
+  onCacheInvalidate(hook: CacheInvalidationHook): () => void {
+    return this.cacheInvalidation.onInvalidate(hook);
+  }
+
+  /** Contract method versions understood by this client build. */
+  getSupportedMethodVersions(): SupportedMethodVersions {
+    return getSupportedContractMethodVersions('vault');
+  }
+
+  /** Whether this client supports a contract method at the requested version. */
+  supportsMethodVersion(method: string, version: number = 1): boolean {
+    return supportsContractMethodVersion('vault', method, version);
   }
 
   /**
@@ -125,13 +196,21 @@ export class VaultClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signWith(userKeyPair, tx);
-      return await this.submitTransaction(
+      const result = await this.submitTransaction(
         'deposit',
         userAddress,
         params,
         signedTx,
         options,
       );
+      if (result.success) {
+        await this.notifyCacheInvalidated('deposit', result, {
+          amountA: params.amountA.toString(),
+          amountB: params.amountB.toString(),
+          minShares: params.minShares.toString(),
+        });
+      }
+      return result;
     } catch (error) {
       throw wrapVaultFailure(error, 'Deposit failed', 'DEPOSIT_ERROR');
     }
@@ -173,7 +252,16 @@ export class VaultClient extends EventEmitter {
       const returnValue = result.returnValue as xdr.ScVal | undefined;
       if (result.success && returnValue) {
         const parsed = this.parseWithdrawResult(returnValue);
-        return { ...result, amountA: parsed.amountA, amountB: parsed.amountB };
+        const transactionResult = {
+          ...result,
+          amountA: parsed.amountA,
+          amountB: parsed.amountB,
+        };
+        await this.notifyCacheInvalidated('withdraw', transactionResult, {
+          amountA: parsed.amountA.toString(),
+          amountB: parsed.amountB.toString(),
+        });
+        return transactionResult;
       }
 
       return {
@@ -208,13 +296,17 @@ export class VaultClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signWith(userKeyPair, tx);
-      return await this.submitTransaction(
+      const result = await this.submitTransaction(
         'harvest',
         userAddress,
         {},
         signedTx,
         options,
       );
+      if (result.success) {
+        await this.notifyCacheInvalidated('harvest', result);
+      }
+      return result;
     } catch (error) {
       throw wrapVaultFailure(error, 'Harvest failed', 'HARVEST_ERROR');
     }
@@ -406,13 +498,19 @@ export class VaultClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signWith(adminKeyPair, tx);
-      return await this.submitTransaction(
+      const result = await this.submitTransaction(
         'set_harvest_interval',
         adminAddress,
         { intervalSeconds },
         signedTx,
         options,
       );
+      if (result.success) {
+        await this.notifyCacheInvalidated('set_harvest_interval', result, {
+          intervalSeconds,
+        });
+      }
+      return result;
     } catch (error: any) {
       throw wrapVaultFailure(error, 'Set harvest interval failed', 'SET_HARVEST_INTERVAL_ERROR');
     }
@@ -586,6 +684,9 @@ export class VaultClient extends EventEmitter {
       if (transactionResult.success && reason) {
         this.emitPauseEvent(reason, reasonDetails);
       }
+      if (transactionResult.success) {
+        await this.notifyCacheInvalidated('pause', transactionResult, { reason });
+      }
 
       return transactionResult;
     } catch (error: any) {
@@ -621,6 +722,7 @@ export class VaultClient extends EventEmitter {
       // Emit unpause event if successful
       if (transactionResult.success) {
         this.emitUnpauseEvent();
+        await this.notifyCacheInvalidated('unpause', transactionResult);
       }
 
       return transactionResult;
@@ -884,5 +986,20 @@ export class VaultClient extends EventEmitter {
       return await signerOrKeypair.signTransaction(tx, networkPassphrase);
     }
     return signerOrKeypair.sign(tx);
+  }
+
+  private async notifyCacheInvalidated(
+    operation: string,
+    result: TransactionResult,
+    metadata?: Record<string, unknown>,
+  ): Promise<void> {
+    await this.cacheInvalidation.notify(
+      createCacheInvalidationEvent('vault', operation, {
+        contractId: this.vaultContractId,
+        transactionHash: result.hash,
+        ledger: (result as { ledger?: number }).ledger,
+        metadata,
+      }),
+    );
   }
 }

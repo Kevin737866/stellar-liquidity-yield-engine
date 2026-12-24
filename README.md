@@ -751,6 +751,45 @@ npm run test:performance
 
 ## 📚 API Reference
 
+### Centralized SDK client options
+
+SDK clients accept a single typed `SdkClientOptions` object for network and
+RPC configuration (`network`, `horizonUrl`, `sorobanRpcUrl`, and `contracts`),
+confirmation timing, telemetry, RPC health checks, signers, and cache hooks.
+The positional constructors and factory signatures remain supported for
+backward compatibility:
+
+```typescript
+import {
+  createGovernanceClient,
+  createRebalancerClient,
+  createVaultClient,
+} from 'stellar-liquidity-yield-engine-sdk';
+
+const options = {
+  network: 'testnet',
+  contracts: { yieldEngine: 'C...', rebalanceEngine: 'C...' },
+  confirmationTimeoutMs: 30_000,
+  cache: { onInvalidate: (event) => clearReadCache(event) },
+} as const;
+
+const vault = createVaultClient('C...', options);
+const rebalancer = createRebalancerClient(options);
+const governance = createGovernanceClient({
+  ...options,
+  contracts: { governance: 'C...' },
+});
+```
+
+Non-empty contract IDs are validated as Stellar contract (`C...`) addresses
+before a client is constructed; malformed IDs throw `NetworkConfigError` with
+code `INVALID_CONTRACT_ID`. Clients expose `getSupportedMethodVersions()` and
+`supportsMethodVersion(method, version?)` so integrations can inspect the
+contract ABI versions understood by the installed SDK build. `onCacheInvalidate`
+registers a post-write hook (also configurable via `cache.onInvalidate`) that is
+invoked only after a successful write, with hook failures isolated from the
+transaction result.
+
 ### VaultClient
 ```typescript
 class VaultClient {

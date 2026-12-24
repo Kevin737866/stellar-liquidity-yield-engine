@@ -11,6 +11,16 @@ import { VaultClient } from './vaultClient';
 import { VaultClientConfig } from './types';
 import { BoundedCache, type BoundedCacheStats } from './utils/boundedCache';
 import { sdkLogger } from './logRedaction';
+import {
+    CacheInvalidationHub,
+    createCacheInvalidationEvent,
+    type CacheInvalidationHook,
+} from './cacheInvalidation';
+import {
+    getSupportedContractMethodVersions,
+    supportsContractMethodVersion,
+    type SupportedMethodVersions,
+} from './methodVersions';
 
 /** Default number of per-vault clients retained by `RewardsSDK`. */
 export const DEFAULT_VAULT_CLIENT_CACHE_CAPACITY = 100;
@@ -199,6 +209,8 @@ export interface RewardsSDKConfig {
     networkConfig: VaultClientConfig;
     /** Maximum per-vault clients retained in memory. Default 100. */
     vaultClientCacheCapacity?: number;
+    /** Called after a successful reward write so consumers can invalidate cached reads. */
+    cacheInvalidation?: CacheInvalidationHook;
 }
 
 /**
@@ -211,6 +223,7 @@ export class RewardsSDK {
     private swapRouter: Address;
     private networkConfig: VaultClientConfig;
     private vaultClients: BoundedCache<string, VaultClient>;
+    private readonly cacheInvalidation: CacheInvalidationHub;
 
     constructor(config: RewardsSDKConfig) {
         this.horizonServer = config.horizonServer;
@@ -221,11 +234,33 @@ export class RewardsSDK {
         this.vaultClients = new BoundedCache<string, VaultClient>({
             capacity: config.vaultClientCacheCapacity ?? DEFAULT_VAULT_CLIENT_CACHE_CAPACITY,
         });
+        this.cacheInvalidation = new CacheInvalidationHub(config.cacheInvalidation);
     }
 
     /** Cache counters for the per-vault client cache. */
     get vaultClientCacheStats(): BoundedCacheStats {
         return this.vaultClients.stats;
+    }
+
+    /** Register a hook invoked after every successful reward write. */
+    onCacheInvalidate(hook: CacheInvalidationHook): () => void {
+        return this.cacheInvalidation.onInvalidate(hook);
+    }
+
+    /** Drop cached per-vault clients and notify cache invalidation hooks. */
+    async invalidateCache(operation: string = 'manual_invalidation'): Promise<void> {
+        this.vaultClients.clear();
+        await this.notifyCacheInvalidated(operation, {});
+    }
+
+    /** Contract method versions understood by this client build. */
+    getSupportedMethodVersions(): SupportedMethodVersions {
+        return getSupportedContractMethodVersions('rewardDistributor');
+    }
+
+    /** Whether this client supports a contract method at the requested version. */
+    supportsMethodVersion(method: string, version: number = 1): boolean {
+        return supportsContractMethodVersion('rewardDistributor', method, version);
     }
 
     /**
@@ -421,6 +456,10 @@ export class RewardsSDK {
 
         transaction.sign(userKeypair);
         const submitResult = await this.horizonServer.submitTransaction(transaction);
+        await this.notifyCacheInvalidated('claim_rewards', {
+            transactionHash: submitResult.hash,
+            metadata: { vault, streams },
+        });
 
         // If conversion requested, execute swap
         let convertedAmounts: Map<string, string> | undefined;
@@ -540,6 +579,10 @@ export class RewardsSDK {
 
         transaction.sign(userKeypair);
         const result = await this.horizonServer.submitTransaction(transaction);
+        await this.notifyCacheInvalidated('set_auto_compound', {
+            transactionHash: result.hash,
+            metadata: { token, reinvestPercentage, enabled },
+        });
 
         return result.hash;
     }
@@ -801,6 +844,9 @@ export class RewardsSDK {
 
         transaction.sign(userKeypair);
         await this.horizonServer.submitTransaction(transaction);
+        await this.notifyCacheInvalidated('swap_tokens', {
+            metadata: { inputToken, outputToken, amount, maxSlippageBps },
+        });
 
         return quote.expectedOutput;
     }
@@ -895,6 +941,10 @@ export class RewardsSDK {
 
         transaction.sign(userKeypair);
         const result = await this.horizonServer.submitTransaction(transaction);
+        await this.notifyCacheInvalidated('emergency_withdraw', {
+            transactionHash: result.hash,
+            metadata: { vault, shares },
+        });
 
         return result.hash;
     }
@@ -912,6 +962,25 @@ export class RewardsSDK {
     }
 
     // ==================== Private Helpers ====================
+
+    private async notifyCacheInvalidated(
+        operation: string,
+        details: {
+            contractId?: string;
+            transactionHash?: string;
+            ledger?: number;
+            metadata?: Record<string, unknown>;
+        } = {},
+    ): Promise<void> {
+        await this.cacheInvalidation.notify(
+            createCacheInvalidationEvent('rewards', operation, {
+                contractId: details.contractId ?? this.rewardDistributor.toString(),
+                transactionHash: details.transactionHash,
+                ledger: details.ledger,
+                metadata: details.metadata,
+            }),
+        );
+    }
 
     /**
      * Get reward streams from contract
