@@ -27,7 +27,12 @@ export * from './logRedaction';
 export * from './errors';
 export * from './types';
 export { VaultClient } from './vaultClient';
-export { RebalancerClient } from './rebalancer';
+export {
+  RebalancerClient,
+  DEFAULT_HISTORY_PAGE_SIZE,
+  MAX_HISTORY_PAGE_SIZE,
+} from './rebalancer';
+export type { IterateHistoryOptions } from './rebalancer';
 export { YieldCalculator } from './yieldCalculator';
 export * from './insurance';
 export * from './utils';
@@ -210,6 +215,7 @@ export {
   type FeeDistribution,
   type ProtocolParameters,
   type GovernanceContracts,
+  type IterateProposalsOptions,
   DEFAULT_GOVERNANCE_CONTRACTS,
   DEFAULT_TOKEN_DECIMALS,
   isContractConfigured,

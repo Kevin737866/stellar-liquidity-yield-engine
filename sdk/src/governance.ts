@@ -24,6 +24,13 @@ import {
 } from './utils/transaction';
 import { TransactionIntentCoordinator, createTransactionIntentFromTransaction } from './utils/transactionIntent';
 import { buildTransactionResult, xdrToBase64 } from './utils/transactionMetadata';
+import {
+  collectPages,
+  paginateArray,
+  resolvePaginationOptions,
+  type CollectedPages,
+  type IteratedPage,
+} from './utils/paginate';
 import type {
   TransactionMetadata,
   TransactionResult,
@@ -174,6 +181,25 @@ function assertProposalPagination(page: number, pageSize: number): void {
       `Proposal page size must be an integer between 1 and ${GOVERNANCE_MAX_PAGE_SIZE}`
     );
   }
+}
+
+/**
+ * Options for iterating the governance proposal history (#419).
+ *
+ * These are the paging options of {@link paginateContractQuery} plus the
+ * history scan bound; the fetcher and the paging mode are fixed by the client.
+ */
+export interface IterateProposalsOptions {
+  /** Proposals per page. Default {@link GOVERNANCE_PAGE_SIZE}, clamped to {@link GOVERNANCE_MAX_PAGE_SIZE}. */
+  pageSize?: number;
+  /** Highest proposal ID to probe when reading the history. Default 1000. */
+  maxProposals?: number;
+  /** Stop after this many pages; the result reports `complete: false`. */
+  maxPages?: number;
+  /** Stop once at least this many proposals have been read. */
+  maxItems?: number;
+  /** Cancellation signal, checked before every page is requested. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -1397,6 +1423,90 @@ export class GovernanceSDK {
 
     const proposals = await this.getAllProposals(maxProposals);
     return paginateProposals(proposals, page, pageSize);
+  }
+
+  /**
+   * Iterate the governance proposal history through the shared pagination
+   * iterator (#419), page by page.
+   *
+   * `getAllProposals` reads the history in a single sweep, so this wraps that
+   * array with {@link paginateArray} instead of issuing one RPC round trip per
+   * page. What callers gain is the shared iteration contract: consistent page
+   * boundaries, explicit `complete` / `stoppedBy` reporting, and the same
+   * boundary and failure behavior as every other paginated contract query.
+   *
+   * `getProposalPage()` and `paginateProposals()` are unchanged, so existing UI
+   * callers keep their current results.
+   *
+   * ```ts
+   * for await (const page of sdk.iterateProposalPages({ pageSize: 25 })) {
+   *   renderProposals(page.items);
+   * }
+   *
+   * const all = await sdk.getAllProposalsPage({ pageSize: 25 });
+   * all.complete; // false when maxPages/maxItems truncated the history
+   * ```
+   *
+   * Failure behavior: invalid pagination options throw `PaginationError` before
+   * any RPC request; an RPC failure propagates from `getAllProposals`.
+   */
+  iterateProposalPages(
+    options: IterateProposalsOptions = {},
+  ): AsyncIterable<IteratedPage<GovernanceProposal>> {
+    const {
+      pageSize = GOVERNANCE_PAGE_SIZE,
+      maxProposals = 1000,
+      ...rest
+    } = options;
+
+    if (!Number.isSafeInteger(maxProposals) || maxProposals < 1) {
+      throw new RangeError('maxProposals must be a positive integer');
+    }
+
+    // Validate the paging options before anything touches the network, so a
+    // misconfigured caller fails without paying for a 1000-ID RPC sweep.
+    resolvePaginationOptions({
+      ...rest,
+      pageSize,
+      maxPageSize: GOVERNANCE_MAX_PAGE_SIZE,
+      mode: 'offset',
+      fetchPage: () => [],
+    });
+
+    // The history is read in a single sweep, and `paginateArray` needs the array
+    // up front, so the shared iterator is applied once that read resolves. The
+    // read is started lazily, on the first `next()`, so simply building the
+    // iterable issues no RPC request at all. `sdk` captures the instance because
+    // the iterator object below is a plain literal, not a method of the client.
+    const sdk = this;
+    let pending: Promise<GovernanceProposal[]> | undefined;
+
+    return {
+      async *[Symbol.asyncIterator](): AsyncIterator<IteratedPage<GovernanceProposal>> {
+        if (!pending) {
+          pending = sdk.getAllProposals(maxProposals);
+        }
+        const proposals = await pending;
+        yield* paginateArray(proposals, {
+          ...rest,
+          pageSize,
+          maxPageSize: GOVERNANCE_MAX_PAGE_SIZE,
+        });
+      },
+    };
+  }
+
+  /**
+   * Read the governance proposal history through the shared pagination
+   * iterator and report whether the result is complete (#419).
+   *
+   * @throws {PaginationError} for invalid options or an aborted signal;
+   *   `RangeError` for an invalid `maxProposals`.
+   */
+  async getAllProposalsPage(
+    options: IterateProposalsOptions = {},
+  ): Promise<CollectedPages<GovernanceProposal>> {
+    return collectPages(this.iterateProposalPages(options));
   }
 
   /**
