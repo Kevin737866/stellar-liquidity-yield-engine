@@ -22,7 +22,9 @@ import {
 import { useYieldVault, useVaultPerformance } from '../hooks/useYieldVault';
 import { createVaultPerformanceSnapshot, getVaultActionDisabledReason } from '../lib/vaultReporting';
 import { useTxStatus } from '../hooks/useTxStatus';
+import { useWalletPrompt } from '../hooks/useWalletPrompt';
 import { shortenAddress } from '../lib/freighter';
+import { TRANSACTION_ALREADY_IN_FLIGHT_MESSAGE } from '../lib/walletPromptLock';
 import { buildDepositReview, estimateShares, type DepositReview as DepositReviewData } from '../lib/depositReview';
 import { DepositReview } from './DepositReview';
 
@@ -102,6 +104,8 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
   const reviewButtonRef = useRef<HTMLButtonElement>(null);
   const returnFocusToReview = useRef(false);
 
+  const { txStatus, isTxInFlight, txHash, txError, runTx, resetTx } = useTxStatus();
+  const { isWalletPromptActive } = useWalletPrompt();
   const { txStatus, txHash, txError, runTx, resetTx } = useTxStatus();
   const { performanceData, loading: performanceLoading, error: performanceError, trackPerformance } = useVaultPerformance(vaultAddress, network);
 
@@ -123,6 +127,7 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
     walletAddress,
     walletConnected,
     connecting,
+    isTxInFlight: isVaultWriteInFlight,
     connect,
     disconnect,
   } = useYieldVault({
@@ -135,12 +140,25 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
     signer,
   });
 
+  const isBusy = isTxInFlight || isVaultWriteInFlight || connecting || isWalletPromptActive;
+
   React.useEffect(() => {
     if (hookError) {
       setError(hookError);
     }
   }, [hookError]);
 
+  const handleDeposit = async () => {
+    if (!depositAmountA || !depositAmountB) return;
+    setError(null);
+
+    const accepted = await runTx(async () => {
+      const result = await deposit(BigInt(depositAmountA), BigInt(depositAmountB), 0n);
+      setDepositAmountA('');
+      setDepositAmountB('');
+      return result;
+    });
+    if (!accepted) setError(TRANSACTION_ALREADY_IN_FLIGHT_MESSAGE);
   // Back to edit: once the review has unmounted, return focus to its opener.
   useEffect(() => {
     if (review === null && returnFocusToReview.current) {
@@ -233,11 +251,12 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
     resetTx();
     setError(null);
 
-    await runTx(async () => {
+    const accepted = await runTx(async () => {
       const result = await withdraw(BigInt(withdrawShares), 0n, 0n);
       setWithdrawShares('');
       return result;
     });
+    if (!accepted) setError(TRANSACTION_ALREADY_IN_FLIGHT_MESSAGE);
   };
 
   const handleHarvest = async () => {
@@ -245,10 +264,11 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
     resetTx();
     setError(null);
 
-    await runTx(async () => {
+    const accepted = await runTx(async () => {
       const result = await harvest();
       return result;
     });
+    if (!accepted) setError(TRANSACTION_ALREADY_IN_FLIGHT_MESSAGE);
   };
 
   const retryLastTransaction = () => {
@@ -306,7 +326,6 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
       ? (Number(userShares) / Number(vaultMetrics.totalShares)) * Number(vaultMetrics.tvl)
       : 0;
 
-  const isTxInFlight = txStatus === 'submitting' || txStatus === 'pending';
   const hasKeypair = Boolean(keypair);
   const actionAvailability = {
     paused: isPaused,
@@ -378,7 +397,7 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
           ) : (
             <Button
               onClick={connect}
-              disabled={connecting}
+              disabled={isBusy}
               variant="outline"
               size="sm"
               className="gap-1"
@@ -538,6 +557,8 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
                   type="number"
                   placeholder="0"
                   value={depositAmountA}
+                  onChange={(e) => setDepositAmountA(e.target.value)}
+                  disabled={isPaused || isBusy}
                   onChange={(e) => {
                     setDepositAmountA(e.target.value);
                     setDepositErrors([]);
@@ -551,6 +572,8 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
                   type="number"
                   placeholder="0"
                   value={depositAmountB}
+                  onChange={(e) => setDepositAmountB(e.target.value)}
+                  disabled={isPaused || isBusy}
                   onChange={(e) => {
                     setDepositAmountB(e.target.value);
                     setDepositErrors([]);
@@ -582,12 +605,14 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
               />
             )}
             <Button
+              onClick={handleDeposit}
+              disabled={!depositAmountA || !depositAmountB || isPaused || (!walletConnected && !hasKeypair) || isBusy}
               ref={reviewButtonRef}
               onClick={handleReviewDeposit}
               disabled={isPaused || (!walletConnected && !hasKeypair) || isTxInFlight || review !== null}
               className="w-full"
             >
-              {isTxInFlight ? (
+              {isBusy ? (
                 <><Loader2 className="h-4 w-4 mr-2 animate-spin" />Processing…</>
               ) : (
                 'Review deposit'
@@ -610,16 +635,16 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
                 placeholder="0"
                 value={withdrawShares}
                 onChange={(e) => setWithdrawShares(e.target.value)}
-                disabled={isPaused || userShares === 0n || isTxInFlight}
+                disabled={isPaused || userShares === 0n || isBusy}
               />
             </div>
             <Button
               onClick={handleWithdraw}
-              disabled={!withdrawShares || isPaused || userShares === 0n || (!walletConnected && !hasKeypair) || isTxInFlight}
+              disabled={!withdrawShares || isPaused || userShares === 0n || (!walletConnected && !hasKeypair) || isBusy}
               variant="outline"
               className="w-full"
             >
-              {isTxInFlight ? (
+              {isBusy ? (
                 <><Loader2 className="h-4 w-4 mr-2 animate-spin" />Processing…</>
               ) : (
                 'Withdraw'
@@ -632,11 +657,11 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
         <div className="flex gap-3">
           <Button
             onClick={handleHarvest}
-            disabled={isPaused || (!walletConnected && !hasKeypair) || isTxInFlight}
+            disabled={isPaused || (!walletConnected && !hasKeypair) || isBusy}
             variant="secondary"
             className="flex-1"
           >
-            {isTxInFlight ? (
+            {isBusy ? (
               <><Loader2 className="h-4 w-4 mr-2 animate-spin" />Processing…</>
             ) : (
               'Harvest Rewards'
@@ -649,7 +674,7 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = ({
             onClick={() => refresh()}
             variant="outline"
             className="flex-1 gap-1"
-            disabled={isTxInFlight}
+            disabled={isBusy}
           >
             <RefreshCw className="h-4 w-4" />
             Refresh

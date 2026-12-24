@@ -1,4 +1,6 @@
 import { Transaction, TransactionBuilder, Networks } from 'stellar-sdk';
+import type { TransactionSigner } from 'stellar-liquidity-yield-engine-sdk';
+import { runWithWalletPrompt } from './walletPromptLock';
 import {
   guardWalletSigner,
   WalletMismatchError,
@@ -72,7 +74,7 @@ export const getFreighterPublicKey = async (): Promise<string> => {
   if (!isFreighterAvailable()) {
     throw new Error(FREIGHTER_NOT_INSTALLED_MESSAGE);
   }
-  return window.freighterApi!.getPublicKey();
+  return runWithWalletPrompt('connect', () => window.freighterApi!.getPublicKey());
 };
 
 export const getNetworkPassphrase = (network: FreighterNetwork): string =>
@@ -179,6 +181,12 @@ export const createFreighterSigner = (network: FreighterNetwork): FreighterTrans
     if (!isFreighterAvailable()) {
       throw new Error(FREIGHTER_NOT_INSTALLED_MESSAGE);
     }
+    return runWithWalletPrompt('sign', async () => {
+      const signedXdr = await window.freighterApi!.signTransaction(tx.toXDR(), {
+        networkPassphrase
+      });
+      return TransactionBuilder.fromXDR(signedXdr, networkPassphrase);
+    });
     const signedXdr = await window.freighterApi!.signTransaction(tx.toXDR(), {
       networkPassphrase,
       network: network === 'mainnet' ? 'PUBLIC' : 'TESTNET'
