@@ -4,10 +4,7 @@ use stellar_liquidity_yield_engine::{
     StellarLiquidityYieldEngineClient,
 };
 
-fn setup_engine<'a>(
-    env: &'a Env,
-    admin: &Address,
-) -> StellarLiquidityYieldEngineClient<'a> {
+fn setup_engine<'a>(env: &'a Env, admin: &Address) -> StellarLiquidityYieldEngineClient<'a> {
     let contract_id = env.register_contract(None, StellarLiquidityYieldEngine);
     let client = StellarLiquidityYieldEngineClient::new(env, &contract_id);
     client.initialize(admin, &Address::generate(env), &Address::generate(env));

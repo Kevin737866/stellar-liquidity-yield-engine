@@ -71,14 +71,17 @@ fn test_treasury_rotation_event() {
         }
     }
 
-    assert_eq!(rotated_events.len(), 1, "exactly one treasury_rotated event expected");
+    assert_eq!(
+        rotated_events.len(),
+        1,
+        "exactly one treasury_rotated event expected"
+    );
     let ev = rotated_events.get(0).unwrap();
     assert_eq!(ev.prior_treasury, initial_treasury);
     assert_eq!(ev.new_treasury, new_treasury);
 
     assert_eq!(
-        updated_count,
-        0,
+        updated_count, 0,
         "no legacy treasury_updated event expected"
     );
 }

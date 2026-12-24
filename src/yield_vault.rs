@@ -1077,10 +1077,8 @@ impl YieldVault {
                 (caller.clone(), net_rewards_a, net_rewards_b, fee_a, fee_b),
             );
         } else {
-            env.events().publish(
-                (Symbol::new(&env, "harvest_empty"),),
-                (caller.clone(),),
-            );
+            env.events()
+                .publish((Symbol::new(&env, "harvest_empty"),), (caller.clone(),));
         }
 
         // Per-user harvest bookkeeping. Only an address that already holds a
@@ -4277,8 +4275,8 @@ mod tests {
         //    raw annualized APY would spike ~720x (~87,591 bps), but EWMA
         //    smoothing limits the jump to 25% of the delta.
         let prev_tvl = vault.get_tvl() as u128;
-        let expected_raw = (2_000u128 * SECONDS_PER_YEAR * 10_000u128)
-            / (prev_tvl * MIN_APY_ELAPSED_SECS as u128);
+        let expected_raw =
+            (2_000u128 * SECONDS_PER_YEAR * 10_000u128) / (prev_tvl * MIN_APY_ELAPSED_SECS as u128);
         let expected_clamped = expected_raw.min(MAX_VAULT_APY_BPS as u128);
         let expected_smoothed = ((baseline_apy as u128 * (10_000u128 - APY_SMOOTHING_WEIGHT_BPS)
             + expected_clamped * APY_SMOOTHING_WEIGHT_BPS)
