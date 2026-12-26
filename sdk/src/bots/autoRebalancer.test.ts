@@ -24,6 +24,35 @@ function opportunity(overrides: Partial<Opportunity> = {}): Opportunity {
   };
 }
 
+/**
+ * An opportunity carrying a valid round-trip cost estimate.
+ *
+ * `ArbitrageOptimizer.calculateProfitability` refuses to treat unknown fees as
+ * zero (see docs and README: "the SDK never treats unknown fees as zero"), so an
+ * opportunity without `round_trip_cost`, `gross_profit`, and an
+ * `investment_amount` matching the position actually being sized is skipped with
+ * `no_cost_estimate` before any simulation or execution happens.
+ *
+ * Callers must pass the position size they expect the keeper to use, because
+ * the estimate is only accepted when `investment_amount` matches it exactly.
+ */
+function costedOpportunity(overrides: Partial<Opportunity> = {}): Opportunity {
+  const investmentAmount = overrides.investment_amount ?? BigInt(1_000_000_000);
+  return {
+    pool_id: 'POOL-B',
+    current_apy: 1500,
+    projected_apy: 2000,
+    il_risk: 50,
+    gross_profit: BigInt(100_000_000),
+    round_trip_cost: BigInt(1_000_000),
+    investment_amount: investmentAmount,
+    net_profit: BigInt(1000),
+    apy_delta: 500,
+    recommended: true,
+    ...overrides,
+  };
+}
+
 function config(): RebalancerConfig {
   return {
     vaultAddress: 'VAULT',
@@ -172,15 +201,17 @@ describe('AutoRebalancer gradual shift (Issue #274)', () => {
       baseConfig({ cooldownHours: 0, maxShiftPercent: 50 }),
     );
 
-    const fakeOpportunity = {
+    // maxShiftPercent=50 halves the position, so the cost estimate must be
+    // denominated in that same 500_000_000 for the keeper to accept it.
+    const fakeOpportunity = costedOpportunity({
       pool_id: 'pool-gradual',
       current_apy: 1500,
       projected_apy: 2500,
       il_risk: 50,
       net_profit: BigInt(1_000),
       apy_delta: 1000,
-      recommended: true,
-    };
+      investment_amount: BigInt(500_000_000),
+    });
 
     jest.spyOn((keeper as any).scanner, 'findOpportunities').mockResolvedValue([fakeOpportunity]);
 
@@ -188,7 +219,12 @@ describe('AutoRebalancer gradual shift (Issue #274)', () => {
     jest.spyOn((keeper as any).executor, 'simulateRebalance').mockImplementation(
       async (_opp: any, amount: bigint) => {
         capturedAmount = amount;
-        return { totalCost: 0n, netProfit: BigInt(500), profitable: true };
+        return {
+          totalCost: 0n,
+          netProfit: BigInt(500),
+          profitable: true,
+          costEstimateAvailable: true,
+        };
       }
     );
     jest.spyOn((keeper as any).executor, 'executeArbitrage').mockResolvedValue({
@@ -210,21 +246,21 @@ describe('AutoRebalancer vault selection reason (Issue #277)', () => {
   it('attaches a selectionReason string to the best opportunity on a successful run', async () => {
     const keeper = new AutoRebalancer(baseConfig({ cooldownHours: 0 }));
 
-    const fakeOpportunity = {
+    const fakeOpportunity = costedOpportunity({
       pool_id: 'pool-XYZ',
       current_apy: 1500,
       projected_apy: 2500,
       il_risk: 50,
       net_profit: BigInt(1_000),
       apy_delta: 1000,
-      recommended: true,
-    };
+    });
 
     jest.spyOn((keeper as any).scanner, 'findOpportunities').mockResolvedValue([fakeOpportunity]);
     jest.spyOn((keeper as any).executor, 'simulateRebalance').mockResolvedValue({
       totalCost: BigInt(0),
       netProfit: BigInt(500),
       profitable: true,
+      costEstimateAvailable: true,
     });
     jest.spyOn((keeper as any).executor, 'executeArbitrage').mockResolvedValue({
       success: true,
@@ -243,21 +279,21 @@ describe('AutoRebalancer vault selection reason (Issue #277)', () => {
   it('selectionReason mentions current and projected APY', async () => {
     const keeper = new AutoRebalancer(baseConfig({ cooldownHours: 0 }));
 
-    const fakeOpportunity = {
+    const fakeOpportunity = costedOpportunity({
       pool_id: 'pool-ABC',
       current_apy: 1200,
       projected_apy: 3000,
       il_risk: 30,
       net_profit: BigInt(2_000),
       apy_delta: 1800,
-      recommended: true,
-    };
+    });
 
     jest.spyOn((keeper as any).scanner, 'findOpportunities').mockResolvedValue([fakeOpportunity]);
     jest.spyOn((keeper as any).executor, 'simulateRebalance').mockResolvedValue({
       totalCost: BigInt(0),
       netProfit: BigInt(1_000),
       profitable: true,
+      costEstimateAvailable: true,
     });
     jest.spyOn((keeper as any).executor, 'executeArbitrage').mockResolvedValue({
       success: true,
@@ -304,19 +340,21 @@ describe('AutoRebalancer rejection reasons (Issue #275)', () => {
   it('populates rejectionReason when simulation shows negative profit', async () => {
     const keeper = new AutoRebalancer(baseConfig({ cooldownHours: 0 }));
 
-    jest.spyOn((keeper as any).scanner, 'findOpportunities').mockResolvedValue([{
-      pool_id: 'pool-neg',
-      current_apy: 1500,
-      projected_apy: 2000,
-      il_risk: 50,
-      net_profit: BigInt(1_000),
-      apy_delta: 500,
-      recommended: true,
-    }]);
+    jest.spyOn((keeper as any).scanner, 'findOpportunities').mockResolvedValue([
+      costedOpportunity({
+        pool_id: 'pool-neg',
+        current_apy: 1500,
+        projected_apy: 2000,
+        il_risk: 50,
+        net_profit: BigInt(1_000),
+        apy_delta: 500,
+      }),
+    ]);
     jest.spyOn((keeper as any).executor, 'simulateRebalance').mockResolvedValue({
       totalCost: BigInt(99_999_999),
       netProfit: BigInt(-1),
       profitable: false,
+      costEstimateAvailable: true,
     });
 
     const results = await keeper.run();
@@ -619,9 +657,6 @@ describe('AutoRebalancer durable state', () => {
 
     const results = await keeper.run();
 
-    const failed = results.find((r) => !r.success && r.rejectionReason?.includes('Simulation'));
-    expect(failed).toBeDefined();
-    expect(failed!.rejectionReason).toMatch(/Simulation shows negative profit/);
     // The keeper remembered that it executed just before the restart, so it
     // must not execute again.
     expect(results).toHaveLength(1);

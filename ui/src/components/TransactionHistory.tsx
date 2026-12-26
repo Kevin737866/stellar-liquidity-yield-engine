@@ -79,7 +79,7 @@ export function TransactionHistory({ transactions }: TransactionHistoryProps) {
           </h2>
           <p className="text-sm text-slate-600">
             Review deposits, withdrawals, rebalances, harvests, and claims. Open a
-            transaction's details to see the vault and pool selected for it.
+            transaction&apos;s details to see the vault and pool selected for it.
           </p>
         </div>
         <Button

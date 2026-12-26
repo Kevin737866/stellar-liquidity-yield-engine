@@ -27,7 +27,12 @@ export * from './logRedaction';
 export * from './errors';
 export * from './types';
 export { VaultClient } from './vaultClient';
-export { RebalancerClient } from './rebalancer';
+export {
+  RebalancerClient,
+  DEFAULT_HISTORY_PAGE_SIZE,
+  MAX_HISTORY_PAGE_SIZE,
+} from './rebalancer';
+export type { IterateHistoryOptions } from './rebalancer';
 export { YieldCalculator } from './yieldCalculator';
 export * from './insurance';
 export * from './utils';
@@ -89,7 +94,6 @@ export {
   DEFAULT_CRITICAL_LEDGERS,
   LEDGER_CLOSE_TIME_SECONDS,
 } from './rpcSync';
-export type { RpcLagReport, RpcLagOptions, RpcLagThresholds, LagSeverity, LedgerHeadSource, RpcLagMonitorOptions } from './rpcSync';
 export type { RpcLagReport, RpcLagOptions, RpcLagThresholds, LagSeverity, LedgerHeadSource } from './rpcSync';
 
 // Address-filtered contract event listener for off-chain keepers.
@@ -191,7 +195,16 @@ export type {
   StoredEntry,
 } from './storageMigrationCompat';
 
-export { AutoRebalancer, runScheduledRebalancer } from './bots/autoRebalancer';
+// Scheduled rebalancing is driven by `AutoRebalancer.run()`, which applies the
+// configured cron expression and cooldown; call it from your own scheduler.
+export { AutoRebalancer } from './bots/autoRebalancer';
+export type {
+  AutoRebalancerOptions,
+  RebalancerConfig,
+  RebalancerState,
+  RebalanceResult,
+  SkippedActionLog,
+} from './bots/autoRebalancer';
 
 // Governance SDK exports
 export {
@@ -210,6 +223,7 @@ export {
   type FeeDistribution,
   type ProtocolParameters,
   type GovernanceContracts,
+  type IterateProposalsOptions,
   DEFAULT_GOVERNANCE_CONTRACTS,
   DEFAULT_TOKEN_DECIMALS,
   isContractConfigured,

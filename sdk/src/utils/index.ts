@@ -85,6 +85,30 @@ export type {
   WalletMismatch,
   WalletMismatchKind,
 } from './walletGuard';
+
+// Shared pagination iterator for contract query results (#419).
+export {
+  DEFAULT_QUERY_MAX_PAGES,
+  DEFAULT_QUERY_MAX_PAGE_SIZE,
+  DEFAULT_QUERY_PAGE_SIZE,
+  PaginationError,
+  collectItems,
+  collectPages,
+  paginateArray,
+  paginateContractQuery,
+  resolvePaginationOptions,
+} from './paginate';
+export type {
+  CollectedPages,
+  IteratedPage,
+  PageCursor,
+  PageRequest,
+  PageResult,
+  PaginateContractQueryOptions,
+  PaginatedIterator,
+  PaginationErrorCode,
+  PaginationSummary,
+} from './paginate';
 // Public API surface exports are covered by regression tests that snapshot
 // the exported symbol names, so accidental removals or renames across
 // releases fail CI instead of silently breaking downstream consumers.

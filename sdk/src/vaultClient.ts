@@ -62,7 +62,7 @@ import {
   validateConfirmationTiming,
   waitForTransaction
 } from './utils/transaction';
-import { addressArg, simulationReturnValue, toAddress, u32Arg, u64Arg } from './utils/soroban';
+import { addressArg, i128Arg, simulationReturnValue, toAddress, u32Arg, u64Arg } from './utils/soroban';
 
 export class VaultClient extends EventEmitter {
   private contract: Contract;
@@ -239,7 +239,13 @@ export class VaultClient extends EventEmitter {
       );
 
       if (SorobanRpc.Api.isSimulationError(response)) {
-        raw = { error: response.error, minResourceFee: response.minResourceFee };
+        // An error response carries no `minResourceFee` in the RPC's own type,
+        // but some node versions include one; read it defensively so the
+        // diagnostic reports it when present and null when it is not.
+        raw = {
+          error: response.error,
+          minResourceFee: (response as { minResourceFee?: unknown }).minResourceFee,
+        };
       } else {
         raw = {
           result: { retval: simulationReturnValue(response) },
@@ -268,6 +274,7 @@ export class VaultClient extends EventEmitter {
           }
         )
           .addOperation(this.contract.call('get_storage_version'))
+          .setTimeout(30)
           .build()
       );
 
@@ -296,6 +303,7 @@ export class VaultClient extends EventEmitter {
           }
         )
           .addOperation(this.contract.call('get_vault_info'))
+          .setTimeout(30)
           .build()
       );
 
@@ -323,6 +331,7 @@ export class VaultClient extends EventEmitter {
           }
         )
           .addOperation(this.contract.call('get_metrics'))
+          .setTimeout(30)
           .build()
       );
 
@@ -364,15 +373,15 @@ export class VaultClient extends EventEmitter {
           networkPassphrase: this.getNetworkPassphrase()
         })
           .addOperation(this.contract.call('can_harvest'))
+          .setTimeout(30)
           .build()
       );
 
-      if (result.result?.status !== 'SUCCESS') {
-        const simulationError = (result as { error?: string }).error;
-        throw new Error(simulationError ?? 'Failed to check harvest availability');
+      if (SorobanRpc.Api.isSimulationError(result)) {
+        throw new Error(result.error ?? 'Failed to check harvest availability');
       }
 
-      return Boolean(scValToNative(result.result.returnValue));
+      return Boolean(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
       throw wrapVaultFailure(error, 'Failed to check harvest availability', 'CAN_HARVEST_ERROR');
     }
@@ -426,15 +435,15 @@ export class VaultClient extends EventEmitter {
           networkPassphrase: this.getNetworkPassphrase()
         })
           .addOperation(this.contract.call(method))
+          .setTimeout(30)
           .build()
       );
 
-      if (result.result?.status !== 'SUCCESS') {
-        const simulationError = (result as { error?: string }).error;
-        throw new Error(simulationError ?? `Failed to read ${method}`);
+      if (SorobanRpc.Api.isSimulationError(result)) {
+        throw new Error(result.error ?? `Failed to read ${method}`);
       }
 
-      return Number(scValToNative(result.result.returnValue));
+      return Number(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
       throw wrapVaultFailure(error, `Failed to read ${method}`, code);
     }
@@ -454,6 +463,7 @@ export class VaultClient extends EventEmitter {
           }
         )
           .addOperation(this.contract.call('get_user_position', addressArg(userAddress)))
+          .setTimeout(30)
           .build()
       );
 
@@ -481,6 +491,7 @@ export class VaultClient extends EventEmitter {
           }
         )
           .addOperation(this.contract.call('get_apy'))
+          .setTimeout(30)
           .build()
       );
 
@@ -508,6 +519,7 @@ export class VaultClient extends EventEmitter {
           }
         )
           .addOperation(this.contract.call('get_tvl'))
+          .setTimeout(30)
           .build()
       );
 
@@ -535,6 +547,7 @@ export class VaultClient extends EventEmitter {
           }
         )
           .addOperation(this.contract.call('is_paused'))
+          .setTimeout(30)
           .build()
       );
 
@@ -697,21 +710,30 @@ export class VaultClient extends EventEmitter {
     }
   }
 
-  private prepareDepositArgs(user: string, params: DepositParams): any[] {
+  /**
+   * Encode `deposit(user: Address, amount_a: i128, amount_b: i128, min_shares: i128)`
+   * as ScVals. `Contract.call` requires XDR-encoded arguments; passing raw
+   * strings throws an XDR Write Error when the transaction is built.
+   */
+  private prepareDepositArgs(user: string, params: DepositParams): xdr.ScVal[] {
     return [
-      user,
-      params.amountA.toString(),
-      params.amountB.toString(),
-      params.minShares.toString()
+      addressArg(user),
+      i128Arg(params.amountA),
+      i128Arg(params.amountB),
+      i128Arg(params.minShares),
     ];
   }
 
-  private prepareWithdrawArgs(user: string, params: WithdrawParams): any[] {
+  /**
+   * Encode `withdraw(user: Address, shares: i128, min_amount_a: i128, min_amount_b: i128)`
+   * as ScVals. See {@link prepareDepositArgs} for why the encoding matters.
+   */
+  private prepareWithdrawArgs(user: string, params: WithdrawParams): xdr.ScVal[] {
     return [
-      user,
-      params.shares.toString(),
-      params.minAmountA.toString(),
-      params.minAmountB.toString()
+      addressArg(user),
+      i128Arg(params.shares),
+      i128Arg(params.minAmountA),
+      i128Arg(params.minAmountB),
     ];
   }
 
@@ -883,6 +905,10 @@ export class VaultClient extends EventEmitter {
       });
       return await signerOrKeypair.signTransaction(tx, networkPassphrase);
     }
-    return signerOrKeypair.sign(tx);
+    // A Stellar Keypair is signed *by the transaction*: `tx.sign(keypair)`.
+    // `Keypair.sign()` itself takes a Buffer of bytes, not a Transaction, so
+    // calling it with the transaction throws ERR_INVALID_ARG_TYPE.
+    tx.sign(signerOrKeypair);
+    return tx;
   }
 }

@@ -362,6 +362,16 @@ export interface TransactionMetadata {
   feeCharged?: string;
   baseFee?: string;
   maxFee?: string;
+  /** Source account paying the fee for a fee-bump envelope. */
+  feeSource?: string;
+  /** Fee paid by the inner transaction of a fee-bump envelope, in stroops. */
+  innerFee?: string;
+  /** Source account of the inner transaction of a fee-bump envelope. */
+  innerSource?: string;
+  /** Operation count of the inner transaction of a fee-bump envelope. */
+  innerOperationCount?: number;
+  /** Operation count declared by the transaction envelope. */
+  operationCount?: number;
   envelopeXdr?: string;
   resultXdr?: string;
   resultMetaXdr?: string;

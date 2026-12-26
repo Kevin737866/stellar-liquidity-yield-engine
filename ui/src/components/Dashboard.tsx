@@ -14,6 +14,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { ChartSummary } from '@/components/ui/chart-summary';
 import { Progress } from '@/components/ui/progress';
 import { getDashboardDataState } from '@/lib/vaultReporting';
+import { summarizeTrend } from '@/lib/chartSummary';
 
 const yieldTrend = [
   { day: 'Mon', apy: 6.8 },
@@ -24,6 +25,46 @@ const yieldTrend = [
   { day: 'Sat', apy: 8.2 },
   { day: 'Sun', apy: 8.4 },
 ];
+
+/** Format an APY value for display, e.g. `6.8` becomes `6.8%`. */
+function formatApy(value: number): string {
+  return `${value.toFixed(1)}%`;
+}
+
+/**
+ * The chart axis and its data table use abbreviated day labels, but the spoken
+ * summary and the chart's accessible name spell the day out, because a screen
+ * reader pronouncing "Mon" is far harder to follow than "Monday".
+ */
+const FULL_DAY_NAMES: Record<string, string> = {
+  Mon: 'Monday',
+  Tue: 'Tuesday',
+  Wed: 'Wednesday',
+  Thu: 'Thursday',
+  Fri: 'Friday',
+  Sat: 'Saturday',
+  Sun: 'Sunday',
+};
+
+/** Expand an abbreviated day label, falling back to the label itself. */
+function fullDayName(day: string): string {
+  return FULL_DAY_NAMES[day] ?? day;
+}
+
+/**
+ * Accessible name for the yield trend bar chart, describing the series it
+ * draws. The detailed reading of the data lives in the `aria-describedby`
+ * summary, so this stays to one sentence.
+ */
+function yieldChartName(points: ReadonlyArray<{ day: string; apy: number }>): string {
+  if (points.length === 0) return 'Bar chart of net APY, no data available.';
+  const first = points[0];
+  const last = points[points.length - 1];
+  return (
+    `Bar chart of net APY from ${formatApy(first.apy)} on ${fullDayName(first.day)} ` +
+    `to ${formatApy(last.apy)} on ${fullDayName(last.day)}.`
+  );
+}
 
 const positions = [
   {
@@ -133,6 +174,16 @@ export function Dashboard({
   const metricDisplay = (value: string | null) => value ?? '—';
   const [selectedVault, setSelectedVault] = useState(positions[0].pool);
   const vaultRows = useRef<Array<HTMLTableRowElement | null>>([]);
+
+  // Ties the chart wrapper's `aria-describedby` to its visible summary.
+  const yieldSummaryId = useId();
+
+  const yieldSummary = summarizeTrend({
+    label: 'Net APY',
+    points: yieldTrend.map((point) => ({ x: fullDayName(point.day), y: point.apy })),
+    format: formatApy,
+    at: 'on',
+  });
 
   /** Move keyboard focus to a vault row and select it. */
   const selectVaultAt = (index: number) => {
@@ -371,7 +422,17 @@ export function Dashboard({
                 </table>
               </CardContent>
             </Card>
-            <p className="sr-only" role="status" aria-live="polite">
+            {/*
+              The metric cards each render their own role="status" freshness
+              note, so this live region carries an accessible name to keep it
+              unambiguous for assistive technology and for tests.
+            */}
+            <p
+              className="sr-only"
+              role="status"
+              aria-live="polite"
+              aria-label="Selected vault"
+            >
               Selected vault: {selectedVault}
             </p>
           </section>

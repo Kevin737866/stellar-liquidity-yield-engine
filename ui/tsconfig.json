@@ -16,7 +16,9 @@
     "baseUrl": ".",
     "paths": {
       "@/*": ["./src/*"],
-      "stellar-liquidity-yield-engine-sdk": ["../sdk/src/index.ts"]
+      "stellar-liquidity-yield-engine-sdk": ["../sdk/src/index.ts"],
+      "stellar-sdk": ["./node_modules/stellar-sdk"],
+      "axios": ["./node_modules/axios"]
     },
     "plugins": [{ "name": "next" }]
   },
