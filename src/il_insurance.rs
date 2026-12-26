@@ -133,6 +133,11 @@ impl ILInsurance {
         crate::upgrade::storage_version(&env)
     }
 
+    /// Return the deployment and upgrade metadata for this contract.
+    pub fn get_instance_configuration(env: Env) -> crate::upgrade::InstanceConfiguration {
+        crate::upgrade::instance_configuration(&env)
+    }
+
     /// Adopt the storage schema version of this build (admin only, idempotent).
     /// Returns the version that was replaced.
     pub fn migrate(env: Env, admin: Address) -> u32 {
