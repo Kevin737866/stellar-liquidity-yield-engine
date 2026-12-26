@@ -227,6 +227,58 @@ describe('YieldCalculator.calculateCompoundInterest', () => {
   });
 });
 
+describe('YieldCalculator.calculateYieldFarmingMetrics', () => {
+  const pool: PoolInfo = {
+    id: {} as any,
+    tokenA: {} as any,
+    tokenB: {} as any,
+    reserveA: 1_000n,
+    reserveB: 1_000n,
+    totalLiquidity: 1_000_000n,
+    feeRate: 30,
+    apy: 0,
+    volume24h: 1_000_000n
+  };
+  const rewardToken: TokenInfo = {
+    address: {} as any,
+    symbol: 'RWD',
+    name: 'Reward',
+    decimals: 6,
+    price: 2
+  };
+
+  it('returns explicit simple-annualization assumptions for displayed APYs', () => {
+    const result = YieldCalculator.calculateYieldFarmingMetrics(
+      pool,
+      100_000n,
+      [rewardToken],
+      new Map([[rewardToken.address, 1_000_000n]]),
+      { start: 0, end: 7 * 24 * 60 * 60 * 1000 }
+    );
+
+    expect(result.annualization).toEqual({
+      daysPerYear: 365,
+      compounding: false,
+      periodDays: 7
+    });
+    expect(result.totalApy).toBe(result.baseApy + result.rewardApy);
+  });
+
+  it('keeps the daily-rate annualization stable across reporting intervals', () => {
+    const rates = new Map([[rewardToken.address, 1_000_000n]]);
+    const week = YieldCalculator.calculateYieldFarmingMetrics(
+      pool, 100_000n, [rewardToken], rates, { start: 0, end: 7 * 86400000 }
+    );
+    const quarter = YieldCalculator.calculateYieldFarmingMetrics(
+      pool, 100_000n, [rewardToken], rates, { start: 0, end: 90 * 86400000 }
+    );
+
+    expect(quarter.baseApy).toBe(week.baseApy);
+    expect(quarter.rewardApy).toBe(week.rewardApy);
+    expect(quarter.annualization.periodDays).toBe(90);
+  });
+});
+
 describe('YieldCalculator.calculateOptimalDeposit', () => {
   const basePool: PoolInfo = {
     id: {} as any,
