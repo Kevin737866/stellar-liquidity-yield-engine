@@ -38,6 +38,7 @@ import {
 import { TransactionIntentCoordinator } from "./utils/transactionIntent";
 import { buildTransactionResult, xdrToBase64 } from "./utils/transactionMetadata";
 import { parseContractError } from "./errors";
+import { getKeeperReadiness, type KeeperReadinessOptions, type KeeperReadinessReport } from "./keeperReadiness";
 import {
   addressArg,
   simulationReturnValue,
@@ -104,6 +105,17 @@ export class RebalancerClient extends EventEmitter {
 
   setKnownPoolIds(poolIds: string[]): void {
     this.knownPoolIds = new Set(poolIds);
+  }
+
+  /**
+   * Report whether this client has a healthy RPC endpoint and usable keeper
+   * signer. Pass `skipRpcCheck` for a configuration-only probe.
+   */
+  async getKeeperReadiness(
+    signer?: Keypair | TransactionSigner,
+    options: KeeperReadinessOptions = {},
+  ): Promise<KeeperReadinessReport> {
+    return getKeeperReadiness(this.server, signer, options);
   }
 
   private validateKnownPools(allocations: PoolAllocation[]): void {

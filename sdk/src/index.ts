@@ -25,6 +25,8 @@ export * from './compatibility';
 export * from './rpcTelemetry';
 export * from './logRedaction';
 export * from './errors';
+export { getKeeperReadiness } from './keeperReadiness';
+export type { KeeperReadinessOptions, KeeperReadinessReport, KeeperSigner } from './keeperReadiness';
 export * from './types';
 export { VaultClient } from './vaultClient';
 export { RebalancerClient } from './rebalancer';
