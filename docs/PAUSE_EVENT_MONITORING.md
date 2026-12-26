@@ -13,6 +13,17 @@ Pause events now include structured reason categories that help monitoring syste
 
 ## Pause Reason Categories
 
+Operators can replace the on-chain catalog at any time through the admin-only
+`set_pause_reason_catalog` entrypoint on the rebalance engine and umbrella
+engine. Each entry has a stable numeric `code` and a display `label`; labels
+must be non-empty and no longer than 64 UTF-8 bytes, and a catalog may contain
+at most 16 entries. `pause_with_reason(admin, code)` rejects codes that are not
+in the current catalog. Existing `pause(admin)` callers remain valid and
+produce an uncategorized pause. Unpausing clears the active category.
+
+Use `get_pause_reason_catalog()` to render the current operator configuration
+and `get_pause_reason()` to inspect the category attached to the active pause.
+
 | Reason | Description | Typical Use Case |
 |--------|-------------|----------------|
 | `security` | Security concern detected (exploit, suspicious activity) | Critical alerts, immediate investigation |
