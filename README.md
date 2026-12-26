@@ -496,6 +496,17 @@ uses the validated configured default.
 - **TVL**: Total value locked across all vaults
 - **Harvest Efficiency**: Rewards harvested per gas spent
 - **IL Impact**: Average impermanent loss experienced
+
+#### Yield metric annualization
+
+`YieldCalculator.calculateYieldFarmingMetrics` reports `baseApy`, `rewardApy`,
+and `totalApy` in basis points. These are simple annualized snapshots using a
+365-day year: the current daily trading-fee and reward rates are multiplied by
+365 and divided by total liquidity. The calculation does not compound returns
+and does not forecast changes in token prices, liquidity, volume, fee rates, or
+reward emissions. The returned `annualization` object exposes these assumptions
+(`daysPerYear`, `compounding`, and the caller-supplied `periodDays`) so a UI can
+display them next to the APY instead of presenting the value as a guarantee.
 - **User Retention**: User engagement and retention rates
 
 ### Analytics Dashboard
