@@ -1,3 +1,4 @@
+use crate::{PauseReason, MAX_PAUSE_REASON_CATALOG_ENTRIES, MAX_PAUSE_REASON_LABEL_LENGTH};
 use soroban_sdk::token::TokenClient;
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, unwrap::UnwrapOptimized,
@@ -32,6 +33,16 @@ pub enum RebalanceError {
     ApyOutOfRange = 9,
     /// An allocation references a pool that has not been registered as known.
     UnknownPool = 10,
+    /// A pause reason code is not present in the configured catalog.
+    InvalidPauseReason = 11,
+    /// A pause reason label is empty.
+    PauseReasonLabelRequired = 12,
+    /// A pause reason label exceeds the bounded catalog limit.
+    PauseReasonLabelTooLong = 13,
+    /// The catalog exceeds the bounded number of entries.
+    PauseReasonCatalogTooLarge = 14,
+    /// A catalog contains the same code more than once.
+    DuplicatePauseReason = 15,
 }
 
 /// The single vault call this engine makes.
@@ -243,6 +254,10 @@ impl RebalanceEngine {
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "paused"), &false);
+        env.storage().instance().set(
+            &Symbol::new(&env, "pause_reason_catalog"),
+            &Vec::<PauseReason>::new(&env),
+        );
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "next_strategy_id"), &1u32);
@@ -1487,6 +1502,49 @@ impl RebalanceEngine {
         Self::paused(env)
     }
 
+    /// Return the complete operator-configured pause reason catalog.
+    pub fn get_pause_reason_catalog(env: Env) -> Vec<PauseReason> {
+        env.storage()
+            .instance()
+            .get(&Symbol::new(&env, "pause_reason_catalog"))
+            .unwrap_or(Vec::new(&env))
+    }
+
+    /// Replace the pause reason catalog (admin only).
+    pub fn set_pause_reason_catalog(env: Env, admin: Address, catalog: Vec<PauseReason>) {
+        Self::require_admin(&env, admin.clone());
+        if catalog.len() > MAX_PAUSE_REASON_CATALOG_ENTRIES {
+            env.panic_with_error(RebalanceError::PauseReasonCatalogTooLarge);
+        }
+        for (index, entry) in catalog.iter().enumerate() {
+            if entry.label.is_empty() {
+                env.panic_with_error(RebalanceError::PauseReasonLabelRequired);
+            }
+            if entry.label.len() > MAX_PAUSE_REASON_LABEL_LENGTH {
+                env.panic_with_error(RebalanceError::PauseReasonLabelTooLong);
+            }
+            for prior in 0..(index as u32) {
+                if catalog.get(prior).unwrap().code == entry.code {
+                    env.panic_with_error(RebalanceError::DuplicatePauseReason);
+                }
+            }
+        }
+        env.storage()
+            .instance()
+            .set(&Symbol::new(&env, "pause_reason_catalog"), &catalog);
+        env.events().publish(
+            (Symbol::new(&env, "pause_reason_catalog_updated"),),
+            (admin, catalog.len()),
+        );
+    }
+
+    /// Return the reason attached to the current pause, if one was supplied.
+    pub fn get_pause_reason(env: Env) -> Option<PauseReason> {
+        env.storage()
+            .instance()
+            .get(&Symbol::new(&env, "pause_reason"))
+    }
+
     fn paused(env: Env) -> bool {
         env.storage()
             .instance()
@@ -1506,8 +1564,31 @@ impl RebalanceEngine {
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "paused"), &true);
+        env.storage()
+            .instance()
+            .remove(&Symbol::new(&env, "pause_reason"));
         env.events()
             .publish((Symbol::new(&env, "rebalance_paused"),), (admin,));
+    }
+
+    /// Pause the engine with an operator-configured reason category.
+    pub fn pause_with_reason(env: Env, admin: Address, reason_code: u32) {
+        Self::require_admin(&env, admin.clone());
+        let catalog = Self::get_pause_reason_catalog(env.clone());
+        let reason = catalog
+            .iter()
+            .find(|entry| entry.code == reason_code)
+            .unwrap_or_else(|| env.panic_with_error(RebalanceError::InvalidPauseReason));
+        env.storage()
+            .instance()
+            .set(&Symbol::new(&env, "pause_reason"), &reason);
+        env.storage()
+            .instance()
+            .set(&Symbol::new(&env, "paused"), &true);
+        env.events().publish(
+            (Symbol::new(&env, "rebalance_paused_with_reason"),),
+            (admin, reason.code, reason.label),
+        );
     }
 
     /// Unpause rebalance engine (admin only)
@@ -1516,6 +1597,9 @@ impl RebalanceEngine {
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "paused"), &false);
+        env.storage()
+            .instance()
+            .remove(&Symbol::new(&env, "pause_reason"));
         env.events()
             .publish((Symbol::new(&env, "rebalance_unpaused"),), (admin,));
     }
