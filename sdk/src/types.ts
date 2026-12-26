@@ -229,6 +229,36 @@ export interface FeeRevenue {
   totalFees: bigint;
 }
 
+/**
+ * Assumptions used when annualizing the displayed yield-farming metrics.
+ *
+ * The calculator uses a simple 365-day annualization of the current daily
+ * fee and reward rates. It does not model compounding, price changes, or
+ * changes to liquidity, volume, fees, or reward emissions.
+ */
+export interface YieldAnnualization {
+  /** Number of calendar days used for one year of annualization. */
+  daysPerYear: 365;
+  /** The displayed APYs are simple annualized rates, not compounded returns. */
+  compounding: false;
+  /** Length of the caller-supplied reporting interval, in days. */
+  periodDays: number;
+}
+
+/** Annualized fee and reward metrics for a liquidity position. */
+export interface YieldFarmingMetrics {
+  /** Annualized trading-fee yield in basis points. */
+  baseApy: number;
+  /** Annualized token-reward yield in basis points. */
+  rewardApy: number;
+  /** Sum of `baseApy` and `rewardApy`, in basis points. */
+  totalApy: number;
+  /** Reward amount implied by each reward rate over one 24-hour day. */
+  dailyRewards: Map<Address, bigint>;
+  /** Assumptions that should be shown alongside the displayed APYs. */
+  annualization: YieldAnnualization;
+}
+
 // Arbitrage Strategy Types
 export interface ArbitrageThresholds {
   minApyDelta: number; // Minimum APY difference to trigger rebalance (basis points)

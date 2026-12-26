@@ -9,8 +9,11 @@ import {
   TimeInterval,
   PerformanceSnapshot,
   HarvestEvent,
-  HarvestEfficiencyMetrics
+  HarvestEfficiencyMetrics,
+  YieldFarmingMetrics
 } from './types';
+
+const YIELD_ANNUALIZATION_DAYS = 365 as const;
 
 export class YieldCalculator {
   /**
@@ -329,7 +332,16 @@ export class YieldCalculator {
   }
 
   /**
-   * Calculate yield farming metrics
+   * Calculate the displayed yield-farming metrics.
+   *
+   * `baseApy` and `rewardApy` are simple annualized rates in basis points:
+   * the current daily fee/reward rate is multiplied by 365 and divided by
+   * the supplied liquidity. They are not forecasts and do not include
+   * compounding, token-price changes, liquidity changes, or future changes
+   * to volume, fee rates, or reward emissions. `period` is retained as the
+   * reporting interval and is returned in `annualization.periodDays`; the
+   * source rates are already daily, so changing the interval does not change
+   * the annualized snapshot.
    */
   static calculateYieldFarmingMetrics(
     poolInfo: PoolInfo,
@@ -337,18 +349,13 @@ export class YieldCalculator {
     rewardTokens: TokenInfo[],
     rewardRates: Map<Address, bigint>,
     period: TimeInterval
-  ): {
-    baseApy: number;
-    rewardApy: number;
-    totalApy: number;
-    dailyRewards: Map<Address, bigint>;
-  } {
+  ): YieldFarmingMetrics {
     const periodDays = (period.end - period.start) / (24 * 60 * 60 * 1000);
     
     // Calculate base APY from trading fees
     const dailyVolume = Number(poolInfo.volume24h);
     const dailyFees = dailyVolume * poolInfo.feeRate / 10000;
-    const yearlyFees = dailyFees * 365;
+    const yearlyFees = dailyFees * YIELD_ANNUALIZATION_DAYS;
     const totalLiquidity = Number(poolInfo.totalLiquidity);
     const baseApy = (yearlyFees / totalLiquidity) * 10000; // Basis points
     
@@ -362,7 +369,7 @@ export class YieldCalculator {
         const dailyReward = rate * BigInt(86400) / 1000000n; // Convert to daily
         dailyRewards.set(tokenAddress, dailyReward);
         
-        const yearlyReward = Number(dailyReward) * 365 * tokenInfo.price;
+        const yearlyReward = Number(dailyReward) * YIELD_ANNUALIZATION_DAYS * tokenInfo.price;
         totalRewardValue += yearlyReward;
       }
     }
@@ -374,7 +381,12 @@ export class YieldCalculator {
       baseApy,
       rewardApy,
       totalApy,
-      dailyRewards
+      dailyRewards,
+      annualization: {
+        daysPerYear: YIELD_ANNUALIZATION_DAYS,
+        compounding: false,
+        periodDays
+      }
     };
   }
 
