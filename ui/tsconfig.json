@@ -16,9 +16,7 @@
     "baseUrl": ".",
     "paths": {
       "@/*": ["./src/*"],
-      "stellar-liquidity-yield-engine-sdk": ["../sdk/src/index.ts"],
-      "stellar-sdk": ["./node_modules/stellar-sdk"],
-      "axios": ["./node_modules/axios"]
+      "stellar-liquidity-yield-engine-sdk": ["../sdk/src/index.ts"]
     },
     "plugins": [{ "name": "next" }]
   },
@@ -30,6 +28,7 @@
     "src/components/DepositReview.tsx",
     "src/components/TransactionConfirmationDetails.tsx",
     "src/components/TransactionHistory.tsx",
+    "src/components/InsuranceHistory.tsx",
     "src/components/ui/**/*.tsx",
     "src/features/**/*.ts",
     "src/features/**/*.tsx",
@@ -38,6 +37,7 @@
     "src/lib/sampleTransactions.ts",
     "src/lib/transactionConfirmation.ts",
     "src/lib/transactionFilters.ts",
+    "src/lib/insuranceHistory.ts",
     ".next/types/**/*.ts"
   ],
   "exclude": ["node_modules", ".next"]
