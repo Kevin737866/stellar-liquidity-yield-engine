@@ -37,6 +37,7 @@ import type {
   TransactionStatus,
 } from './types';
 import { sdkLogger } from './logRedaction';
+import { getKeeperReadiness, type KeeperReadinessOptions, type KeeperReadinessReport } from './keeperReadiness';
 
 // ===== Configuration =====
 
@@ -700,6 +701,17 @@ export class GovernanceSDK {
    */
   getKeypair(): Keypair | undefined {
     return this.keypair;
+  }
+
+  /**
+   * Report whether governance keeper prerequisites are available. The report
+   * includes RPC health and the configured signer public key without exposing
+   * secret material.
+   */
+  async getKeeperReadiness(
+    options: KeeperReadinessOptions = {},
+  ): Promise<KeeperReadinessReport> {
+    return getKeeperReadiness(this.server, this.keypair, options);
   }
 
   /**
