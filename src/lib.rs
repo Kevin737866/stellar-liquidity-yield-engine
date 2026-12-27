@@ -14,8 +14,21 @@
 #![allow(ambiguous_glob_reexports)]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, Symbol,
+    contract, contracterror, contractimpl, contracttype, Address, BytesN, Env, String, Symbol, Vec,
 };
+
+/// Maximum number of operator-defined pause reasons retained on-chain.
+pub const MAX_PAUSE_REASON_CATALOG_ENTRIES: u32 = 16;
+/// Maximum UTF-8 byte length of a pause reason label.
+pub const MAX_PAUSE_REASON_LABEL_LENGTH: u32 = 64;
+
+/// A stable, operator-defined category for a pause event.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PauseReason {
+    pub code: u32,
+    pub label: String,
+}
 
 /// Typed failures of the umbrella engine contract.
 ///
@@ -30,6 +43,16 @@ pub enum EngineError {
     Paused = 2,
     /// The contract has not been initialized yet.
     NotInitialized = 3,
+    /// A pause reason code is not present in the configured catalog.
+    InvalidPauseReason = 4,
+    /// A pause reason label is empty.
+    PauseReasonLabelRequired = 5,
+    /// A pause reason label exceeds the bounded catalog limit.
+    PauseReasonLabelTooLong = 6,
+    /// The catalog exceeds the bounded number of entries.
+    PauseReasonCatalogTooLarge = 7,
+    /// A catalog contains the same code more than once.
+    DuplicatePauseReason = 8,
 }
 
 /// Fails with a typed contract error when `$cond` is false.
@@ -164,6 +187,10 @@ impl StellarLiquidityYieldEngine {
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "paused"), &false);
+        env.storage().instance().set(
+            &Symbol::new(&env, "pause_reason_catalog"),
+            &Vec::<PauseReason>::new(&env),
+        );
         // Record the storage schema version of this build; `migrate` moves it
         // forward after an upgrade swaps the code.
         crate::upgrade::set_storage_version(&env, crate::upgrade::STORAGE_VERSION);
@@ -227,13 +254,89 @@ impl StellarLiquidityYieldEngine {
             .unwrap_or(false)
     }
 
+    /// Return the complete operator-configured pause reason catalog.
+    pub fn get_pause_reason_catalog(env: Env) -> Vec<PauseReason> {
+        env.storage()
+            .instance()
+            .get(&Symbol::new(&env, "pause_reason_catalog"))
+            .unwrap_or(Vec::new(&env))
+    }
+
+    /// Replace the pause reason catalog (admin only).
+    ///
+    /// Codes must be unique, labels must be non-empty, and the catalog is
+    /// bounded so a malformed operator configuration cannot exhaust ledger
+    /// resources. Replacing the catalog does not change the current pause
+    /// state.
+    pub fn set_pause_reason_catalog(env: Env, admin: Address, catalog: Vec<PauseReason>) {
+        Self::require_admin(&env, admin.clone());
+        if catalog.len() > MAX_PAUSE_REASON_CATALOG_ENTRIES {
+            env.panic_with_error(EngineError::PauseReasonCatalogTooLarge);
+        }
+        for (index, entry) in catalog.iter().enumerate() {
+            if entry.label.is_empty() {
+                env.panic_with_error(EngineError::PauseReasonLabelRequired);
+            }
+            if entry.label.len() > MAX_PAUSE_REASON_LABEL_LENGTH {
+                env.panic_with_error(EngineError::PauseReasonLabelTooLong);
+            }
+            for prior in 0..(index as u32) {
+                if catalog.get(prior).unwrap().code == entry.code {
+                    env.panic_with_error(EngineError::DuplicatePauseReason);
+                }
+            }
+        }
+        env.storage()
+            .instance()
+            .set(&Symbol::new(&env, "pause_reason_catalog"), &catalog);
+        env.events().publish(
+            (Symbol::new(&env, "pause_reason_catalog_updated"),),
+            (admin, catalog.len()),
+        );
+    }
+
+    /// Return the reason attached to the current pause, if one was supplied.
+    pub fn get_pause_reason(env: Env) -> Option<PauseReason> {
+        env.storage()
+            .instance()
+            .get(&Symbol::new(&env, "pause_reason"))
+    }
+
+    fn pause_with_catalog_reason(env: Env, admin: Address, code: u32) {
+        let catalog = Self::get_pause_reason_catalog(env.clone());
+        let reason = catalog
+            .iter()
+            .find(|entry| entry.code == code)
+            .unwrap_or_else(|| env.panic_with_error(EngineError::InvalidPauseReason));
+        env.storage()
+            .instance()
+            .set(&Symbol::new(&env, "pause_reason"), &reason);
+        env.storage()
+            .instance()
+            .set(&Symbol::new(&env, "paused"), &true);
+        env.events().publish(
+            (Symbol::new(&env, "engine_paused"),),
+            (admin.clone(), reason.code, reason.label),
+        );
+        Self::append_emergency_record(&env, Symbol::new(&env, "pause"), admin);
+    }
+
     /// Emergency pause functionality
     pub fn pause(env: Env, admin: Address) {
         Self::require_admin(&env, admin.clone());
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "paused"), &true);
+        env.storage()
+            .instance()
+            .remove(&Symbol::new(&env, "pause_reason"));
         Self::append_emergency_record(&env, Symbol::new(&env, "pause"), admin);
+    }
+
+    /// Pause the engine with an operator-configured reason category.
+    pub fn pause_with_reason(env: Env, admin: Address, reason_code: u32) {
+        Self::require_admin(&env, admin.clone());
+        Self::pause_with_catalog_reason(env, admin, reason_code);
     }
 
     /// Unpause contract
@@ -242,6 +345,9 @@ impl StellarLiquidityYieldEngine {
         env.storage()
             .instance()
             .set(&Symbol::new(&env, "paused"), &false);
+        env.storage()
+            .instance()
+            .remove(&Symbol::new(&env, "pause_reason"));
         Self::append_emergency_record(&env, Symbol::new(&env, "unpause"), admin);
     }
 
