@@ -1,6 +1,8 @@
 import { Address } from 'stellar-sdk';
 import {
   ImpermanentLossData,
+  RealizedImpermanentLossData,
+  ImpermanentLossBreakdown,
   ApyProjection,
   FeeRevenue,
   PoolInfo,
@@ -9,13 +11,13 @@ import {
   TimeInterval,
   PerformanceSnapshot,
   HarvestEvent,
-  HarvestEfficiencyMetrics,
-  YieldFarmingMetrics
+  HarvestEfficiencyMetrics
 } from './types';
 
-const YIELD_ANNUALIZATION_DAYS = 365 as const;
-
 export class YieldCalculator {
+  private static isValidRatio(value: number): boolean {
+    return typeof value === 'number' && Number.isFinite(value) && value > 0;
+  }
   /**
    * Calculate impermanent loss for a liquidity position
    */
@@ -26,7 +28,7 @@ export class YieldCalculator {
   ): ImpermanentLossData {
     // A non-positive baseline is undefined for the IL formula; return a
     // zero-damage result instead of NaN/Infinity so callers can render.
-    if (initialPriceRatio <= 0 || currentPriceRatio <= 0) {
+    if (!this.isValidRatio(initialPriceRatio) || !this.isValidRatio(currentPriceRatio)) {
       return {
         currentPriceRatio,
         initialPriceRatio,
@@ -46,6 +48,51 @@ export class YieldCalculator {
       ilPercent,
       timeElapsed
     };
+  }
+
+  static calculateRealizedImpermanentLoss(
+    initialPriceRatio: number,
+    exitPriceRatio: number,
+    timeElapsed: number = 0,
+  ): RealizedImpermanentLossData {
+    const result = this.calculateImpermanentLoss(initialPriceRatio, exitPriceRatio, timeElapsed);
+    return {
+      initialPriceRatio: result.initialPriceRatio,
+      exitPriceRatio: result.currentPriceRatio,
+      ilPercent: result.ilPercent,
+      timeElapsed: Number.isFinite(timeElapsed) ? timeElapsed : 0,
+    };
+  }
+
+  /** Separate IL locked in by closed positions from the mark-to-market IL. */
+  static calculateImpermanentLossBreakdown(
+    initialPriceRatio: number,
+    currentPriceRatio: number,
+    closedPriceRatios: number[] = [],
+    timeElapsed: number = 0,
+  ): ImpermanentLossBreakdown {
+    const exits = Array.isArray(closedPriceRatios) ? closedPriceRatios : [];
+    const skippedPriceRatios: number[] = [];
+    const elapsed = Number.isFinite(timeElapsed) ? timeElapsed : 0;
+    if (!this.isValidRatio(initialPriceRatio)) {
+      skippedPriceRatios.push(initialPriceRatio, ...exits);
+      if (!this.isValidRatio(currentPriceRatio)) skippedPriceRatios.push(currentPriceRatio);
+      return { initialPriceRatio, currentPriceRatio, openPriceRatio: initialPriceRatio, realizedIlPercent: 0, unrealizedIlPercent: 0, totalIlPercent: 0, closedPriceRatios: [], skippedPriceRatios, timeElapsed: elapsed };
+    }
+    let openPriceRatio = initialPriceRatio;
+    let realizedIlPercent = 0;
+    const acceptedRatios: number[] = [];
+    for (const exitRatio of exits) {
+      if (!this.isValidRatio(exitRatio)) { skippedPriceRatios.push(exitRatio); continue; }
+      realizedIlPercent += this.calculateImpermanentLoss(openPriceRatio, exitRatio, 0).ilPercent;
+      acceptedRatios.push(exitRatio);
+      openPriceRatio = exitRatio;
+    }
+    if (!this.isValidRatio(currentPriceRatio)) skippedPriceRatios.push(currentPriceRatio);
+    const unrealizedIlPercent = this.isValidRatio(currentPriceRatio)
+      ? this.calculateImpermanentLoss(openPriceRatio, currentPriceRatio, 0).ilPercent
+      : 0;
+    return { initialPriceRatio, currentPriceRatio, openPriceRatio, realizedIlPercent, unrealizedIlPercent, totalIlPercent: realizedIlPercent + unrealizedIlPercent, closedPriceRatios: acceptedRatios, skippedPriceRatios, timeElapsed: elapsed };
   }
 
   /**
@@ -332,16 +379,7 @@ export class YieldCalculator {
   }
 
   /**
-   * Calculate the displayed yield-farming metrics.
-   *
-   * `baseApy` and `rewardApy` are simple annualized rates in basis points:
-   * the current daily fee/reward rate is multiplied by 365 and divided by
-   * the supplied liquidity. They are not forecasts and do not include
-   * compounding, token-price changes, liquidity changes, or future changes
-   * to volume, fee rates, or reward emissions. `period` is retained as the
-   * reporting interval and is returned in `annualization.periodDays`; the
-   * source rates are already daily, so changing the interval does not change
-   * the annualized snapshot.
+   * Calculate yield farming metrics
    */
   static calculateYieldFarmingMetrics(
     poolInfo: PoolInfo,
@@ -349,13 +387,18 @@ export class YieldCalculator {
     rewardTokens: TokenInfo[],
     rewardRates: Map<Address, bigint>,
     period: TimeInterval
-  ): YieldFarmingMetrics {
+  ): {
+    baseApy: number;
+    rewardApy: number;
+    totalApy: number;
+    dailyRewards: Map<Address, bigint>;
+  } {
     const periodDays = (period.end - period.start) / (24 * 60 * 60 * 1000);
     
     // Calculate base APY from trading fees
     const dailyVolume = Number(poolInfo.volume24h);
     const dailyFees = dailyVolume * poolInfo.feeRate / 10000;
-    const yearlyFees = dailyFees * YIELD_ANNUALIZATION_DAYS;
+    const yearlyFees = dailyFees * 365;
     const totalLiquidity = Number(poolInfo.totalLiquidity);
     const baseApy = (yearlyFees / totalLiquidity) * 10000; // Basis points
     
@@ -369,7 +412,7 @@ export class YieldCalculator {
         const dailyReward = rate * BigInt(86400) / 1000000n; // Convert to daily
         dailyRewards.set(tokenAddress, dailyReward);
         
-        const yearlyReward = Number(dailyReward) * YIELD_ANNUALIZATION_DAYS * tokenInfo.price;
+        const yearlyReward = Number(dailyReward) * 365 * tokenInfo.price;
         totalRewardValue += yearlyReward;
       }
     }
@@ -381,12 +424,7 @@ export class YieldCalculator {
       baseApy,
       rewardApy,
       totalApy,
-      dailyRewards,
-      annualization: {
-        daysPerYear: YIELD_ANNUALIZATION_DAYS,
-        compounding: false,
-        periodDays
-      }
+      dailyRewards
     };
   }
 
