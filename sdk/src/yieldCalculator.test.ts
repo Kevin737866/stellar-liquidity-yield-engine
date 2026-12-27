@@ -128,6 +128,30 @@ describe('YieldCalculator.projectApy', () => {
   });
 });
 
+describe('YieldCalculator impermanent-loss breakdown', () => {
+  it('keeps open-position IL unrealized when there are no exits', () => {
+    const result = YieldCalculator.calculateImpermanentLossBreakdown(1, 4, [], 7);
+    expect(result.realizedIlPercent).toBe(0);
+    expect(result.unrealizedIlPercent).toBeCloseTo(-20, 6);
+    expect(result.totalIlPercent).toBeCloseTo(-20, 6);
+  });
+
+  it('locks each exit at its close price and marks the remaining position to market', () => {
+    const result = YieldCalculator.calculateImpermanentLossBreakdown(1, 2, [4], 30);
+    expect(result.realizedIlPercent).toBeCloseTo(-20, 6);
+    expect(result.unrealizedIlPercent).toBeCloseTo(-5.7190958418, 6);
+    expect(result.totalIlPercent).toBeCloseTo(-25.7190958418, 6);
+    expect(result.openPriceRatio).toBe(4);
+  });
+
+  it('skips invalid exit ratios without producing non-finite values', () => {
+    const result = YieldCalculator.calculateImpermanentLossBreakdown(1, 2, [0, Number.NaN, 4]);
+    expect(result.closedPriceRatios).toEqual([4]);
+    expect(result.skippedPriceRatios).toHaveLength(2);
+    expect(Number.isFinite(result.totalIlPercent)).toBe(true);
+  });
+});
+
 describe('YieldCalculator.calculateSharpeRatio', () => {
   it('returns 0 for an empty returns array', () => {
     expect(YieldCalculator.calculateSharpeRatio([], 100)).toBe(0);
@@ -224,58 +248,6 @@ describe('YieldCalculator.calculateCompoundInterest', () => {
     const result = YieldCalculator.calculateCompoundInterest(-1000n, 1000, 1, 1);
     expect(result.finalAmount).toBe(-1100n);
     expect(result.totalInterest).toBe(-100n);
-  });
-});
-
-describe('YieldCalculator.calculateYieldFarmingMetrics', () => {
-  const pool: PoolInfo = {
-    id: {} as any,
-    tokenA: {} as any,
-    tokenB: {} as any,
-    reserveA: 1_000n,
-    reserveB: 1_000n,
-    totalLiquidity: 1_000_000n,
-    feeRate: 30,
-    apy: 0,
-    volume24h: 1_000_000n
-  };
-  const rewardToken: TokenInfo = {
-    address: {} as any,
-    symbol: 'RWD',
-    name: 'Reward',
-    decimals: 6,
-    price: 2
-  };
-
-  it('returns explicit simple-annualization assumptions for displayed APYs', () => {
-    const result = YieldCalculator.calculateYieldFarmingMetrics(
-      pool,
-      100_000n,
-      [rewardToken],
-      new Map([[rewardToken.address, 1_000_000n]]),
-      { start: 0, end: 7 * 24 * 60 * 60 * 1000 }
-    );
-
-    expect(result.annualization).toEqual({
-      daysPerYear: 365,
-      compounding: false,
-      periodDays: 7
-    });
-    expect(result.totalApy).toBe(result.baseApy + result.rewardApy);
-  });
-
-  it('keeps the daily-rate annualization stable across reporting intervals', () => {
-    const rates = new Map([[rewardToken.address, 1_000_000n]]);
-    const week = YieldCalculator.calculateYieldFarmingMetrics(
-      pool, 100_000n, [rewardToken], rates, { start: 0, end: 7 * 86400000 }
-    );
-    const quarter = YieldCalculator.calculateYieldFarmingMetrics(
-      pool, 100_000n, [rewardToken], rates, { start: 0, end: 90 * 86400000 }
-    );
-
-    expect(quarter.baseApy).toBe(week.baseApy);
-    expect(quarter.rewardApy).toBe(week.rewardApy);
-    expect(quarter.annualization.periodDays).toBe(90);
   });
 });
 

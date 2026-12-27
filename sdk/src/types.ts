@@ -214,6 +214,25 @@ export interface ImpermanentLossData {
   timeElapsed: number;
 }
 
+export interface RealizedImpermanentLossData {
+  initialPriceRatio: number;
+  exitPriceRatio: number;
+  ilPercent: number;
+  timeElapsed: number;
+}
+
+export interface ImpermanentLossBreakdown {
+  initialPriceRatio: number;
+  currentPriceRatio: number;
+  openPriceRatio: number;
+  realizedIlPercent: number;
+  unrealizedIlPercent: number;
+  totalIlPercent: number;
+  closedPriceRatios: number[];
+  skippedPriceRatios: number[];
+  timeElapsed: number;
+}
+
 export interface ApyProjection {
   projectedApy: number;
   confidence: number; // 0-100
@@ -227,36 +246,6 @@ export interface FeeRevenue {
   managementFees: bigint;
   performanceFees: bigint;
   totalFees: bigint;
-}
-
-/**
- * Assumptions used when annualizing the displayed yield-farming metrics.
- *
- * The calculator uses a simple 365-day annualization of the current daily
- * fee and reward rates. It does not model compounding, price changes, or
- * changes to liquidity, volume, fees, or reward emissions.
- */
-export interface YieldAnnualization {
-  /** Number of calendar days used for one year of annualization. */
-  daysPerYear: 365;
-  /** The displayed APYs are simple annualized rates, not compounded returns. */
-  compounding: false;
-  /** Length of the caller-supplied reporting interval, in days. */
-  periodDays: number;
-}
-
-/** Annualized fee and reward metrics for a liquidity position. */
-export interface YieldFarmingMetrics {
-  /** Annualized trading-fee yield in basis points. */
-  baseApy: number;
-  /** Annualized token-reward yield in basis points. */
-  rewardApy: number;
-  /** Sum of `baseApy` and `rewardApy`, in basis points. */
-  totalApy: number;
-  /** Reward amount implied by each reward rate over one 24-hour day. */
-  dailyRewards: Map<Address, bigint>;
-  /** Assumptions that should be shown alongside the displayed APYs. */
-  annualization: YieldAnnualization;
 }
 
 // Arbitrage Strategy Types
@@ -392,16 +381,6 @@ export interface TransactionMetadata {
   feeCharged?: string;
   baseFee?: string;
   maxFee?: string;
-  /** Source account paying the fee for a fee-bump envelope. */
-  feeSource?: string;
-  /** Fee paid by the inner transaction of a fee-bump envelope, in stroops. */
-  innerFee?: string;
-  /** Source account of the inner transaction of a fee-bump envelope. */
-  innerSource?: string;
-  /** Operation count of the inner transaction of a fee-bump envelope. */
-  innerOperationCount?: number;
-  /** Operation count declared by the transaction envelope. */
-  operationCount?: number;
   envelopeXdr?: string;
   resultXdr?: string;
   resultMetaXdr?: string;
@@ -656,6 +635,10 @@ export interface ILSnapshot {
   ilPercent: number;
   /** Token B / Token A price ratio at this point in time */
   priceRatio: number;
+  /** Realized IL locked in by previous exits (negative means loss). */
+  realizedIlPercent?: number;
+  /** Unrealized IL on the currently open position (negative means loss). */
+  unrealizedIlPercent?: number;
 }
 
 /**
