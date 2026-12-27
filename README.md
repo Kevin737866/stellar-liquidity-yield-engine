@@ -368,6 +368,9 @@ The SDK ships the safety rails long-running bots and browser flows need:
 - [Wallet account and network guards](docs/WALLET_GUARDS.md) —
   `guardWalletSigner` checks the connected account and network before the
   wallet prompt opens.
+- [Keeper readiness checks](docs/KEEPER_READINESS.md) —
+  `checkKeeperReadiness()` reports RPC reachability and signer configuration
+  before a write-capable keeper starts.
 - [Contract event schema versioning](docs/EVENT_SCHEMA_VERSIONING.md) —
   every delivered event carries a `schemaVersion`, with strict or lenient
   handling of unknown versions.

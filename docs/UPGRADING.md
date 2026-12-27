@@ -132,6 +132,18 @@ The record is provenance, not an enforcement gate: `upgrade` does not require a
 record to exist, so an urgent fix is never blocked on bookkeeping. Verify the
 record against your published artifact after the upgrade.
 
+## Read-only deployment snapshot
+
+Upgrade-managed contracts expose `get_instance_configuration()` as a single
+read-only view for deployment dashboards, operators, and auditors. It returns
+the initialization state, optional admin address, stored schema version, and
+optional release provenance.
+
+The view is safe before initialization and before the first release record: it
+returns `initialized = false`, `admin = None`, and `release_record = None`.
+Existing granular views such as `is_initialized`, `get_storage_version`, and
+`get_release_record` remain available for backward compatibility.
+
 ## Flow A — in-place upgrade (storage-compatible change)
 
 Use this when the new build reads and writes the same stored shapes.
