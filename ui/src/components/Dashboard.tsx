@@ -78,7 +78,7 @@ export interface Position {
 export interface DashboardProps {
   /** Positions to list. Sample data is shown when omitted; an empty array shows the empty state. */
   positions?: Position[];
-  /** When set, the positions panel shows a failure state (role="alert") instead of the table. */
+  /** When set, a failure state (role="alert") replaces the table. Clear it when a retry starts. */
   positionsError?: string | null;
   /** While true, no empty state is shown (data may still arrive); a loading note is shown instead. */
   positionsLoading?: boolean;

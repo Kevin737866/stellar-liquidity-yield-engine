@@ -295,6 +295,38 @@ describe('RewardDashboard rewards panel', () => {
     expect(screen.queryByRole('button', { name: /confirm & convert/i })).not.toBeInTheDocument();
   });
 
+  it('failure: earlier totals are not shown as current next to the alert', () => {
+    render(<RewardDashboard {...rewardProps} pendingRewards={[oneReward]} rewardsError="Horizon unreachable" />);
+    expect(screen.getByRole('alert')).toHaveTextContent('Horizon unreachable');
+    expect(screen.queryByText('$100.00')).not.toBeInTheDocument();
+    expect(screen.queryByText(/1 active stream/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+  });
+
+  it('a refresh keeps a selected row only while it holds the same reward', async () => {
+    const user = userEvent.setup();
+    const onClaim = jest.fn().mockResolvedValue({});
+    const second = { ...oneReward, token: 'CXLM', tokenSymbol: 'XLM' };
+    const { rerender } = render(<RewardDashboard {...rewardProps} onClaim={onClaim} pendingRewards={[oneReward, second]} />);
+    await user.click(screen.getByRole('button', { name: 'Select All' }));
+    expect(screen.getByText('2 streams selected')).toBeInTheDocument();
+
+    // New amounts for the same rewards: the selection stays.
+    rerender(<RewardDashboard {...rewardProps} onClaim={onClaim} pendingRewards={[{ ...oneReward, usdValue: 101 }, second]} />);
+    expect(screen.getByText('2 streams selected')).toBeInTheDocument();
+
+    // The second reward is gone: only the first is still selected and claimed.
+    rerender(<RewardDashboard {...rewardProps} onClaim={onClaim} pendingRewards={[oneReward]} />);
+    expect(screen.getByText('1 stream selected')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Claim Selected' }));
+    expect(onClaim).toHaveBeenCalledWith([0]);
+
+    // Another reward takes the row: it was never selected.
+    expect(screen.getByRole('checkbox')).toBeChecked();
+    rerender(<RewardDashboard {...rewardProps} onClaim={onClaim} pendingRewards={[second]} />);
+    expect(screen.getByRole('checkbox')).not.toBeChecked();
+  });
+
   it('keeps one status region from loading to empty, so the change is announced', () => {
     const { rerender } = render(<RewardDashboard {...rewardProps} pendingRewards={[]} rewardsLoading />);
     const region = screen.getByRole('status');
@@ -344,6 +376,22 @@ describe('YieldVaultCard vault panel', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('RPC down');
     await userEvent.setup().click(screen.getByRole('button', { name: 'Retry' }));
     expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it('failure: retry keeps keyboard focus in the panel while it loads', async () => {
+    mockUseYieldVault.mockReturnValue(hookState({ error: 'RPC down' }));
+    const { rerender } = render(<YieldVaultCard vaultAddress="CVAULT" userAddress="GUSER" />);
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Retry' }));
+    mockUseYieldVault.mockReturnValue(hookState({ loading: true }));
+    rerender(<YieldVaultCard vaultAddress="CVAULT" userAddress="GUSER" />);
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'Yield vault' })).toHaveFocus();
+  });
+
+  it('boundary: spaces around a vault address are removed before it is used', () => {
+    mockUseYieldVault.mockReturnValue(hookState({ error: 'RPC down' }));
+    render(<YieldVaultCard vaultAddress=" CVAULT " userAddress="GUSER" />);
+    expect(mockUseYieldVault).toHaveBeenCalledWith(expect.objectContaining({ vaultAddress: 'CVAULT' }));
   });
 
   it('normal: loaded vault data shows no empty state', () => {

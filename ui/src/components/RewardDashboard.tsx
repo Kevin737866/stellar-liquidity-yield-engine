@@ -147,6 +147,19 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
         setShowConvertModal(false);
     }, [listHidden]);
 
+    // The selection is by row number. After a refresh, keep a row only if it still holds the same token.
+    const shownRewards = useRef(pendingRewards);
+    useEffect(() => {
+        const before = shownRewards.current;
+        shownRewards.current = pendingRewards;
+        setSelectedStreams((selected) => {
+            const kept = Array.from(selected).filter(
+                (row) => pendingRewards[row] !== undefined && pendingRewards[row].token === before[row]?.token,
+            );
+            return kept.length === selected.size ? selected : new Set(kept);
+        });
+    }, [pendingRewards]);
+
     /** The retry button goes away while loading, so move focus to the heading first. */
     const retryRewards = () => {
         rewardsHeading.current?.focus();
@@ -183,8 +196,9 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
         return pendingRewards.reduce((sum, reward) => sum + reward.usdValue, 0);
     }, [pendingRewards]);
 
-    // An empty list means "no rewards" only after a successful load.
-    const rewardsUnknown = pendingRewards.length === 0 && (Boolean(rewardsError) || rewardsLoading);
+    // An empty list means "no rewards" only after a successful load, and after a
+    // failed one the last totals may be out of date, so neither is shown as current.
+    const rewardsUnknown = Boolean(rewardsError) || (rewardsLoading && pendingRewards.length === 0);
     const noRewardsText = rewardsError
         ? 'Rewards unavailable'
         : rewardsLoading
@@ -491,7 +505,7 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                     </div>
                 </div>
                 <h4>Pending rewards by token</h4>
-                {pendingRewards.length === 0 ? (
+                {listHidden ? (
                     <p className="no-rewards">
                         {rewardsUnknown ? noRewardsText : 'No pending rewards for this vault.'}
                     </p>
@@ -523,7 +537,7 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                             <h3>Reward Distribution</h3>
                         </div>
                         <div className="chart-container">
-                            {pieChartData.length > 0 ? (
+                            {pieChartData.length > 0 && !rewardsError ? (
                                 <>
                                 <div
                                     role="img"
@@ -1074,7 +1088,8 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
                 </div>
             )}
 
-            <style>{`
+            {/* Set as HTML: the server would escape the quotes in these rules, and the page would fail to hydrate. */}
+            <style dangerouslySetInnerHTML={{ __html: `
         .reward-dashboard {
           padding: 24px;
           background: #0f0f1a;
@@ -1702,7 +1717,7 @@ export const RewardDashboard: React.FC<RewardDashboardProps> = ({
             grid-template-columns: 1fr;
           }
         }
-      `}</style>
+      ` }} />
         </div>
     );
 };
@@ -1713,7 +1728,7 @@ export interface RewardDashboardProps {
     rewardStreams: RewardStream[];
     /** Treated as empty when omitted. */
     pendingRewards?: PendingReward[];
-    /** When set, the rewards list shows a failure state (role="alert") instead of the table. */
+    /** When set, a failure state (role="alert") replaces the list, and totals are hidden. Clear it when a retry starts. */
     rewardsError?: string | null;
     /** While true, no empty state is shown (data may still arrive); a loading note is shown instead. */
     rewardsLoading?: boolean;

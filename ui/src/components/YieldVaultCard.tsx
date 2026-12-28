@@ -85,8 +85,22 @@ export const YieldVaultSkeleton: React.FC = () => {
 
 /** Shows an empty state until a vault is chosen. The vault hooks need a valid address, so they only run after that. */
 export const YieldVaultCard: React.FC<YieldVaultCardProps> = (props) => {
-  if (props.vaultAddress?.trim()) return <SelectedVaultCard {...props} />;
+  const vaultAddress = props.vaultAddress?.trim();
+  const panel = useRef<HTMLDivElement>(null);
 
+  // The panel stays on the page while its content changes, so Retry can leave keyboard focus here.
+  return (
+    <div ref={panel} role="group" aria-label="Yield vault" tabIndex={-1} className="w-full focus:outline-none">
+      {vaultAddress ? (
+        <SelectedVaultCard {...props} vaultAddress={vaultAddress} onRetryLoad={() => panel.current?.focus()} />
+      ) : (
+        <NoVaultCard />
+      )}
+    </div>
+  );
+};
+
+const NoVaultCard: React.FC = () => {
   return (
     <Card className="w-full max-w-2xl mx-auto">
       <CardHeader>
@@ -103,12 +117,13 @@ export const YieldVaultCard: React.FC<YieldVaultCardProps> = (props) => {
   );
 };
 
-const SelectedVaultCard: React.FC<YieldVaultCardProps> = ({
+const SelectedVaultCard: React.FC<YieldVaultCardProps & { onRetryLoad: () => void }> = ({
   vaultAddress,
   userAddress,
   network = 'testnet',
   keypair,
   signer,
+  onRetryLoad,
 }) => {
   const [depositAmountA, setDepositAmountA] = useState('');
   const [depositAmountB, setDepositAmountB] = useState('');
@@ -298,7 +313,11 @@ const SelectedVaultCard: React.FC<YieldVaultCardProps> = ({
             title="Failed to load vault information"
             description={error || hookError || 'Unable to connect to the Soroban RPC network to retrieve vault state.'}
             actionLabel="Retry"
-            onAction={() => refresh()}
+            onAction={() => {
+              onRetryLoad();
+              setError(null);
+              void refresh();
+            }}
           />
         </CardContent>
       </Card>
