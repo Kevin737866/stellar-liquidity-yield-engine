@@ -69,21 +69,18 @@ fn off_chain_consumer_distinguishes_deposit_withdraw_harvest_and_fee_events() {
     let keeper = Address::generate(&env);
     let pool_id = Address::generate(&env);
 
-    let token_a = env.register_stellar_asset_contract_v2(admin.clone()).address();
-    let token_b = env.register_stellar_asset_contract_v2(admin.clone()).address();
+    let token_a = env
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    let token_b = env
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
     let vault_id = env.register_contract(None, YieldVault);
     let client = YieldVaultClient::new(&env, &vault_id);
 
     // Initialize vault with 1% performance fee, 0.5% harvest fee, 0.25% withdrawal fee
     client.initialize(
-        &admin,
-        &pool_id,
-        &token_a,
-        &token_b,
-        &100u32,
-        &50u32,
-        &25u32,
-        &treasury,
+        &admin, &pool_id, &token_a, &token_b, &100u32, &50u32, &25u32, &treasury,
     );
     // Enable 1% deposit fee
     client.set_deposit_fee_bps(&admin, &100u32);

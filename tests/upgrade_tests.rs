@@ -9,6 +9,8 @@
 //! * `get_storage_version()` — the schema version recorded in storage.
 //! * `migrate(admin)` — adopts this build's schema version, returning the one it
 //!   replaced.
+//! * `get_instance_configuration()` — returns deployment metadata in one
+//!   read-only call.
 //!
 //! The tests deliberately go through the real host deployer rather than mocking
 //! it: the point of the feature is that the wasm hash is applied by the host, so
@@ -78,6 +80,43 @@ fn configure_ttl_ledger(env: &Env) {
 
 fn persistent_probe(env: &Env, contract_id: &Address, key: &Symbol) -> Option<u32> {
     env.as_contract(contract_id, || env.storage().persistent().get(key))
+}
+
+#[test]
+fn instance_configuration_reports_cold_start_and_initialized_metadata() {
+    let env = Env::default();
+    let contract_id = env.register(StellarLiquidityYieldEngine, ());
+    let client = StellarLiquidityYieldEngineClient::new(&env, &contract_id);
+
+    let cold = client.get_instance_configuration();
+    assert!(!cold.initialized);
+    assert!(cold.admin.is_none());
+    assert_eq!(cold.storage_version, 0);
+    assert!(cold.release_record.is_none());
+
+    let admin = Address::generate(&env);
+    client.initialize(
+        &admin,
+        &Address::generate(&env),
+        &Address::generate(&env),
+    );
+    let initialized = client.get_instance_configuration();
+    assert!(initialized.initialized);
+    assert_eq!(initialized.admin, Some(admin));
+    assert_eq!(initialized.storage_version, EXPECTED_VERSION);
+    assert!(initialized.release_record.is_none());
+
+    let wasm_hash = BytesN::from_array(&env, &[1u8; 32]);
+    let artifact_checksum = BytesN::from_array(&env, &[2u8; 32]);
+    client.record_release(
+        &admin,
+        &wasm_hash,
+        &artifact_checksum,
+        &soroban_sdk::String::from_str(&env, "v0.1.0"),
+        &soroban_sdk::String::from_str(&env, "abc123"),
+    );
+    let released = client.get_instance_configuration();
+    assert_eq!(released.release_record.unwrap().wasm_hash, wasm_hash);
 }
 
 /// Reading an archived persistent entry is a host error in the test host; on a

@@ -157,7 +157,9 @@ export const createFreighterSigner = (
       const signedXdr = await window.freighterApi!.signTransaction(tx.toXDR(), {
         networkPassphrase
       });
-      return TransactionBuilder.fromXDR(signedXdr, networkPassphrase);
+      // Freighter returns the signed form of the transaction it was given, so
+      // the result is never a fee bump even though fromXDR widens the type.
+      return TransactionBuilder.fromXDR(signedXdr, networkPassphrase) as Transaction;
     }
   };
 
@@ -166,26 +168,6 @@ export const createFreighterSigner = (
     expectedNetworkPassphrase
   });
 };
- * Failure behavior: if Freighter is missing, both `getPublicKey` and
- * `signTransaction` reject with `FREIGHTER_NOT_INSTALLED_MESSAGE`. Errors
- * thrown by the wallet (for example, the user rejecting the request) propagate
- * unchanged to the caller.
- */
-export const createFreighterSigner = (network: FreighterNetwork): FreighterTransactionSigner => ({
-  async getPublicKey() {
-    return getFreighterPublicKey();
-  },
-  async signTransaction(tx: Transaction, networkPassphrase: string) {
-    if (!isFreighterAvailable()) {
-      throw new Error(FREIGHTER_NOT_INSTALLED_MESSAGE);
-    }
-    const signedXdr = await window.freighterApi!.signTransaction(tx.toXDR(), {
-      networkPassphrase,
-      network: network === 'mainnet' ? 'PUBLIC' : 'TESTNET'
-    });
-    return TransactionBuilder.fromXDR(signedXdr, networkPassphrase) as Transaction;
-  }
-});
 
 export const shortenAddress = (address: string, head = 6, tail = 4): string =>
   address.length > head + tail + 3

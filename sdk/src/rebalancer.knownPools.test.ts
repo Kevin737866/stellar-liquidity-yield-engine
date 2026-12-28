@@ -1,4 +1,4 @@
-import { Account, Address } from 'stellar-sdk';
+import { Account, Address, Keypair, nativeToScVal } from 'stellar-sdk';
 import { RebalancerClient } from './rebalancer';
 import { PoolAllocation, RebalanceError } from './types';
 
@@ -40,10 +40,10 @@ describe('RebalancerClient known pool validation', () => {
         .fn()
         .mockResolvedValue({ status: 'SUCCESS', hash: 'tx-hash' }),
     };
-    admin = {
-      publicKey: jest.fn().mockReturnValue(knownAddress),
-      sign: jest.fn((tx: any) => tx),
-    };
+    // A real Keypair: signing goes through `tx.sign(keypair)`, which calls
+    // `keypair.signDecorated()`. A hand-rolled stub would not exercise the
+    // actual signing path.
+    admin = Keypair.random();
   });
 
   it('rejects an unknown pool before touching the RPC', async () => {
@@ -121,8 +121,7 @@ describe('RebalancerClient known pool validation', () => {
     (client as any).server = mockServer;
     mockServer.simulateTransaction.mockResolvedValue({
       result: {
-        status: 'SUCCESS',
-        returnValue: { value: { boolean: true } },
+        retval: nativeToScVal(true, { type: 'bool' }),
       },
     });
 
@@ -131,7 +130,7 @@ describe('RebalancerClient known pool validation', () => {
     );
 
     const tx = mockServer.simulateTransaction.mock.calls[0][0];
-    expect(tx.operations[0].body.invokeContract.functionName).toBe(
+    expect(tx.operations[0].func.invokeContract().functionName().toString()).toBe(
       'is_known_pool',
     );
   });

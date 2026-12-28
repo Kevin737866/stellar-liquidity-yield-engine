@@ -6,8 +6,9 @@ This document describes the resolution plan and expected behavior for the follow
 - #478 — Add a comparison view for user-selected vaults
 - #470 — Show deposited principal separately from accrued rewards
 - #469 — Add portfolio-level value aggregation across supported vaults
+- #482 — Add an insurance coverage and premium history view
 
-All four items are implemented in the existing Analytics and reporting surfaces while remaining backward-compatible with current consumers.
+All listed items are implemented in the existing Analytics and reporting surfaces while remaining backward-compatible with current consumers.
 
 ---
 
@@ -86,3 +87,16 @@ All four items are implemented in the existing Analytics and reporting surfaces 
 
 - No new configuration is required for these additions; they consume existing analytics, keeper, and vault data sources.
 - Behavior is documented here for operators and contributors; existing dashboard/analytics documentation remains valid.
+
+## #482 — Insurance coverage and premium history
+
+The insurance panel now includes a coverage and premium history table. It shows
+each policy's start date, coverage amount, premium paid, term, and lifecycle
+status (active, expired, or claimed), with newest policies first. Summary totals
+separate total coverage, premiums paid, and currently active coverage.
+
+An empty policy collection renders an explicit empty state. Policy status is
+derived from the supplied current timestamp, so expired and claimed policies do
+not remain marked active. The `policyHistory` prop is additive; existing callers
+that provide only an active policy continue to render using that policy as the
+initial history entry.

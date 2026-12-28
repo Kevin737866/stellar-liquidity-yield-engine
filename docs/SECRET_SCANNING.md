@@ -2,14 +2,14 @@
 
 The `Secret Scan` workflow (`.github/workflows/secret-scan.yml`) fails a pull
 request when it would commit an environment secret. It runs
-`scripts/check-env-secrets.js` against every file tracked by git, on every
+`scripts/check-env-secrets.cjs` against every file tracked by git, on every
 pull request and every push to `main`.
 
 ## Running it locally
 
 ```bash
 npm run check:secrets                       # all tracked files
-node scripts/check-env-secrets.js .env.example sdk/src/index.ts   # specific paths
+node scripts/check-env-secrets.cjs .env.example sdk/src/index.ts   # specific paths
 ```
 
 The script only needs Node.js and git. It does not need `npm install`.

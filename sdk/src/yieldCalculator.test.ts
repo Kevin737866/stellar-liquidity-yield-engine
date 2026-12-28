@@ -128,6 +128,30 @@ describe('YieldCalculator.projectApy', () => {
   });
 });
 
+describe('YieldCalculator impermanent-loss breakdown', () => {
+  it('keeps open-position IL unrealized when there are no exits', () => {
+    const result = YieldCalculator.calculateImpermanentLossBreakdown(1, 4, [], 7);
+    expect(result.realizedIlPercent).toBe(0);
+    expect(result.unrealizedIlPercent).toBeCloseTo(-20, 6);
+    expect(result.totalIlPercent).toBeCloseTo(-20, 6);
+  });
+
+  it('locks each exit at its close price and marks the remaining position to market', () => {
+    const result = YieldCalculator.calculateImpermanentLossBreakdown(1, 2, [4], 30);
+    expect(result.realizedIlPercent).toBeCloseTo(-20, 6);
+    expect(result.unrealizedIlPercent).toBeCloseTo(-5.7190958418, 6);
+    expect(result.totalIlPercent).toBeCloseTo(-25.7190958418, 6);
+    expect(result.openPriceRatio).toBe(4);
+  });
+
+  it('skips invalid exit ratios without producing non-finite values', () => {
+    const result = YieldCalculator.calculateImpermanentLossBreakdown(1, 2, [0, Number.NaN, 4]);
+    expect(result.closedPriceRatios).toEqual([4]);
+    expect(result.skippedPriceRatios).toHaveLength(2);
+    expect(Number.isFinite(result.totalIlPercent)).toBe(true);
+  });
+});
+
 describe('YieldCalculator.calculateSharpeRatio', () => {
   it('returns 0 for an empty returns array', () => {
     expect(YieldCalculator.calculateSharpeRatio([], 100)).toBe(0);

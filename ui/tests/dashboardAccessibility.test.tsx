@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Dashboard } from '@/components/Dashboard';
 import { SkipLink } from '@/components/SkipLink';
@@ -46,9 +46,7 @@ describe('dashboard accessibility structure', () => {
     await user.keyboard('{ArrowDown}');
     expect(vaultRows[1]).toHaveFocus();
     expect(vaultRows[1]).toHaveAttribute('aria-current', 'true');
-    expect(
-      within(screen.getByRole('region', { name: 'Positions' })).getByRole('status'),
-    ).toHaveTextContent('XLM / EURC');
+    expect(screen.getByRole('status', { name: 'Selected vault' })).toHaveTextContent('XLM / EURC');
 
     await user.keyboard('{End}');
     expect(vaultRows[2]).toHaveFocus();

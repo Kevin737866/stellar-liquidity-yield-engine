@@ -87,6 +87,26 @@ pub struct ReleaseRecord {
     pub recorded_by: Address,
 }
 
+/// Read-only snapshot of the instance metadata used by the upgrade and
+/// deployment surfaces.
+///
+/// `admin` and `release_record` are optional so the same view is safe to call
+/// on a freshly deployed contract, before `initialize` or `record_release`.
+/// `initialized` is kept as an explicit field for clients that do not want to
+/// infer deployment state from the presence of an admin address.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InstanceConfiguration {
+    /// Whether the deployment has recorded an administrator.
+    pub initialized: bool,
+    /// Administrator authorized to perform upgrades, when initialized.
+    pub admin: Option<Address>,
+    /// Stored schema version, or `0` for an older/unrecorded deployment.
+    pub storage_version: u32,
+    /// Release provenance, when one has been recorded.
+    pub release_record: Option<ReleaseRecord>,
+}
+
 /// The recorded storage schema version of a contract's data.
 ///
 /// `0` means "never recorded", which is what a contract deployed before this
@@ -227,6 +247,16 @@ pub fn rotate_admin(env: &Env, current: &Address, next: &Address) -> Result<(), 
 /// The admin currently recorded in storage, if any.
 pub fn current_admin(env: &Env) -> Option<Address> {
     env.storage().instance().get(&admin_key(env))
+}
+
+/// Return all upgrade/deployment metadata in one read-only call.
+pub fn instance_configuration(env: &Env) -> InstanceConfiguration {
+    InstanceConfiguration {
+        initialized: is_initialized(env),
+        admin: current_admin(env),
+        storage_version: storage_version(env),
+        release_record: release_record(env),
+    }
 }
 
 /// Errors returned by [`rotate_admin`].

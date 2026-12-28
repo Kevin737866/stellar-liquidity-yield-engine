@@ -5,6 +5,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { ChartSummary } from '@/components/ui/chart-summary';
 import { summarizeTrend } from '@/lib/chartSummary';
+import { formatIlPercent, parsePriceRatioList } from '@/lib/impermanentLossReport';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, AreaChart, Area } from 'recharts';
 import { TrendingDown, TrendingUp, Calculator, Activity } from 'lucide-react';
@@ -65,6 +66,8 @@ export const ImpermanentLossChart: React.FC<ImpermanentLossChartProps> = ({
 }) => {
   const [priceRatio, setPriceRatio] = useState(currentPriceRatio.toString());
   const [initialRatio, setInitialRatio] = useState(initialPriceRatio.toString());
+  const [elapsedDays, setElapsedDays] = useState(timeElapsed);
+  const [closedRatiosInput, setClosedRatiosInput] = useState('');
   const [volatility, setVolatility] = useState('20');
   const [timePeriod, setTimePeriod] = useState('30');
   const [simulations, setSimulations] = useState(1000);
@@ -72,13 +75,18 @@ export const ImpermanentLossChart: React.FC<ImpermanentLossChartProps> = ({
   const [loading, setLoading] = useState(false);
   const [historicalData, setHistoricalData] = useState<Array<{ timestamp: number; priceRatio: number; ilPercent: number }>>([]);
   const [useHistorical, setUseHistorical] = useState(false);
+  const parsedClosures = useMemo(() => parsePriceRatioList(closedRatiosInput), [closedRatiosInput]);
 
   // Calculate current IL
   const currentIL = useMemo(() => {
     const ratio = parseFloat(priceRatio) || 1.0;
     const initial = parseFloat(initialRatio) || 1.0;
-    return YieldCalculator.calculateImpermanentLoss(initial, ratio, timeElapsed);
-  }, [priceRatio, initialRatio, timeElapsed]);
+    return YieldCalculator.calculateImpermanentLoss(initial, ratio, elapsedDays);
+  }, [priceRatio, initialRatio, elapsedDays]);
+
+  const ilBreakdown = useMemo(() => YieldCalculator.calculateImpermanentLossBreakdown(
+    Number(initialRatio), Number(priceRatio), parsedClosures.values, elapsedDays,
+  ), [initialRatio, priceRatio, parsedClosures.values, elapsedDays]);
 
   // Generate chart data for different price ratios
   const chartData = useMemo(() => {
@@ -262,22 +270,30 @@ export const ImpermanentLossChart: React.FC<ImpermanentLossChartProps> = ({
                   <Input
                     id="time-elapsed"
                     type="number"
-                    value={timeElapsed}
-                    onChange={(e) => setTimeElapsed(parseInt(e.target.value) || 0)}
+                    value={elapsedDays}
+                    onChange={(e) => setElapsedDays(parseInt(e.target.value) || 0)}
                   />
+                </div>
+
+                <div>
+                  <Label htmlFor="closed-ratios">Closed Price Ratios</Label>
+                  <Input id="closed-ratios" placeholder="e.g. 1.25, 0.9" value={closedRatiosInput} onChange={(e) => setClosedRatiosInput(e.target.value)} />
+                  {parsedClosures.invalidEntries.length > 0 && (
+                    <p className="text-sm text-amber-700" role="status">Ignored invalid ratios: {parsedClosures.invalidEntries.join(', ')}</p>
+                  )}
                 </div>
               </div>
               
               <div className="space-y-4">
                 <Card>
                   <CardContent className="p-4">
-                    <h3 className="text-lg font-semibold mb-2">Current Impermanent Loss</h3>
-                    <div className={`text-3xl font-bold ${currentIL.ilPercent < 0 ? 'text-red-600' : 'text-green-600'}`}>
-                      {formatPercent(currentIL.ilPercent)}
-                    </div>
-                    <div className="text-sm text-gray-500 mt-1">
-                      {currentIL.ilPercent < 0 ? 'Loss' : 'Gain'} compared to hold strategy
-                    </div>
+                    <h3 className="text-lg font-semibold mb-2">Impermanent Loss Breakdown</h3>
+                    <dl className="space-y-2">
+                      <div className="flex justify-between"><dt>Realized IL</dt><dd className="font-bold text-red-600">{formatIlPercent(ilBreakdown.realizedIlPercent)}</dd></div>
+                      <div className="flex justify-between"><dt>Unrealized IL</dt><dd className="font-bold text-red-600">{formatIlPercent(ilBreakdown.unrealizedIlPercent)}</dd></div>
+                      <div className="flex justify-between border-t pt-2"><dt>Total IL</dt><dd className="font-bold">{formatIlPercent(ilBreakdown.totalIlPercent)}</dd></div>
+                    </dl>
+                    <div className="text-sm text-gray-500 mt-2">Realized IL is locked in at each closed ratio; unrealized IL is marked from the latest exit to the current ratio.</div>
                   </CardContent>
                 </Card>
                 

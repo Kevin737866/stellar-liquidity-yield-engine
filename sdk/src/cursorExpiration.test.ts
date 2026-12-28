@@ -103,7 +103,16 @@ describe('ContractEventListener.pollWithResult', () => {
     listener.onError((event) => errors.push(event));
 
     const first = await listener.pollWithResult();
-    expect(first).toEqual({ status: 'ok', eventsProcessed: 1, nextLedger: 101 });
+    // The `ok` result carries a checkpoint snapshot as well as the counters;
+    // see the `PollResult` union in eventListener.ts.
+    expect(first).toMatchObject({ status: 'ok', eventsProcessed: 1, nextLedger: 101 });
+    if (first.status !== 'ok') throw new Error('unreachable');
+    expect(first.checkpoint).toMatchObject({
+      lastProcessedLedger: 100,
+      nextLedger: 101,
+      version: 1,
+    });
+    expect(first.checkpoint.metadata?.eventCursor).toBe('evt-1');
 
     const expired = await listener.pollWithResult();
     expect(expired.status).toBe('cursor_expired');

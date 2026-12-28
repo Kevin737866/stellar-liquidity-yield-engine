@@ -49,14 +49,16 @@ jest.mock('../src/hooks/useTxStatus', () => {
     },
   };
 });
+// The card reads vault performance alongside the vault itself, so the factory
+// has to supply both hooks with the shapes the component destructures.
 jest.mock('../src/hooks/useYieldVault', () => ({
   useYieldVault: jest.fn(),
-  useVaultPerformance: () => ({
+  useVaultPerformance: jest.fn(() => ({
     performanceData: { apyHistory: [], tvlHistory: [], timestamps: [] },
     loading: false,
     error: null,
     trackPerformance: jest.fn(),
-  }),
+  })),
 }));
 
 const mockedHook = useYieldVault as jest.Mock;
@@ -250,9 +252,12 @@ describe('deposit review step', () => {
     mockedHook.mockReturnValue(hookValue({ isPaused: true }));
     rerender(<YieldVaultCard vaultAddress="CVAULT" userAddress="GUSER" network="testnet" />);
 
-    const confirm = screen.getByRole('button', { name: 'Confirm deposit' });
-    expect(confirm).toBeDisabled();
-    expect(confirm).toHaveAccessibleDescription(/vault is paused/i);
+    expect(screen.getByRole('button', { name: 'Confirm deposit' })).toBeDisabled();
+    // Scoped to the review panel: the card also reports the paused state next to
+    // the deposit and harvest buttons, and this test is about Confirm's reason.
+    expect(
+      within(screen.getByRole('group', { name: 'Review deposit' })).getByText(/vault is paused/i),
+    ).toBeInTheDocument();
     expect(deposit).not.toHaveBeenCalled();
   });
 
