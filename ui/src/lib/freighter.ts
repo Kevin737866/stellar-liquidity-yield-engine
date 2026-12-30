@@ -1,4 +1,6 @@
 import { Transaction, TransactionBuilder, Networks } from 'stellar-sdk';
+import type { TransactionSigner } from 'stellar-liquidity-yield-engine-sdk';
+import { runWithWalletPrompt } from './walletPromptLock';
 import {
   guardWalletSigner,
   WalletMismatchError,
@@ -72,7 +74,7 @@ export const getFreighterPublicKey = async (): Promise<string> => {
   if (!isFreighterAvailable()) {
     throw new Error(FREIGHTER_NOT_INSTALLED_MESSAGE);
   }
-  return window.freighterApi!.getPublicKey();
+  return runWithWalletPrompt('connect', () => window.freighterApi!.getPublicKey());
 };
 
 export const getNetworkPassphrase = (network: FreighterNetwork): string =>
@@ -168,6 +170,32 @@ export const createFreighterSigner = (
     expectedNetworkPassphrase
   });
 };
+ * Failure behavior: if Freighter is missing, both `getPublicKey` and
+ * `signTransaction` reject with `FREIGHTER_NOT_INSTALLED_MESSAGE`. Errors
+ * thrown by the wallet (for example, the user rejecting the request) propagate
+ * unchanged to the caller.
+ */
+export const createFreighterSigner = (network: FreighterNetwork): FreighterTransactionSigner => ({
+  async getPublicKey() {
+    return getFreighterPublicKey();
+  },
+  async signTransaction(tx: Transaction, networkPassphrase: string) {
+    if (!isFreighterAvailable()) {
+      throw new Error(FREIGHTER_NOT_INSTALLED_MESSAGE);
+    }
+    return runWithWalletPrompt('sign', async () => {
+      const signedXdr = await window.freighterApi!.signTransaction(tx.toXDR(), {
+        networkPassphrase
+      });
+      return TransactionBuilder.fromXDR(signedXdr, networkPassphrase);
+    });
+    const signedXdr = await window.freighterApi!.signTransaction(tx.toXDR(), {
+      networkPassphrase,
+      network: network === 'mainnet' ? 'PUBLIC' : 'TESTNET'
+    });
+    return TransactionBuilder.fromXDR(signedXdr, networkPassphrase) as Transaction;
+  }
+});
 
 export const shortenAddress = (address: string, head = 6, tail = 4): string =>
   address.length > head + tail + 3
