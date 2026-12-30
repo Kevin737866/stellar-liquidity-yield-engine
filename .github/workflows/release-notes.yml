@@ -36,7 +36,7 @@ jobs:
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           BASE_REF: ${{ github.base_ref }}
-        run: node scripts/check-release-notes.js
+        run: node scripts/check-release-notes.cjs
 
   test:
     name: release notes checker tests

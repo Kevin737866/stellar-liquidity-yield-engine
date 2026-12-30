@@ -370,9 +370,17 @@ The SDK ships the safety rails long-running bots and browser flows need:
 - [Wallet account and network guards](docs/WALLET_GUARDS.md) —
   `guardWalletSigner` checks the connected account and network before the
   wallet prompt opens.
+- [Keeper readiness checks](docs/KEEPER_READINESS.md) —
+  `checkKeeperReadiness()` reports RPC reachability and signer configuration
+  before a write-capable keeper starts.
 - [Contract event schema versioning](docs/EVENT_SCHEMA_VERSIONING.md) —
   every delivered event carries a `schemaVersion`, with strict or lenient
   handling of unknown versions.
+- [Shared contract query pagination](docs/CONTRACT_QUERY_PAGINATION.md) —
+  `paginateContractQuery` walks multi-page contract results (offset or cursor
+  paged) with one shared rule set, reports `complete: false` instead of
+  silently truncating, and fails loudly when an RPC stops advancing rather than
+  looping forever.
 For on-call recovery steps, checkpoint inspection, and failure handling, see
 the [indexer checkpoint recovery runbook](docs/INDEXER_CHECKPOINT_RECOVERY.md).
 
@@ -510,6 +518,17 @@ uses the validated configured default.
 - **TVL**: Total value locked across all vaults
 - **Harvest Efficiency**: Rewards harvested per gas spent
 - **IL Impact**: Average impermanent loss experienced
+
+#### Yield metric annualization
+
+`YieldCalculator.calculateYieldFarmingMetrics` reports `baseApy`, `rewardApy`,
+and `totalApy` in basis points. These are simple annualized snapshots using a
+365-day year: the current daily trading-fee and reward rates are multiplied by
+365 and divided by total liquidity. The calculation does not compound returns
+and does not forecast changes in token prices, liquidity, volume, fee rates, or
+reward emissions. The returned `annualization` object exposes these assumptions
+(`daysPerYear`, `compounding`, and the caller-supplied `periodDays`) so a UI can
+display them next to the APY instead of presenting the value as a guarantee.
 - **User Retention**: User engagement and retention rates
 
 ### Analytics Dashboard
@@ -765,6 +784,45 @@ npm run test:performance
 
 ## 📚 API Reference
 
+### Centralized SDK client options
+
+SDK clients accept a single typed `SdkClientOptions` object for network and
+RPC configuration (`network`, `horizonUrl`, `sorobanRpcUrl`, and `contracts`),
+confirmation timing, telemetry, RPC health checks, signers, and cache hooks.
+The positional constructors and factory signatures remain supported for
+backward compatibility:
+
+```typescript
+import {
+  createGovernanceClient,
+  createRebalancerClient,
+  createVaultClient,
+} from 'stellar-liquidity-yield-engine-sdk';
+
+const options = {
+  network: 'testnet',
+  contracts: { yieldEngine: 'C...', rebalanceEngine: 'C...' },
+  confirmationTimeoutMs: 30_000,
+  cache: { onInvalidate: (event) => clearReadCache(event) },
+} as const;
+
+const vault = createVaultClient('C...', options);
+const rebalancer = createRebalancerClient(options);
+const governance = createGovernanceClient({
+  ...options,
+  contracts: { governance: 'C...' },
+});
+```
+
+Non-empty contract IDs are validated as Stellar contract (`C...`) addresses
+before a client is constructed; malformed IDs throw `NetworkConfigError` with
+code `INVALID_CONTRACT_ID`. Clients expose `getSupportedMethodVersions()` and
+`supportsMethodVersion(method, version?)` so integrations can inspect the
+contract ABI versions understood by the installed SDK build. `onCacheInvalidate`
+registers a post-write hook (also configurable via `cache.onInvalidate`) that is
+invoked only after a successful write, with hook failures isolated from the
+transaction result.
+
 ### VaultClient
 ```typescript
 class VaultClient {
@@ -813,8 +871,32 @@ class RebalancerClient {
   // Analytics
   getHistory(limit: number): Promise<RebalanceHistory[]>
   calculateImpermanentLoss(poolId: Address, ...): Promise<number>
+
+  // Paginated history (shared iterator, see docs/CONTRACT_QUERY_PAGINATION.md)
+  getHistoryPage(limit: number, offset: number): Promise<RebalanceHistory[]>
+  getHistoryCount(): Promise<number>
+  iterateHistory(options?: IterateHistoryOptions): AsyncIterable<IteratedPage<RebalanceHistory>>
+  getAllHistoryPage(options?: IterateHistoryOptions): Promise<CollectedPages<RebalanceHistory>>
+  getAllHistory(options?: IterateHistoryOptions): Promise<RebalanceHistory[]>
 }
 ```
+
+Paginated contract queries share one iterator, so callers do not hand-roll
+offset loops:
+
+```typescript
+import { collectPages, paginateContractQuery } from 'stellar-liquidity-yield-engine-sdk';
+
+const history = await rebalancerClient.getAllHistoryPage({ pageSize: 50 });
+if (!history.complete) {
+  console.warn(`truncated (${history.stoppedBy}) after ${history.itemCount} entries`);
+}
+```
+
+`GovernanceSDK.iterateProposalPages()` / `getAllProposalsPage()` expose the
+same behaviour for the proposal history. See
+[Shared contract query pagination](docs/CONTRACT_QUERY_PAGINATION.md) for the
+option reference and the boundary and failure rules.
 
 ### YieldCalculator
 ```typescript

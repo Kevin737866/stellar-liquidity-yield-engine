@@ -13,7 +13,9 @@ import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { ChartSummary } from '@/components/ui/chart-summary';
 import { Progress } from '@/components/ui/progress';
+import { EmptyState } from '@/components/EmptyState';
 import { getDashboardDataState } from '@/lib/vaultReporting';
+import { summarizeTrend } from '@/lib/chartSummary';
 
 const yieldTrend = [
   { day: 'Mon', apy: 6.8 },
@@ -25,7 +27,72 @@ const yieldTrend = [
   { day: 'Sun', apy: 8.4 },
 ];
 
-const positions = [
+/** Format an APY value for display, e.g. `6.8` becomes `6.8%`. */
+function formatApy(value: number): string {
+  return `${value.toFixed(1)}%`;
+}
+
+/**
+ * The chart axis and its data table use abbreviated day labels, but the spoken
+ * summary and the chart's accessible name spell the day out, because a screen
+ * reader pronouncing "Mon" is far harder to follow than "Monday".
+ */
+const FULL_DAY_NAMES: Record<string, string> = {
+  Mon: 'Monday',
+  Tue: 'Tuesday',
+  Wed: 'Wednesday',
+  Thu: 'Thursday',
+  Fri: 'Friday',
+  Sat: 'Saturday',
+  Sun: 'Sunday',
+};
+
+/** Expand an abbreviated day label, falling back to the label itself. */
+function fullDayName(day: string): string {
+  return FULL_DAY_NAMES[day] ?? day;
+}
+
+/**
+ * Accessible name for the yield trend bar chart, describing the series it
+ * draws. The detailed reading of the data lives in the `aria-describedby`
+ * summary, so this stays to one sentence.
+ */
+function yieldChartName(points: ReadonlyArray<{ day: string; apy: number }>): string {
+  if (points.length === 0) return 'Bar chart of net APY, no data available.';
+  const first = points[0];
+  const last = points[points.length - 1];
+  return (
+    `Bar chart of net APY from ${formatApy(first.apy)} on ${fullDayName(first.day)} ` +
+    `to ${formatApy(last.apy)} on ${fullDayName(last.day)}.`
+  );
+}
+
+export interface Position {
+  pool: string;
+  allocation: number;
+  apy: number;
+  status: 'healthy' | 'watch';
+  value: string;
+}
+
+export interface DashboardProps {
+  /** Positions to list. Sample data is shown when omitted; an empty array shows the empty state. */
+  positions?: Position[];
+  /** When set, a failure state (role="alert") replaces the table. Clear it when a retry starts. */
+  positionsError?: string | null;
+  /** While true, no empty state is shown (data may still arrive); a loading note is shown instead. */
+  positionsLoading?: boolean;
+  /** Optional. When provided, the failure state shows a retry button that calls it. */
+  onRetryPositions?: () => void;
+  /** Timestamp (milliseconds) of the latest successful dashboard refresh. */
+  dataUpdatedAt?: number | null;
+  metricsLoading?: boolean;
+  metricsError?: string | null;
+  /** When supplied, null values are rendered as explicit empty states. */
+  metrics?: Partial<DashboardMetrics>;
+}
+
+const samplePositions: Position[] = [
   {
     pool: 'XLM / USDC',
     allocation: 45,
@@ -68,15 +135,6 @@ export interface DashboardMetrics {
   riskScore: string | null;
 }
 
-interface DashboardProps {
-  /** Timestamp (milliseconds) of the latest successful dashboard refresh. */
-  dataUpdatedAt?: number | null;
-  metricsLoading?: boolean;
-  metricsError?: string | null;
-  /** When supplied, null values are rendered as explicit empty states. */
-  metrics?: Partial<DashboardMetrics>;
-}
-
 function MetricDataStatus({
   value,
   updatedAt,
@@ -112,6 +170,10 @@ function MetricDataStatus({
 }
 
 export function Dashboard({
+  positions = samplePositions,
+  positionsError,
+  positionsLoading = false,
+  onRetryPositions,
   dataUpdatedAt = null,
   metricsLoading = false,
   metricsError = null,
@@ -131,8 +193,31 @@ export function Dashboard({
         riskScore: 'Low',
       };
   const metricDisplay = (value: string | null) => value ?? '—';
-  const [selectedVault, setSelectedVault] = useState(positions[0].pool);
+  const [chosenVault, setSelectedVault] = useState<string | null>(null);
+  // The list can be empty, or change after a refresh. Fall back to the first
+  // vault, so one row always stays reachable with Tab.
+  const selectedVault = positions.some((position) => position.pool === chosenVault)
+    ? chosenVault
+    : positions[0]?.pool ?? null;
+  const showPositionsTable = !positionsError && positions.length > 0;
   const vaultRows = useRef<Array<HTMLTableRowElement | null>>([]);
+  const positionsHeading = useRef<HTMLHeadingElement>(null);
+
+  /** The retry button goes away while loading, so move focus to the heading first. */
+  const retryPositions = () => {
+    positionsHeading.current?.focus();
+    onRetryPositions?.();
+  };
+
+  // Ties the chart wrapper's `aria-describedby` to its visible summary.
+  const yieldSummaryId = useId();
+
+  const yieldSummary = summarizeTrend({
+    label: 'Net APY',
+    points: yieldTrend.map((point) => ({ x: fullDayName(point.day), y: point.apy })),
+    format: formatApy,
+    at: 'on',
+  });
 
   /** Move keyboard focus to a vault row and select it. */
   const selectVaultAt = (index: number) => {
@@ -299,14 +384,31 @@ export function Dashboard({
 
         <div className="mt-8 grid gap-8 lg:grid-cols-[1.5fr_1fr]">
           <section id="positions" aria-labelledby="positions-heading">
-            <h2 id="positions-heading" className="text-xl font-semibold text-slate-900">
+            <h2
+              id="positions-heading"
+              ref={positionsHeading}
+              tabIndex={-1}
+              className="text-xl font-semibold text-slate-900 focus:outline-none"
+            >
               Positions
             </h2>
-            <p id="vault-keyboard-hint" className="mt-1 text-sm text-slate-600">
-              Use the arrow keys to move between vaults and Enter to select one.
-            </p>
+            {showPositionsTable && (
+              <p id="vault-keyboard-hint" className="mt-1 text-sm text-slate-600">
+                Use the arrow keys to move between vaults and Enter to select one.
+              </p>
+            )}
             <Card className="mt-3">
-              <CardContent className="p-0">
+              <CardContent className={showPositionsTable ? 'p-0' : 'p-4'}>
+                {positionsError && (
+                  <EmptyState
+                    variant="error"
+                    title="Failed to load positions"
+                    description={positionsError}
+                    actionLabel="Retry loading positions"
+                    onAction={onRetryPositions && retryPositions}
+                  />
+                )}
+                {showPositionsTable && (
                 <table
                   className="w-full text-left text-sm"
                   aria-describedby="vault-keyboard-hint"
@@ -369,11 +471,31 @@ export function Dashboard({
                     })}
                   </tbody>
                 </table>
+                )}
+                {/*
+                  Always on the page: screen readers only announce changes inside a region they already know.
+                  Named while it reports the selected vault, because the metric cards have status notes too.
+                */}
+                <div
+                  role="status"
+                  aria-live="polite"
+                  aria-label={showPositionsTable ? 'Selected vault' : undefined}
+                >
+                  {showPositionsTable ? (
+                    <p className="sr-only">Selected vault: {selectedVault}</p>
+                  ) : positionsError ? null : positionsLoading ? (
+                    <p className="text-sm text-slate-600">Loading positions...</p>
+                  ) : (
+                    <EmptyState
+                      announce={false}
+                      icon={<Wallet className="h-8 w-8" />}
+                      title="No active positions"
+                      description="Deposit into a vault to see your liquidity positions here."
+                    />
+                  )}
+                </div>
               </CardContent>
             </Card>
-            <p className="sr-only" role="status" aria-live="polite">
-              Selected vault: {selectedVault}
-            </p>
           </section>
 
           <section id="risk" aria-labelledby="risk-heading">

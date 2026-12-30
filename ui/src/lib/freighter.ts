@@ -159,7 +159,9 @@ export const createFreighterSigner = (
       const signedXdr = await window.freighterApi!.signTransaction(tx.toXDR(), {
         networkPassphrase
       });
-      return TransactionBuilder.fromXDR(signedXdr, networkPassphrase);
+      // Freighter returns the signed form of the transaction it was given, so
+      // the result is never a fee bump even though fromXDR widens the type.
+      return TransactionBuilder.fromXDR(signedXdr, networkPassphrase) as Transaction;
     }
   };
 

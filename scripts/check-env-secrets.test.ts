@@ -6,7 +6,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { execFileSync } from 'child_process';
 
-const scanner = require('./check-env-secrets');
+const scanner = require('./check-env-secrets.cjs');
 const { base32Decode, crc16Xmodem, SEED_VERSION_BYTE, BASE32_ALPHABET } = scanner._internal;
 
 function base32Encode(bytes: Uint8Array): string {

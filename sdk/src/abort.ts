@@ -100,7 +100,11 @@ export function guardRpcServer<T extends object>(server: T, signal?: AbortSignal
       }
       return (...args: unknown[]) => {
         if (signal.aborted) return Promise.reject(abortError(signal.reason));
-        const pending = (value as (...a: unknown[]) => unknown).apply(target, args);
+        // `Promise.resolve` normalises a method that returns a plain value, so
+        // the abort race below can always call `.then` on the result.
+        const pending = Promise.resolve(
+          (value as (...a: unknown[]) => unknown).apply(target, args),
+        );
         return raceWithSignal(pending, signal);
       };
     },

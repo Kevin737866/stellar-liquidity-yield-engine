@@ -4,6 +4,11 @@ import { safeLogText } from './logRedaction';
 import { WriteRateLimiter } from './utils/rateLimiter';
 import { BoundedCache, type BoundedCacheStats } from './utils/boundedCache';
 import { sdkLogger } from './logRedaction';
+import {
+  CacheInvalidationHub,
+  createCacheInvalidationEvent,
+  type CacheInvalidationHook,
+} from './cacheInvalidation';
 
 /**
  * Default number of scanned pools retained in `ArbitrageScanner`'s cache.
@@ -267,6 +272,7 @@ export class ArbitrageScanner {
   private poolCache: BoundedCache<string, PoolMetrics>;
   private lastScanTime: number = 0;
   private cacheExpiry: number = 60000; // 60 seconds
+  private readonly cacheInvalidation: CacheInvalidationHub;
 
   constructor(
     horizonUrl: string = 'https://horizon.stellar.org',
@@ -277,6 +283,8 @@ export class ArbitrageScanner {
       cacheCapacity?: number;
       /** Optional per-entry TTL in ms; omitted means entries never expire. */
       cacheTtlMs?: number;
+      /** Called after a successful arbitrage execution so consumers can invalidate caches. */
+      cacheInvalidation?: CacheInvalidationHook;
     } = {},
   ) {
     this.horizonServer = new Horizon.Server(horizonUrl);
@@ -286,11 +294,26 @@ export class ArbitrageScanner {
       capacity: options.cacheCapacity ?? DEFAULT_POOL_CACHE_CAPACITY,
       ttlMs: options.cacheTtlMs,
     });
+    this.cacheInvalidation = new CacheInvalidationHub(options.cacheInvalidation);
   }
 
   /** Cache counters, useful for keeper health/metrics endpoints. */
   get cacheStats(): BoundedCacheStats {
     return this.poolCache.stats;
+  }
+
+  /** Register a hook invoked after a successful arbitrage write. */
+  onCacheInvalidate(hook: CacheInvalidationHook): () => void {
+    return this.cacheInvalidation.onInvalidate(hook);
+  }
+
+  /** Clear cached pool scans and notify invalidation hooks. */
+  async invalidateCache(operation: string = 'manual_invalidation'): Promise<void> {
+    this.poolCache.clear();
+    this.lastScanTime = 0;
+    await this.cacheInvalidation.notify(
+      createCacheInvalidationEvent('arbitrage', operation),
+    );
   }
 
   /**
@@ -505,21 +528,30 @@ export interface ArbitrageExecutorOptions {
    * 1s apart) is used.
    */
   writeLimiter?: WriteRateLimiter;
+  /** Called after a successful arbitrage write so consumers can invalidate caches. */
+  cacheInvalidation?: CacheInvalidationHook;
 }
 
 export class ArbitrageExecutor {
   private horizonServer: Horizon.Server;
   private readonly writeLimiter: WriteRateLimiter;
+  private readonly cacheInvalidation: CacheInvalidationHub;
 
   constructor(horizonUrl: string = 'https://horizon.stellar.org', options: ArbitrageExecutorOptions = {}) {
     this.horizonServer = new Horizon.Server(horizonUrl);
     this.writeLimiter =
       options.writeLimiter ?? new WriteRateLimiter({ minIntervalMs: 1000, maxConcurrent: 1 });
+    this.cacheInvalidation = new CacheInvalidationHub(options.cacheInvalidation);
   }
 
   /** Write-pacing counters for this executor. */
   getWriteLimiterStats() {
     return this.writeLimiter.stats();
+  }
+
+  /** Register a hook invoked after a successful arbitrage write. */
+  onCacheInvalidate(hook: CacheInvalidationHook): () => void {
+    return this.cacheInvalidation.onInvalidate(hook);
   }
 
   /**
@@ -629,6 +661,12 @@ export class ArbitrageExecutor {
 
         // Simulated successful execution
         const txHash = `tx_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+        await this.cacheInvalidation.notify(
+          createCacheInvalidationEvent('arbitrage', 'execute_arbitrage', {
+            transactionHash: txHash,
+            metadata: { currentPoolId, targetPoolId: opportunity.pool_id, amount: amount.toString() },
+          }),
+        );
 
         return {
           success: true,

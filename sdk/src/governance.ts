@@ -24,12 +24,36 @@ import {
 } from './utils/transaction';
 import { TransactionIntentCoordinator, createTransactionIntentFromTransaction } from './utils/transactionIntent';
 import { buildTransactionResult, xdrToBase64 } from './utils/transactionMetadata';
+import {
+  collectPages,
+  paginateArray,
+  resolvePaginationOptions,
+  type CollectedPages,
+  type IteratedPage,
+} from './utils/paginate';
 import type {
   TransactionMetadata,
   TransactionResult,
   TransactionStatus,
 } from './types';
 import { sdkLogger } from './logRedaction';
+import { getKeeperReadiness, type KeeperReadinessOptions, type KeeperReadinessReport } from './keeperReadiness';
+import {
+  assertValidContractId,
+  getNetworkPassphrase,
+  isValidContractId,
+} from './networkConfig';
+import { resolveClientOptions, type SdkClientOptions } from './clientOptions';
+import {
+  CacheInvalidationHub,
+  createCacheInvalidationEvent,
+  type CacheInvalidationHook,
+} from './cacheInvalidation';
+import {
+  getSupportedContractMethodVersions,
+  supportsContractMethodVersion,
+  type SupportedMethodVersions,
+} from './methodVersions';
 
 // ===== Configuration =====
 
@@ -98,7 +122,11 @@ export interface ProposalAuditView {
 
 /** True when `contractId` is a usable, explicitly configured contract ID. */
 export function isContractConfigured(contractId: string | undefined | null): boolean {
-  return typeof contractId === 'string' && contractId.length > 0 && contractId !== UNCONFIGURED_CONTRACT;
+  return (
+    typeof contractId === 'string' &&
+    contractId !== UNCONFIGURED_CONTRACT &&
+    isValidContractId(contractId)
+  );
 }
 
 
@@ -174,6 +202,25 @@ function assertProposalPagination(page: number, pageSize: number): void {
       `Proposal page size must be an integer between 1 and ${GOVERNANCE_MAX_PAGE_SIZE}`
     );
   }
+}
+
+/**
+ * Options for iterating the governance proposal history (#419).
+ *
+ * These are the paging options of {@link paginateContractQuery} plus the
+ * history scan bound; the fetcher and the paging mode are fixed by the client.
+ */
+export interface IterateProposalsOptions {
+  /** Proposals per page. Default {@link GOVERNANCE_PAGE_SIZE}, clamped to {@link GOVERNANCE_MAX_PAGE_SIZE}. */
+  pageSize?: number;
+  /** Highest proposal ID to probe when reading the history. Default 1000. */
+  maxProposals?: number;
+  /** Stop after this many pages; the result reports `complete: false`. */
+  maxPages?: number;
+  /** Stop once at least this many proposals have been read. */
+  maxItems?: number;
+  /** Cancellation signal, checked before every page is requested. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -443,6 +490,12 @@ function toSubmittedTransaction(result: TransactionResult): SubmittedTransaction
   };
 }
 
+export interface GovernanceClientRuntimeOptions {
+  confirmationTimeoutMs?: number;
+  confirmationPollIntervalMs?: number;
+  cacheInvalidation?: CacheInvalidationHook;
+}
+
 /**
  * Fee distribution info
  */
@@ -478,6 +531,7 @@ export class GovernanceSDK {
   private confirmationTimeoutMs: number;
   private confirmationPollIntervalMs: number;
   private intentCoordinator = new TransactionIntentCoordinator();
+  private readonly cacheInvalidation: CacheInvalidationHub;
 
   /**
    * @param sorobanRpcUrl Soroban RPC endpoint for the target network.
@@ -488,27 +542,85 @@ export class GovernanceSDK {
    *   callers must pass these explicitly since they cannot read `process.env`.
    * @param options Optional client-wide transaction confirmation timing defaults.
    */
+  constructor(options: SdkClientOptions);
   constructor(
     sorobanRpcUrl: string,
     networkPassphrase: string,
     keypair?: Keypair,
+    contracts?: Partial<GovernanceContracts>,
+    options?: GovernanceClientRuntimeOptions,
+  );
+  constructor(
+    sorobanRpcUrlOrOptions: string | SdkClientOptions,
+    networkPassphrase?: string,
+    keypair?: Keypair,
     contracts: Partial<GovernanceContracts> = {},
-    options: { confirmationTimeoutMs?: number; confirmationPollIntervalMs?: number } = {}
+    options: GovernanceClientRuntimeOptions = {}
   ) {
-    const confirmationTimeoutMs = options.confirmationTimeoutMs ?? 60_000;
+    let sorobanRpcUrl: string;
+    let resolvedPassphrase: string;
+    let baseKeypair: Keypair | undefined;
+    let resolvedContracts: Partial<GovernanceContracts>;
+    let centralTimeoutMs: number | undefined;
+    let centralPollIntervalMs: number | undefined;
+    let centralCacheHook: CacheInvalidationHook | undefined;
+
+    if (typeof sorobanRpcUrlOrOptions === 'string') {
+      sorobanRpcUrl = sorobanRpcUrlOrOptions;
+      resolvedPassphrase = networkPassphrase ?? getNetworkPassphrase('testnet');
+      baseKeypair = keypair;
+      resolvedContracts = contracts;
+    } else {
+      const central = resolveClientOptions(sorobanRpcUrlOrOptions);
+      sorobanRpcUrl = central.networkConfig.sorobanRpcUrl;
+      resolvedPassphrase = central.networkPassphrase;
+      baseKeypair = central.keypair;
+      resolvedContracts = sorobanRpcUrlOrOptions.governanceContracts ?? {};
+      centralTimeoutMs = central.confirmationTimeoutMs;
+      centralPollIntervalMs = central.confirmationPollIntervalMs;
+      centralCacheHook = central.cache.onInvalidate;
+    }
+
+    const confirmationTimeoutMs =
+      options.confirmationTimeoutMs ?? centralTimeoutMs ?? 60_000;
     const confirmationPollIntervalMs =
-      options.confirmationPollIntervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
+      options.confirmationPollIntervalMs ??
+      centralPollIntervalMs ??
+      DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
     validateConfirmationTiming(confirmationTimeoutMs, confirmationPollIntervalMs);
 
     this.server = new SorobanRpc.Server(sorobanRpcUrl);
-    this.networkPassphrase = networkPassphrase;
-    this.keypair = keypair;
+    this.networkPassphrase = resolvedPassphrase;
+    this.keypair = baseKeypair;
     this.confirmationTimeoutMs = confirmationTimeoutMs;
     this.confirmationPollIntervalMs = confirmationPollIntervalMs;
-    this.governanceContractId = contracts.governance || DEFAULT_GOVERNANCE_CONTRACTS.governance;
-    this.votingEscrowContractId = contracts.votingEscrow || DEFAULT_GOVERNANCE_CONTRACTS.votingEscrow;
-    this.stakingContractId = contracts.staking || DEFAULT_GOVERNANCE_CONTRACTS.staking;
-    this.feeDistributorContractId = contracts.feeDistributor || DEFAULT_GOVERNANCE_CONTRACTS.feeDistributor;
+    for (const [role, value] of Object.entries(resolvedContracts)) {
+      if (value) {
+        assertValidContractId(value, `governance ${role} contract ID`);
+      }
+    }
+    this.governanceContractId = resolvedContracts.governance || DEFAULT_GOVERNANCE_CONTRACTS.governance;
+    this.votingEscrowContractId = resolvedContracts.votingEscrow || DEFAULT_GOVERNANCE_CONTRACTS.votingEscrow;
+    this.stakingContractId = resolvedContracts.staking || DEFAULT_GOVERNANCE_CONTRACTS.staking;
+    this.feeDistributorContractId = resolvedContracts.feeDistributor || DEFAULT_GOVERNANCE_CONTRACTS.feeDistributor;
+    this.cacheInvalidation = new CacheInvalidationHub(
+      options.cacheInvalidation ?? centralCacheHook,
+    );
+  }
+
+  /** Register a hook invoked after a successful governance submission. */
+  onCacheInvalidate(hook: CacheInvalidationHook): () => void {
+    return this.cacheInvalidation.onInvalidate(hook);
+  }
+
+  /** Contract method versions understood by this client build. */
+  getSupportedMethodVersions(): SupportedMethodVersions {
+    return getSupportedContractMethodVersions('governance');
+  }
+
+  /** Whether this client supports a contract method at the requested version. */
+  supportsMethodVersion(method: string, version: number = 1): boolean {
+    return supportsContractMethodVersion('governance', method, version);
   }
 
   /**
@@ -532,7 +644,10 @@ export class GovernanceSDK {
    * @throws if `contractId` is not a configured (non-placeholder) address.
    */
   rotateContract(role: keyof GovernanceContracts, contractId: string): void {
-    if (!isContractConfigured(contractId)) {
+    if (contractId === UNCONFIGURED_CONTRACT || !isContractConfigured(contractId)) {
+      if (contractId && contractId !== UNCONFIGURED_CONTRACT) {
+        assertValidContractId(contractId, `governance ${role} contract ID`);
+      }
       throw new Error(
         `rotateContract: refusing to set "${role}" to an unconfigured contract ID`
       );
@@ -674,6 +789,17 @@ export class GovernanceSDK {
    */
   getKeypair(): Keypair | undefined {
     return this.keypair;
+  }
+
+  /**
+   * Report whether governance keeper prerequisites are available. The report
+   * includes RPC health and the configured signer public key without exposing
+   * secret material.
+   */
+  async getKeeperReadiness(
+    options: KeeperReadinessOptions = {},
+  ): Promise<KeeperReadinessReport> {
+    return getKeeperReadiness(this.server, this.keypair, options);
   }
 
   /**
@@ -1400,6 +1526,90 @@ export class GovernanceSDK {
   }
 
   /**
+   * Iterate the governance proposal history through the shared pagination
+   * iterator (#419), page by page.
+   *
+   * `getAllProposals` reads the history in a single sweep, so this wraps that
+   * array with {@link paginateArray} instead of issuing one RPC round trip per
+   * page. What callers gain is the shared iteration contract: consistent page
+   * boundaries, explicit `complete` / `stoppedBy` reporting, and the same
+   * boundary and failure behavior as every other paginated contract query.
+   *
+   * `getProposalPage()` and `paginateProposals()` are unchanged, so existing UI
+   * callers keep their current results.
+   *
+   * ```ts
+   * for await (const page of sdk.iterateProposalPages({ pageSize: 25 })) {
+   *   renderProposals(page.items);
+   * }
+   *
+   * const all = await sdk.getAllProposalsPage({ pageSize: 25 });
+   * all.complete; // false when maxPages/maxItems truncated the history
+   * ```
+   *
+   * Failure behavior: invalid pagination options throw `PaginationError` before
+   * any RPC request; an RPC failure propagates from `getAllProposals`.
+   */
+  iterateProposalPages(
+    options: IterateProposalsOptions = {},
+  ): AsyncIterable<IteratedPage<GovernanceProposal>> {
+    const {
+      pageSize = GOVERNANCE_PAGE_SIZE,
+      maxProposals = 1000,
+      ...rest
+    } = options;
+
+    if (!Number.isSafeInteger(maxProposals) || maxProposals < 1) {
+      throw new RangeError('maxProposals must be a positive integer');
+    }
+
+    // Validate the paging options before anything touches the network, so a
+    // misconfigured caller fails without paying for a 1000-ID RPC sweep.
+    resolvePaginationOptions({
+      ...rest,
+      pageSize,
+      maxPageSize: GOVERNANCE_MAX_PAGE_SIZE,
+      mode: 'offset',
+      fetchPage: () => [],
+    });
+
+    // The history is read in a single sweep, and `paginateArray` needs the array
+    // up front, so the shared iterator is applied once that read resolves. The
+    // read is started lazily, on the first `next()`, so simply building the
+    // iterable issues no RPC request at all. `sdk` captures the instance because
+    // the iterator object below is a plain literal, not a method of the client.
+    const sdk = this;
+    let pending: Promise<GovernanceProposal[]> | undefined;
+
+    return {
+      async *[Symbol.asyncIterator](): AsyncIterator<IteratedPage<GovernanceProposal>> {
+        if (!pending) {
+          pending = sdk.getAllProposals(maxProposals);
+        }
+        const proposals = await pending;
+        yield* paginateArray(proposals, {
+          ...rest,
+          pageSize,
+          maxPageSize: GOVERNANCE_MAX_PAGE_SIZE,
+        });
+      },
+    };
+  }
+
+  /**
+   * Read the governance proposal history through the shared pagination
+   * iterator and report whether the result is complete (#419).
+   *
+   * @throws {PaginationError} for invalid options or an aborted signal;
+   *   `RangeError` for an invalid `maxProposals`.
+   */
+  async getAllProposalsPage(
+    options: IterateProposalsOptions = {},
+  ): Promise<CollectedPages<GovernanceProposal>> {
+    return collectPages(this.iterateProposalPages(options));
+  }
+
+  /**
    * Summarize one account's governance participation.
    *
    * Pass `options.proposals` to reuse a history the caller already fetched
@@ -1549,6 +1759,7 @@ export class GovernanceSDK {
             ...Object.entries(args).map(([, value]) => value)
           )
         )
+        .setTimeout(30)
         .build()
     );
 
@@ -1655,7 +1866,7 @@ export class GovernanceSDK {
       }
 
       if (status === 'SUCCESS') {
-        return toSubmittedTransaction(
+        const result = toSubmittedTransaction(
           buildTransactionResult({
             hash,
             sendResponse: sendResult,
@@ -1664,6 +1875,8 @@ export class GovernanceSDK {
             status,
           }),
         );
+        await this.notifyCacheInvalidated(hash, result.ledger);
+        return result;
       }
 
       const confirmation = await confirmTransactionWithResult(this.server, hash, {
@@ -1690,7 +1903,7 @@ export class GovernanceSDK {
       const poll = confirmation.response;
       const confirmedStatus = poll.status as string;
       const success = poll.status === SorobanRpc.Api.GetTransactionStatus.SUCCESS;
-      return toSubmittedTransaction(
+      const result = toSubmittedTransaction(
         buildTransactionResult({
           hash,
           sendResponse: sendResult,
@@ -1705,7 +1918,24 @@ export class GovernanceSDK {
               : `Unexpected confirmation status: ${confirmedStatus}`,
         }),
       );
+      if (success) {
+        await this.notifyCacheInvalidated(hash, result.ledger);
+      }
+      return result;
     });
+  }
+
+  private async notifyCacheInvalidated(
+    transactionHash: string,
+    ledger?: number,
+  ): Promise<void> {
+    await this.cacheInvalidation.notify(
+      createCacheInvalidationEvent('governance', 'submit_transaction', {
+        contractId: this.governanceContractId,
+        transactionHash,
+        ledger,
+      }),
+    );
   }
 }
 

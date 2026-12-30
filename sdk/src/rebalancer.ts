@@ -38,6 +38,32 @@ import {
 import { TransactionIntentCoordinator } from "./utils/transactionIntent";
 import { buildTransactionResult, xdrToBase64 } from "./utils/transactionMetadata";
 import { parseContractError } from "./errors";
+import { getKeeperReadiness, type KeeperReadinessOptions, type KeeperReadinessReport } from "./keeperReadiness";
+import {
+  DEFAULT_QUERY_MAX_PAGE_SIZE,
+  collectItems,
+  collectPages,
+  paginateContractQuery,
+  type CollectedPages,
+  type IteratedPage,
+} from "./utils/paginate";
+import { instrumentRpcServer } from "./rpcTelemetry";
+import {
+  isResolvedNetworkConfig,
+  resolveClientOptions,
+  type SdkClientOptions,
+} from "./clientOptions";
+import { assertValidContractId } from "./networkConfig";
+import {
+  CacheInvalidationHub,
+  createCacheInvalidationEvent,
+  type CacheInvalidationHook,
+} from "./cacheInvalidation";
+import {
+  getSupportedContractMethodVersions,
+  supportsContractMethodVersion,
+  type SupportedMethodVersions,
+} from "./methodVersions";
 import {
   addressArg,
   simulationReturnValue,
@@ -48,6 +74,36 @@ import {
   structArg,
   symbolArg,
 } from "./utils/soroban";
+
+/** Default page size used when walking rebalance history (#419). */
+export const DEFAULT_HISTORY_PAGE_SIZE = 100;
+
+/**
+ * Largest history page the rebalance contract accepts.
+ *
+ * `getHistoryPage` rejects limits above this with `INVALID_PAGINATION`, so the
+ * shared iterator clamps to it instead of sending a request the contract would
+ * refuse.
+ */
+export const MAX_HISTORY_PAGE_SIZE = 1000;
+
+/**
+ * Options for walking the full rebalance history (#419).
+ *
+ * These are the paging options of {@link paginateContractQuery} minus the ones
+ * that do not apply to this contract entrypoint (the fetcher and the mode are
+ * fixed).
+ */
+export interface IterateHistoryOptions {
+  /** Entries requested per contract call. Clamped to {@link MAX_HISTORY_PAGE_SIZE}. */
+  pageSize?: number;
+  /** Stop after this many pages; the result reports `complete: false`. */
+  maxPages?: number;
+  /** Stop once at least this many entries have been read. */
+  maxItems?: number;
+  /** Cancellation signal, checked before every page is requested. */
+  signal?: AbortSignal;
+}
 
 function wrapRebalanceFailure(
   error: unknown,
@@ -69,17 +125,37 @@ export class RebalancerClient extends EventEmitter {
   private server: SorobanRpc.Server;
   private networkConfig: NetworkConfig;
   private knownPoolIds: Set<string>;
-  private confirmationTimeoutMs: number;
-  private confirmationPollIntervalMs: number;
-  private defaultRpcHealthCheck?: RebalancerClientOptions["rpcHealthCheck"];
+  private readonly rebalanceContractId: string;
+  private readonly confirmationTimeoutMs: number;
+  private readonly confirmationPollIntervalMs: number;
+  private readonly defaultRpcHealthCheck?: RebalancerClientOptions["rpcHealthCheck"];
   private intentCoordinator = new TransactionIntentCoordinator();
+  private readonly cacheInvalidation: CacheInvalidationHub;
 
   constructor(
-    networkConfig: NetworkConfig,
-    knownPoolIds: string[] = [],
+    networkConfigOrOptions: NetworkConfig | SdkClientOptions,
+    knownPoolIdsOrOptions: string[] | RebalancerClientOptions = [],
     options: RebalancerClientOptions = {},
   ) {
     super();
+    let networkConfig: NetworkConfig;
+    if (isResolvedNetworkConfig(networkConfigOrOptions)) {
+      networkConfig = networkConfigOrOptions as NetworkConfig;
+    } else {
+      networkConfig = resolveClientOptions(networkConfigOrOptions as SdkClientOptions)
+        .networkConfig;
+    }
+
+    let knownPoolIds: string[] = [];
+    let clientOptions: RebalancerClientOptions = {};
+    if (Array.isArray(knownPoolIdsOrOptions)) {
+      knownPoolIds = knownPoolIdsOrOptions;
+    } else if (knownPoolIdsOrOptions) {
+      clientOptions = knownPoolIdsOrOptions;
+    }
+    clientOptions = { ...clientOptions, ...options };
+    knownPoolIds = knownPoolIds.length > 0 ? knownPoolIds : clientOptions.knownPoolIds ?? [];
+
     const rebalanceEngineId = networkConfig.contracts?.rebalanceEngine?.trim();
     if (!rebalanceEngineId) {
       throw new RebalanceError(
@@ -87,23 +163,58 @@ export class RebalancerClient extends EventEmitter {
         "MISSING_CONTRACT_ID",
       );
     }
-    this.contract = new Contract(rebalanceEngineId);
-    this.server = new SorobanRpc.Server(networkConfig.sorobanRpcUrl);
+    const validatedRebalanceEngineId = assertValidContractId(
+      rebalanceEngineId,
+      "rebalanceEngine contract ID",
+    );
+    const confirmationTimeoutMs =
+      clientOptions.confirmationTimeoutMs ?? DEFAULT_CONFIRMATION_TIMEOUT_MS;
+    const confirmationPollIntervalMs =
+      clientOptions.confirmationPollIntervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
+    validateConfirmationTiming(confirmationTimeoutMs, confirmationPollIntervalMs);
+
+    this.rebalanceContractId = validatedRebalanceEngineId;
+    this.contract = new Contract(validatedRebalanceEngineId);
+    this.server = instrumentRpcServer(
+      new SorobanRpc.Server(networkConfig.sorobanRpcUrl),
+      clientOptions.telemetry,
+    );
     this.networkConfig = networkConfig;
     this.knownPoolIds = new Set(knownPoolIds);
-    this.confirmationTimeoutMs =
-      options.confirmationTimeoutMs ?? DEFAULT_CONFIRMATION_TIMEOUT_MS;
-    this.confirmationPollIntervalMs =
-      options.confirmationPollIntervalMs ?? DEFAULT_CONFIRMATION_POLL_INTERVAL_MS;
-    this.defaultRpcHealthCheck = options.rpcHealthCheck;
-    validateConfirmationTiming(
-      this.confirmationTimeoutMs,
-      this.confirmationPollIntervalMs,
-    );
+    this.confirmationTimeoutMs = confirmationTimeoutMs;
+    this.confirmationPollIntervalMs = confirmationPollIntervalMs;
+    this.defaultRpcHealthCheck = clientOptions.rpcHealthCheck;
+    this.cacheInvalidation = new CacheInvalidationHub(clientOptions.cacheInvalidation);
+  }
+
+  /** Register a hook invoked after every successful rebalancer write. */
+  onCacheInvalidate(hook: CacheInvalidationHook): () => void {
+    return this.cacheInvalidation.onInvalidate(hook);
+  }
+
+  /** Contract method versions understood by this client build. */
+  getSupportedMethodVersions(): SupportedMethodVersions {
+    return getSupportedContractMethodVersions("rebalancer");
+  }
+
+  /** Whether this client supports a contract method at the requested version. */
+  supportsMethodVersion(method: string, version: number = 1): boolean {
+    return supportsContractMethodVersion("rebalancer", method, version);
   }
 
   setKnownPoolIds(poolIds: string[]): void {
     this.knownPoolIds = new Set(poolIds);
+  }
+
+  /**
+   * Report whether this client has a healthy RPC endpoint and usable keeper
+   * signer. Pass `skipRpcCheck` for a configuration-only probe.
+   */
+  async getKeeperReadiness(
+    signer?: Keypair | TransactionSigner,
+    options: KeeperReadinessOptions = {},
+  ): Promise<KeeperReadinessReport> {
+    return getKeeperReadiness(this.server, signer, options);
   }
 
   private validateKnownPools(allocations: PoolAllocation[]): void {
@@ -158,7 +269,10 @@ export class RebalancerClient extends EventEmitter {
         .setTimeout(options?.timeout || 30)
         .build();
 
-      const signedTx = adminKeyPair.sign(tx);
+      // A Stellar Keypair is signed *by the transaction*: `tx.sign(keypair)`.
+      // `Keypair.sign()` itself takes a Buffer of bytes, not a Transaction.
+      tx.sign(adminKeyPair as Keypair);
+      const signedTx = tx;
       const result = await this.submitTransaction(
         "create_strategy",
         adminKeyPair.publicKey(),
@@ -166,11 +280,17 @@ export class RebalancerClient extends EventEmitter {
         signedTx,
         options,
       );
-      const strategyId =
-        result.success && result.returnValue
-          ? Number(scValToNative(result.returnValue as xdr.ScVal))
-          : 0;
-      return { ...result, strategyId };
+      const strategyId = result.success && result.returnValue
+        ? Number(scValToNative(result.returnValue as xdr.ScVal))
+        : 0;
+      const transactionResult = { ...result, strategyId };
+      if (result.success) {
+        await this.notifyCacheInvalidated("create_strategy", transactionResult, {
+          strategyId,
+          name,
+        });
+      }
+      return transactionResult;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Create strategy failed", "CREATE_STRATEGY_ERROR");
     }
@@ -215,8 +335,11 @@ export class RebalancerClient extends EventEmitter {
         .setTimeout(options?.timeout || 30)
         .build();
 
-      const signedTx = adminKeyPair.sign(tx);
-      return await this.submitTransaction(
+      // A Stellar Keypair is signed *by the transaction*: `tx.sign(keypair)`.
+      // `Keypair.sign()` itself takes a Buffer of bytes, not a Transaction.
+      tx.sign(adminKeyPair as Keypair);
+      const signedTx = tx;
+      const result = await this.submitTransaction(
         "update_strategy",
         adminKeyPair.publicKey(),
         {
@@ -231,6 +354,13 @@ export class RebalancerClient extends EventEmitter {
         signedTx,
         options,
       );
+      if (result.success) {
+        await this.notifyCacheInvalidated("update_strategy", result, {
+          strategyId,
+          name,
+        });
+      }
+      return result;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Update strategy failed", "UPDATE_STRATEGY_ERROR");
     }
@@ -259,6 +389,7 @@ export class RebalancerClient extends EventEmitter {
               u32Arg(strategyId),
             ),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -338,7 +469,14 @@ export class RebalancerClient extends EventEmitter {
         result.success && result.returnValue
           ? Boolean(scValToNative(result.returnValue as xdr.ScVal))
           : false;
-      return { ...result, executed };
+      const transactionResult = { ...result, executed };
+      if (result.success && executed) {
+        await this.notifyCacheInvalidated("execute_rebalance", transactionResult, {
+          fromPool: proposal.fromPool.toString(),
+          toPool: proposal.toPool.toString(),
+        });
+      }
+      return transactionResult;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Execute rebalance failed", "EXECUTE_ERROR");
     }
@@ -360,6 +498,7 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("get_strategies"))
+          .setTimeout(30)
           .build(),
       );
 
@@ -391,6 +530,7 @@ export class RebalancerClient extends EventEmitter {
           .addOperation(
             this.contract.call("get_strategy", u32Arg(strategyId)),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -512,6 +652,91 @@ export class RebalancerClient extends EventEmitter {
   }
 
   /**
+   * Iterate the full rebalance history through the shared pagination iterator
+   * (#419), page by page, in chronological order.
+   *
+   * This is the replacement for hand-written
+   * `for (offset = 0; offset < total; offset += pageSize)` loops: termination,
+   * short pages and a source that stops advancing are all handled once, in
+   * {@link paginateContractQuery}, and the contract is read through the same
+   * `get_history_paginated` entrypoint as {@link getHistoryPage}.
+   *
+   * `getHistoryPage` and `getHistoryCount` are unchanged, so existing callers
+   * keep working; this simply composes them.
+   *
+   * ```ts
+   * for await (const page of client.iterateHistory({ pageSize: 50 })) {
+   *   render(page.items);        // page.items is RebalanceHistory[]
+   * }
+   *
+   * const history = await client.getAllHistory({ maxItems: 500 });
+   * ```
+   *
+   * Boundary behavior: `pageSize` is clamped to the contract's u32 limit, and
+   * `maxPages` / `maxItems` stop the iteration early. Use
+   * {@link getAllHistoryPage} when the caller must know whether the result was
+   * complete rather than truncated.
+   *
+   * Failure behavior: invalid pagination options throw `PaginationError` before
+   * any RPC call; an RPC or contract failure surfaces as the usual
+   * `RebalanceError` with code `GET_HISTORY_PAGE_ERROR`.
+   */
+  iterateHistory(
+    options: IterateHistoryOptions = {},
+  ): AsyncIterable<IteratedPage<RebalanceHistory>> {
+    const { pageSize = DEFAULT_HISTORY_PAGE_SIZE, ...rest } = options;
+
+    return paginateContractQuery<RebalanceHistory>({
+      ...rest,
+      mode: 'offset',
+      pageSize,
+      // The contract takes a u32 limit and offset, so a page size above the
+      // ceiling is clamped here rather than being rejected by the contract.
+      maxPageSize: Math.min(DEFAULT_QUERY_MAX_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE),
+      fetchPage: async ({ limit, cursor }) => {
+        const offset = Number(cursor);
+        const items = await this.getHistoryPage(limit, offset);
+        return { items, hasMore: items.length >= limit };
+      },
+    });
+  }
+
+  /**
+   * Read the rebalance history through the shared pagination iterator and
+   * report whether the result is complete (#419).
+   *
+   * Unlike {@link getHistory}, which returns the most recent `limit` entries,
+   * this walks every page. Use the returned `complete` flag instead of
+   * assuming the history was read in full.
+   *
+   * ```ts
+   * const page = await client.getAllHistoryPage({ pageSize: 100 });
+   * if (!page.complete) console.warn(`stopped early (${page.stoppedBy})`);
+   * ```
+   *
+   * @throws {PaginationError} for invalid options, a stalled cursor, or an
+   *   aborted signal; {@link RebalanceError} for RPC/contract failures.
+   */
+  async getAllHistoryPage(
+    options: IterateHistoryOptions = {},
+  ): Promise<CollectedPages<RebalanceHistory>> {
+    return collectPages(this.iterateHistory(options));
+  }
+
+  /**
+   * Read every rebalance history entry through the shared pagination iterator
+   * (#419), bounded by the same options as {@link iterateHistory}.
+   *
+   * Prefer {@link getAllHistoryPage} when the caller needs to distinguish a
+   * complete result from one truncated by `maxPages` or `maxItems`.
+   */
+  async getAllHistory(
+    options: IterateHistoryOptions = {},
+  ): Promise<RebalanceHistory[]> {
+    return collectItems(this.iterateHistory(options));
+  }
+
+  /**
    * Get current allocations for a strategy
    */
   async getCurrentAllocations(strategyId: number): Promise<PoolAllocation[]> {
@@ -532,6 +757,7 @@ export class RebalancerClient extends EventEmitter {
               u32Arg(strategyId),
             ),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -572,6 +798,7 @@ export class RebalancerClient extends EventEmitter {
               i128Arg(initialPriceRatio),
             ),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -685,6 +912,9 @@ export class RebalancerClient extends EventEmitter {
       if (transactionResult.success && reason) {
         this.emitPauseEvent(reason, reasonDetails);
       }
+      if (transactionResult.success) {
+        await this.notifyCacheInvalidated("pause", transactionResult, { reason });
+      }
 
       return transactionResult;
     } catch (error: any) {
@@ -714,13 +944,17 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
-      return await this.submitTransaction(
+      const transactionResult = await this.submitTransaction(
         "unpause",
         publicKey,
         {},
         signedTx,
         options,
       );
+      if (transactionResult.success) {
+        await this.notifyCacheInvalidated("unpause", transactionResult);
+      }
+      return transactionResult;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Unpause failed", "UNPAUSE_ERROR");
     }
@@ -750,13 +984,19 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
-      return await this.submitTransaction(
+      const transactionResult = await this.submitTransaction(
         "set_apy_keepers",
         publicKey,
         { keepers },
         signedTx,
         options,
       );
+      if (transactionResult.success) {
+        await this.notifyCacheInvalidated("set_apy_keepers", transactionResult, {
+          keeperCount: keepers.length,
+        });
+      }
+      return transactionResult;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Set APY keepers failed", "SET_APY_KEEPERS_ERROR");
     }
@@ -775,6 +1015,7 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("get_apy_keepers"))
+          .setTimeout(30)
           .build(),
       );
 
@@ -821,13 +1062,20 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(keeperKeyPair, tx);
-      return await this.submitTransaction(
+      const transactionResult = await this.submitTransaction(
         "update_pool_apy",
         publicKey,
         { poolId: poolId.toString(), apyBps },
         signedTx,
         options,
       );
+      if (transactionResult.success) {
+        await this.notifyCacheInvalidated("update_pool_apy", transactionResult, {
+          poolId: poolId.toString(),
+          apyBps,
+        });
+      }
+      return transactionResult;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Update pool APY failed", "UPDATE_POOL_APY_ERROR");
     }
@@ -848,6 +1096,7 @@ export class RebalancerClient extends EventEmitter {
           .addOperation(
             this.contract.call("get_pool_current_apy", addressArg(poolId)),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -878,6 +1127,7 @@ export class RebalancerClient extends EventEmitter {
           .addOperation(
             this.contract.call("get_pool_apy_record", addressArg(poolId)),
           )
+          .setTimeout(30)
           .build(),
       );
 
@@ -923,13 +1173,19 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
-      return await this.submitTransaction(
+      const transactionResult = await this.submitTransaction(
         "register_known_pool",
         publicKey,
         { poolId: poolId.toString() },
         signedTx,
         options,
       );
+      if (transactionResult.success) {
+        await this.notifyCacheInvalidated("register_known_pool", transactionResult, {
+          poolId: poolId.toString(),
+        });
+      }
+      return transactionResult;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Register known pool failed", "REGISTER_KNOWN_POOL_ERROR");
     }
@@ -958,13 +1214,19 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
-      return await this.submitTransaction(
+      const transactionResult = await this.submitTransaction(
         "unregister_known_pool",
         publicKey,
         { poolId: poolId.toString() },
         signedTx,
         options,
       );
+      if (transactionResult.success) {
+        await this.notifyCacheInvalidated("unregister_known_pool", transactionResult, {
+          poolId: poolId.toString(),
+        });
+      }
+      return transactionResult;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Unregister known pool failed", "UNREGISTER_KNOWN_POOL_ERROR");
     }
@@ -983,17 +1245,15 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("is_known_pool", addressArg(poolId)))
+          .setTimeout(30)
           .build(),
       );
 
-      if (result.result?.status !== "SUCCESS") {
-        const simulationError = (result as { error?: string }).error;
-        throw new Error(
-          `Failed to check known pool${simulationError ? `: ${simulationError}` : ''}`,
-        );
+      if (SorobanRpc.Api.isSimulationError(result)) {
+        throw new Error(`Failed to check known pool: ${result.error}`);
       }
 
-      return Boolean(scValToNative(result.result.returnValue));
+      return Boolean(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Failed to check known pool", "IS_KNOWN_POOL_ERROR");
     }
@@ -1012,17 +1272,15 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("get_known_pools"))
+          .setTimeout(30)
           .build(),
       );
 
-      if (result.result?.status !== "SUCCESS") {
-        const simulationError = (result as { error?: string }).error;
-        throw new Error(
-          `Failed to get known pools${simulationError ? `: ${simulationError}` : ''}`,
-        );
+      if (SorobanRpc.Api.isSimulationError(result)) {
+        throw new Error(`Failed to get known pools: ${result.error}`);
       }
 
-      const pools = scValToNative(result.result.returnValue) as any[];
+      const pools = scValToNative(simulationReturnValue(result)) as any[];
       return Array.isArray(pools) ? pools.map((pool) => pool.toString()) : [];
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Failed to get known pools", "GET_KNOWN_POOLS_ERROR");
@@ -1052,13 +1310,19 @@ export class RebalancerClient extends EventEmitter {
         .build();
 
       const signedTx = await this.signTransaction(adminKeyPair, tx);
-      return await this.submitTransaction(
+      const transactionResult = await this.submitTransaction(
         "set_max_apy_age",
         publicKey,
         { maxAge },
         signedTx,
         options,
       );
+      if (transactionResult.success) {
+        await this.notifyCacheInvalidated("set_max_apy_age", transactionResult, {
+          maxAge,
+        });
+      }
+      return transactionResult;
     } catch (error: any) {
       throw wrapRebalanceFailure(error, "Set max APY age failed", "SET_MAX_APY_AGE_ERROR");
     }
@@ -1077,17 +1341,15 @@ export class RebalancerClient extends EventEmitter {
           },
         )
           .addOperation(this.contract.call("get_max_apy_age"))
+          .setTimeout(30)
           .build(),
       );
 
-      if (result.result?.status !== "SUCCESS") {
-        const simulationError = (result as { error?: string }).error;
-        throw new Error(
-          `Failed to get max APY age${simulationError ? `: ${simulationError}` : ''}`,
-        );
+      if (SorobanRpc.Api.isSimulationError(result)) {
+        throw new Error(`Failed to get max APY age: ${result.error}`);
       }
 
-      return Number(scValToNative(result.result.returnValue));
+      return Number(scValToNative(simulationReturnValue(result)));
     } catch (error: any) {
       throw wrapRebalanceFailure(
         error,
@@ -1118,7 +1380,12 @@ export class RebalancerClient extends EventEmitter {
         throw new Error(`Failed to check APY freshness: ${result.error}`);
       }
 
-      return Boolean(scValToNative(simulationReturnValue(result)));
+      const returnValue =
+        (result as any).result?.returnValue ?? (result as any).result?.retval;
+      if (returnValue === undefined) {
+        throw new Error("Failed to check APY freshness");
+      }
+      return Boolean(scValToNative(returnValue));
     } catch (error: any) {
       throw wrapRebalanceFailure(
         error,
@@ -1126,6 +1393,21 @@ export class RebalancerClient extends EventEmitter {
         "FRESHNESS_CHECK_ERROR",
       );
     }
+  }
+
+  private async notifyCacheInvalidated(
+    operation: string,
+    result: TransactionResult,
+    metadata?: Record<string, unknown>,
+  ): Promise<void> {
+    await this.cacheInvalidation.notify(
+      createCacheInvalidationEvent("rebalancer", operation, {
+        contractId: this.rebalanceContractId,
+        transactionHash: result.hash,
+        ledger: (result as { ledger?: number }).ledger,
+        metadata,
+      }),
+    );
   }
 
   /**

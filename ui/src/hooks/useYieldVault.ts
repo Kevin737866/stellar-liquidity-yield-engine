@@ -404,7 +404,7 @@ export const useMultipleVaults = ({
 
   const refreshVault = useCallback(async (vaultAddress: string) => {
     try {
-      const vaultClient = new VaultClient(vaultAddress, networkConfigFor(network));
+      const vaultClient = new VaultClient(vaultAddress, networkConfig);
       
       const results = await Promise.allSettled([
         vaultClient.getVaultInfo(),
@@ -537,7 +537,7 @@ export const useVaultPerformance = (vaultAddress: string, network?: UiNetwork) =
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const vaultClient = new VaultClient(vaultAddress, networkConfigFor(network));
+  const vaultClient = new VaultClient(vaultAddress, getNetworkConfig(network));
 
   const trackPerformance = useCallback(async () => {
     try {

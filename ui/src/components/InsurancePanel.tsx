@@ -6,6 +6,7 @@ import type {
   ReserveStats,
   CoverageDuration,
 } from "../../../sdk/src/insurance";
+import { InsuranceHistory } from "./InsuranceHistory";
 
 // ─── Mock data for standalone demo ───────────────────────────────────────────
 // In production, these values come from the SDK / on-chain calls.
@@ -356,12 +357,14 @@ const ILEstimator: React.FC = () => {
 export interface InsurancePanelProps {
   reserveStats?: ReserveStats;
   activePolicy?: InsurancePolicy;
+  policyHistory?: readonly InsurancePolicy[];
   currentPriceRatioScaled?: bigint;
 }
 
 const InsurancePanel: React.FC<InsurancePanelProps> = ({
   reserveStats = MOCK_RESERVE_STATS,
   activePolicy = MOCK_ACTIVE_POLICY,
+  policyHistory = [MOCK_ACTIVE_POLICY],
   currentPriceRatioScaled = 1_050_000n, // ~5% price increase example
 }) => {
   const [purchasedQuote, setPurchasedQuote] = useState<PremiumQuote | null>(null);
@@ -388,6 +391,8 @@ const InsurancePanel: React.FC<InsurancePanelProps> = ({
         <ReservePoolPanel stats={reserveStats} />
         <ILEstimator />
       </div>
+
+      <InsuranceHistory policies={policyHistory} />
 
       {purchasedQuote && (
         <div className="toast-notification">
@@ -419,6 +424,18 @@ const InsurancePanel: React.FC<InsurancePanelProps> = ({
           border-radius: 12px;
           padding: 20px;
         }
+        .insurance-history { margin-top: 20px; overflow: hidden; }
+        .insurance-history__summary { display: flex; flex-wrap: wrap; gap: 16px; color: #94a3b8; font-size: 0.85rem; margin-bottom: 14px; }
+        .insurance-history__summary strong { color: #e2e8f0; }
+        .insurance-history__table-wrap { overflow-x: auto; }
+        .insurance-history table { width: 100%; border-collapse: collapse; min-width: 680px; font-size: 0.84rem; }
+        .insurance-history th { color: #64748b; font-weight: 600; text-align: left; padding: 8px; border-bottom: 1px solid #2d3f5a; }
+        .insurance-history td { color: #cbd5e1; padding: 10px 8px; border-bottom: 1px solid #1e2a3a; white-space: nowrap; }
+        .insurance-history__status { border-radius: 20px; padding: 3px 9px; font-size: 0.75rem; font-weight: 600; }
+        .insurance-history__status--active { background: #14532d; color: #4ade80; }
+        .insurance-history__status--expired { background: #713f12; color: #fbbf24; }
+        .insurance-history__status--claimed { background: #1e3a5f; color: #93c5fd; }
+        .insurance-history__empty { color: #94a3b8; margin: 0; padding: 12px 0; }
         .insurance-card__title { font-size: 1rem; font-weight: 600; margin: 0 0 16px; color: #7dd3fc; }
         .calc-grid { display: flex; flex-direction: column; gap: 14px; }
         .calc-label { display: flex; flex-direction: column; gap: 6px; font-size: 0.85rem; color: #94a3b8; }
